@@ -319,6 +319,11 @@ wheels = [
 ]
 
 [[package]]
+name = "byoda-native"
+version = "0.1.0"
+source = { directory = "native/byoda_native" }
+
+[[package]]
 name = "byoda-python"
 version = "0.1.0"
 source = { virtual = "." }
@@ -333,6 +338,7 @@ dependencies = [
     { name = "beautifulsoup4" },
     { name = "bgutil-ytdlp-pot-provider" },
     { name = "boto3" },
+    { name = "byoda-native" },
     { name = "cd" },
     { name = "certbot" },
     { name = "country-converter" },
@@ -408,6 +414,7 @@ requires-dist = [
     { name = "beautifulsoup4" },
     { name = "bgutil-ytdlp-pot-provider" },
     { name = "boto3" },
+    { name = "byoda-native", directory = "native/byoda_native" },
     { name = "cd" },
     { name = "certbot" },
     { name = "country-converter" },

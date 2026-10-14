@@ -13,3 +13,7 @@ __pycache__
 
 build
 tests/collateral/local
+
+# Native build artifacts are rebuilt inside the builder stage.
+**/target
+*.so

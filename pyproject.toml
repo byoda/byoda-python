@@ -13,6 +13,7 @@ dependencies = [
     "beautifulsoup4",
     "bgutil-ytdlp-pot-provider",
     "boto3",
+    "byoda-native",
     "cd",
     "certbot",
     "country-converter",
@@ -81,3 +82,6 @@ package = false
 override-dependencies = [
     "httpx>=0.25,<0.28",
 ]
+
+[tool.uv.sources]
+byoda-native = { path = "native/byoda_native" }
