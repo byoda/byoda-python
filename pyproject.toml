@@ -13,6 +13,7 @@ dependencies = [
     "beautifulsoup4",
     "bgutil-ytdlp-pot-provider",
     "boto3",
+    "byoda-native",
     "cd",
     "certbot",
     "country-converter",
@@ -84,3 +85,6 @@ override-dependencies = [
 
 [tool.ruff.format]
 quote-style = "single"   # or "preserve"
+
+[tool.uv.sources]
+byoda-native = { path = "native/byoda_native" }

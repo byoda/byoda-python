@@ -1,3 +1,17 @@
+# Build the native extension separately so runtime images need no Rust toolchain.
+FROM rust:1-slim AS rust-toolchain
+FROM python:3.14-slim AS native-builder
+COPY --from=rust-toolchain /usr/local/cargo /usr/local/cargo
+COPY --from=rust-toolchain /usr/local/rustup /usr/local/rustup
+ENV CARGO_HOME=/usr/local/cargo RUSTUP_HOME=/usr/local/rustup
+ENV PATH=/usr/local/cargo/bin:$PATH
+RUN apt-get update && apt-get install -y --no-install-recommends build-essential \
+    && rm -rf /var/lib/apt/lists/* \
+    && pip install --no-cache-dir 'maturin>=1.9,<2'
+COPY native/byoda_native /native/byoda_native
+RUN maturin build --release --locked --manifest-path /native/byoda_native/Cargo.toml \
+    --interpreter python3 --compatibility linux --out /native-wheels
+
 FROM python:3.14-slim
 COPY --from=ghcr.io/astral-sh/uv:0.9.24 /uv /uvx /usr/local/bin/
 
@@ -23,6 +37,8 @@ RUN mkdir -p \
     byoda-python
 
 COPY ./pyproject.toml ./uv.lock byoda-python/
+COPY native/byoda_native /podserver/byoda-python/native/byoda_native/
+COPY --from=native-builder /native-wheels /tmp/native-wheels
 
 RUN apt-get update && apt-get install -y \
        curl \
@@ -37,7 +53,9 @@ RUN apt-get update && apt-get install -y \
        unzip \
        curl \
        git \
-    && cd /podserver/byoda-python && uv sync --frozen --no-dev \
+    && cd /podserver/byoda-python && uv sync --frozen --no-dev --no-install-package byoda-native \
+    && uv pip install --python .venv/bin/python /tmp/native-wheels/*.whl \
+    && rm -rf /tmp/native-wheels \
     && apt-get --yes autoremove \
     && apt-get --yes remove build-essential \
     && apt-get -y clean \

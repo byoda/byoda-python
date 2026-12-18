@@ -11,20 +11,19 @@ in the membership db
 :license    : GPLv3
 '''
 
-import os
 import base64
 
 from typing import Self
-from typing import Literal
 from logging import Logger
 from logging import getLogger
 
 import orjson
 
+from byoda_native import MerkleTree
+
 from pymerkle import BaseMerkleTree
 from pymerkle.utils import decompose
 
-from pymerkle.hasher import MerkleHasher
 
 _LOGGER: Logger = getLogger(__name__)
 
@@ -162,6 +161,32 @@ class Node:
         return out
 
 
+class _NativeNode(Node):
+    """Stable Python view of a node owned and updated by Rust."""
+
+    __slots__ = ('_tree', '_index')
+
+    def __init__(self, tree, index):
+        self._tree = tree
+        self._index = index
+
+    @property
+    def digest(self):
+        return bytes(self._tree._native.node(self._index)[0])
+
+    @property
+    def left(self):
+        return self._tree._node(self._tree._native.node(self._index)[1])
+
+    @property
+    def right(self):
+        return self._tree._node(self._tree._native.node(self._index)[2])
+
+    @property
+    def parent(self):
+        return self._tree._node(self._tree._native.node(self._index)[3])
+
+
 class ByoMerkleTree(BaseMerkleTree):
     def __init__(self, directory: str = None, algorithm: str = 'sha256',
                  **opts) -> None:
@@ -172,10 +197,33 @@ class ByoMerkleTree(BaseMerkleTree):
         self.filepath: str = \
             f'{self.directory}/{MERKLE_FILENAME}'
 
-        self.root = None
-        self.leaves: list = []
-
         super().__init__(algorithm, **opts)
+        self._native = MerkleTree(algorithm, self.security)
+        self._nodes: dict[int, Node] = {}
+
+    def _node(self, index):
+        if index is None:
+            return None
+        if index not in self._nodes:
+            self._nodes[index] = _NativeNode(self, index)
+        return self._nodes[index]
+
+    @property
+    def root(self):
+        return self._node(self._native.root_index())
+
+    @property
+    def leaves(self):
+        return [self._node(index) for index in self._native.leaf_indices()]
+
+    def append_entry(self, data: bytes) -> int:
+        return self._native.append_entry(data)
+
+    def _get_root(self, start: int, limit: int) -> bytes:
+        return self._native.root(start, limit)
+
+    def _get_subroot_uncached(self, offset: int, width: int) -> bytes:
+        return self._native.root(offset, offset + width)
 
     def __str__(self, indent=2, trim=8) -> str:
         '''
@@ -209,32 +257,7 @@ class ByoMerkleTree(BaseMerkleTree):
         :returns: index of newly appended leaf counting from one
         '''
 
-        tail = Node(digest)
-
-        if not self.leaves:
-            self.leaves += [tail]
-            self.root = tail
-            return 1
-
-        node = self._get_last_maximal_subroot()
-        self.leaves += [tail]
-
-        digest = self._hash_nodes(node.digest, tail.digest)
-        if node.is_root():
-            self.root = Node(digest, node, tail)
-            index: int = self._get_size()
-            return index
-
-        curr = node.parent
-        curr.right = Node(digest, node, tail)
-        curr.right.parent = curr
-        while curr:
-            curr.digest = self._hash_nodes(
-                curr.left.digest, curr.right.digest)
-            curr = curr.parent
-
-        index = self._get_size()
-        return index
+        return self._native.append_digest(digest)
 
     def _get_leaf(self, index: int) -> bytes:
         '''
@@ -243,10 +266,7 @@ class ByoMerkleTree(BaseMerkleTree):
         :param index: leaf index counting from one
         '''
 
-        if index < 1 or index > len(self.leaves):
-            raise ValueError("%d not in leaf range" % index)
-
-        return self.leaves[index - 1].digest
+        return self._native.leaf(index)
 
     def _get_leaves(self, offset: int, width: int) -> list[bytes]:
         '''
@@ -266,7 +286,7 @@ class ByoMerkleTree(BaseMerkleTree):
         :returns: current number of leaves
         :rtype: int
         '''
-        return len(self.leaves)
+        return self._native.size()
 
     @classmethod
     def init_from_entries(cls, entries: list[bytes], algorithm: str = 'sha256',
@@ -277,11 +297,9 @@ class ByoMerkleTree(BaseMerkleTree):
         :param entries: initial data to append
         :param algorithm: [optional] hash function. Defaults to *sha256*
         '''
-        tree: Self = cls(algorithm, **opts)
+        tree: Self = cls(algorithm=algorithm, **opts)
 
-        append_entry: callable = tree.append_entry
-        for data in entries:
-            append_entry(data)
+        tree._native.append_entries(entries)
 
         return tree
 
@@ -296,81 +314,22 @@ class ByoMerkleTree(BaseMerkleTree):
             current tree size.
         '''
 
-        currsize: int = self._get_size()
-
         if size is None:
-            size = currsize
+            size = self._get_size()
+        return self._native.root(0, size)
 
-        if size == 0:
-            return self.hash_empty()
+    def _inclusion_path_fallback(self, offset: int):
+        return self._inclusion_path(0, offset, self._get_size(), 0)
 
-        if size == currsize:
-            return self.root.digest
+    def _inclusion_path(self, start: int, offset: int, limit: int, bit: int):
+        rule, path = self._native.inclusion_path(start, offset, limit, bit)
+        return rule, [bytes(digest) for digest in path]
 
-        subroots = self._get_subroots(size)
-        result = subroots[0].digest
-        i = 0
-        while i < len(subroots) - 1:
-            result = self._hash_nodes(subroots[i + 1].digest, result)
-            i += 1
-
-        return result
-
-    def _inclusion_path_fallback(self, offset: int
-                                 ) -> tuple[list[int], list[bytes]]:
-        '''
-        Non-recursive utility using concrete traversals to compute the
-        inclusion path against the current number of leaves.
-
-        :param offset: base leaf index counting from zero
-        '''
-
-        base = self.leaves[offset]
-        bit: Literal[1] | Literal[0] = 1 if base.is_right_child() else 0
-
-        path: list = [base.digest]
-        rule: list[Literal[0] | Literal[1]] = [bit]
-
-        curr = base
-        while curr.parent:
-            parent = curr.parent
-
-            if curr.is_left_child():
-                digest = parent.right.digest
-                bit = 0 if parent.is_left_child() else 1
-            else:
-                digest = parent.left.digest
-                bit = 1 if parent.is_right_child() else 0
-
-            rule += [bit]
-            path += [digest]
-            curr = parent
-
-        # Last bit is insignificant; fix it to zero just to be fully compatible
-        # with the output of the overriden method
-        rule[-1] = 0
-
-        return rule, path
-
-    def _inclusion_path(self, start: int, offset: int, limit: int, bit: int
-                        ) -> tuple[list[int], list[bytes]]:
-        '''
-        Computes the inclusion path for the leaf located at the provided offset
-        against the specified leaf range
-
-        .. warning:: This is an unoptimized recursive function intended for
-        reference and testing. Use ``_inclusion_path`` in production.
-
-        :param start: leftmost leaf index counting from zero
-        :param offset: base leaf index counting from zero
-        :param limit: rightmost leaf index counting from zero
-        :param bit: indicates direction during path parenthetization
-        '''
-
-        if start == 0 and limit == self._get_size():
-            return self._inclusion_path_fallback(offset)
-
-        return super()._inclusion_path(start, offset, limit, bit)
+    def _consistency_path(self, start: int, offset: int, limit: int, bit: int):
+        rule, subset, path = self._native.consistency_path(
+            start, offset, limit, bit
+        )
+        return rule, subset, [bytes(digest) for digest in path]
 
     def _get_subroot_node(self, index: int, height: int):
         '''
@@ -518,8 +477,7 @@ class ByoMerkleTree(BaseMerkleTree):
         '''
 
         tree = ByoMerkleTree(algorithm=algorithm)
-        for digest in digests:
-            tree.append_entry_by_digest(digest)
+        tree._native.append_digests(digests)
 
         return tree
 
@@ -545,29 +503,9 @@ class ByoMerkleTree(BaseMerkleTree):
     def calculate(directory: str, blocksize: int = BLOCKSIZE,
                   algorithm: str = 'sha256') -> Self:
         tree = ByoMerkleTree(directory, algorithm=algorithm)
-        _LOGGER.debug(
-            f'Creating merkle tree from files in direcory {directory}'
+        tree._native = MerkleTree.calculate(
+            str(directory), blocksize, algorithm
         )
-        for file in sorted(os.listdir(tree.directory)):
-            if file == MERKLE_FILENAME:
-                continue
-
-            filepath: str = f'{tree.directory}/{file}'
-            file_desc: int = os.open(filepath, os.O_RDONLY)
-            blocks: int = 0
-            while True:
-                data: bytes = os.read(file_desc, blocksize)
-                if not data:
-                    break
-
-                tree.append_entry(data)
-                blocks += 1
-
-            os.close(file_desc)
-            _LOGGER.debug(
-                f'Added file {file} with {blocks} blocks to merkle tree'
-            )
-
         return tree
 
     def find(self, data: bytes) -> Node | KeyError:
@@ -581,11 +519,4 @@ class ByoMerkleTree(BaseMerkleTree):
         if not isinstance(data, bytes):
             raise TypeError('data must be of type bytes')
 
-        hasher: MerkleHasher = MerkleHasher('sha256')
-        digest: bytes = hasher.hash_buff(data)
-
-        for node in self.leaves:
-            if node.digest == digest:
-                return node
-
-        raise KeyError(f'No node found for data with digest {digest.hex()}')
+        return self._node(self._native.find(data))
