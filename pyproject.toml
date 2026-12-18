@@ -83,5 +83,8 @@ override-dependencies = [
     "httpx>=0.25,<0.28",
 ]
 
+[tool.ruff.format]
+quote-style = "single"   # or "preserve"
+
 [tool.uv.sources]
 byoda-native = { path = "native/byoda_native" }

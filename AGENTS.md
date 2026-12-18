@@ -1,1 +1,1 @@
-A summary of this repro is in the files in the .understand-anything directory.
+A knowledge graph of this repo is available in the .understand-anything/{fingerprints,knowledge-graph,meta}.json files

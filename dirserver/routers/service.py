@@ -145,7 +145,7 @@ async def get_service(request: Request, service_id: int):
         if not await Service.is_registered(service_id):
             raise ValueError(f'Request for unknown service: {service_id}')
 
-        service = network.add_service(service_id)
+        service: Service = await network.add_service(service_id)
     else:
         service = network.services.get(service_id)
         if service is None:
@@ -253,7 +253,7 @@ async def post_service(request: Request, csr: CertSigningRequestModel,
     # The Network Services CA signs the CSRs for Service CAs
     certstore = CertStore(network.services_ca)
 
-    certchain = certstore.sign(
+    certchain = certstore.sign_for_api(
         csr.csr, IdType.SERVICE_CA, request.client.host
     )
 
