@@ -12,10 +12,10 @@ If either algorithm is broken, by a quantum computer or by a cryptanalytic
 or implementation flaw, the protection still holds through the other.
 
 That guarantee is only as strong as the trust in the keys being checked.
-So this design also closes three gaps that would otherwise let an attacker
-who breaks only classical cryptography substitute keys: the root CA
-download, the missing validation of downloaded data certificates, and the
-missing identity check in the member CSR endpoint.
+So this design also closes the gaps that would otherwise let an attacker
+who breaks only classical cryptography substitute keys: the unpinned root
+CA, data certificates that are never validated, and missing identity
+checks when certificates are issued or accepted.
 
 ## Goals
 
@@ -27,9 +27,10 @@ missing identity check in the member CSR endpoint.
   pinned root CA.
 - The network root CA is pinned by its SHA-384 fingerprint, shipped with
   the code. A root CA certificate that doesn't match is never used.
-- Every data certificate downloaded from a pod or service server is
-  validated against the pinned root before use or caching, including
-  checks that it belongs to the member or service that was asked for.
+- Every data certificate that enters a process, by download, upload, API
+  response or local load, is validated against the pinned root before use
+  or caching, including checks that it belongs to the expected entity and
+  was issued by the expected CA.
 - Every CSR endpoint checks that the authenticated caller is entitled to
   the identity in the CSR.
 - Encrypted data at rest is protected by a key that is wrapped with both
@@ -37,7 +38,7 @@ missing identity check in the member CSR endpoint.
 - The symmetric cipher becomes AES-256-GCM, with a separate key for each
   encrypted file or message.
 - TLS uses the hybrid X25519MLKEM768 key exchange, and requires it on every
-  server that checks client certificates.
+  server that presents a BYODA CA certificate.
 - Fail closed, with no downgrade: a signature, certificate or envelope that
   lacks its post-quantum part, or fails any check, is rejected.
 
@@ -73,6 +74,11 @@ missing identity check in the member CSR endpoint.
   signatures therefore protect data signed by keys whose certificates were
   issued before such an attack. They don't prevent a new certificate from
   being issued to an attacker who can break classical authentication.
+- **dir.byoda.net offers hybrid key exchange but cannot require it.** It
+  presents a Let's Encrypt certificate and also serves non-BYODA clients,
+  so it allows classical key exchange. Forcing a downgrade requires
+  breaking the classical handshake signature during the connection, which
+  is the same live attack as in the first limitation.
 
 ## Constraints
 
@@ -84,17 +90,40 @@ missing identity check in the member CSR endpoint.
   images and on the dev host) supports X25519MLKEM768 and offers it first by
   default; a default Python client was confirmed to offer it first.
   Python 3.14's `ssl` cannot restrict which groups a client offers.
-- Angie's image is built on Ubuntu 24.04, whose OpenSSL 3.0 has no
-  post-quantum support. It moves to Ubuntu 26.10. Ubuntu 26.10 is an interim
-  release, supported until about July 2027.
-- Browsers support X25519MLKEM768 but not ML-DSA certificates. Public names
-  use Let's Encrypt certificates, which are classical today.
-- Scale: hundreds of millions of members and claims. An ML-DSA-65 signature
-  is 3,309 bytes, 4,412 bytes in Base64, against about 96 bytes for an
-  ECDSA P-256 signature in Base64. That is about 441 GB per 100 million
-  claims before replication and indexing. A hybrid data certificate is about
-  6 KB, against under 1 KB today.
+- Angie's image (`Dockerfile-angie`) is built on Ubuntu 24.04, whose
+  OpenSSL 3.0 has no post-quantum support. It moves to Ubuntu 26.10, an
+  interim release supported until about July 2027.
+- Browsers support X25519MLKEM768 but not ML-DSA certificates, and don't
+  trust BYODA's CAs. Public names use Let's Encrypt certificates, which are
+  classical today.
 - This must ship before the new network and service secrets are created.
+
+### Scale budget
+
+At hundreds of millions of members and claims, and billions of signed
+requests:
+
+| Item | Today | Hybrid |
+|---|---|---|
+| Signature, Base64 | ~96 bytes | ~96 + 4,412 bytes |
+| Claim storage per 100 million claims, before replication and indexes | ~10 GB of signatures | ~451 GB of signatures |
+| Data certificate | < 1 KB | ~6 KB |
+| Signed data-proxy request overhead | ~96 bytes | ~4.5 KB |
+| CPU per signature verification | 1 ECDSA verify | 1 ECDSA + 1 ML-DSA-65 verify |
+| CPU per data-certificate path validation | 0 (not done today) | up to 4 ECDSA + 4 ML-DSA verifies, on cache miss only |
+
+ML-DSA-65 verification costs roughly the same order as ECDSA P-256
+verification (around 0.1 ms on current x86 servers). Budgets the
+implementation must meet, measured by a benchmark in `tests/integration`:
+
+- Verifying one hybrid signature: under 0.5 ms of CPU.
+- Validating one uncached data-certificate path: under 2 ms of CPU.
+- The validated-certificate cache hit rate on recursive data-proxy queries
+  is high enough that path validation adds under 5% to their median CPU.
+
+The parameter sets are decided: ML-DSA-65 and ML-KEM-768 (NIST category
+3), approved with this design. Moving to ML-DSA-44 to cut storage would
+need a new design decision and a new signature format version.
 
 ## Approaches
 
@@ -133,29 +162,33 @@ certificate to downgrade to, and TLS is not weakened.
 | Bulk encryption | AES-256-GCM | (symmetric) | n/a |
 | TLS key exchange | X25519 | ML-KEM-768 | X25519MLKEM768 |
 
-ML-DSA-65 and ML-KEM-768 are NIST category 3 (my call). ML-DSA-44 would
-cut signatures to 2,420 bytes at category 2, if claim storage proves too
-large.
-
 ### Root CA pinning
 
 The SHA-384 fingerprint of the DER-encoded network root CA certificate is
 the trust anchor (RFC 5280, section 6.1.1).
 
-- The fingerprint for byoda.net is a constant in the code, set when the new
-  root CA is created. A config setting may override it for test networks.
-  The fingerprint is not read from the network or from the certificate
+- The fingerprint for byoda.net is a constant in the code, committed once
+  the new root CA is created. A config setting may override it for test
+  networks. It is never read from the network or from the certificate
   being checked.
-- `Network` (`byoda/datamodel/network.py`, around line 325) checks the
-  fingerprint of the root CA certificate whether it was loaded from local
-  storage or downloaded, before it is saved or used. On a mismatch it
-  raises an error and does not save the certificate.
+- Pinning lives in `NetworkRootCaSecret`
+  (`byoda/secrets/networkrootca_secret.py`), not in `Network`, so every
+  path is covered: `load`, `from_string` and `save` check the fingerprint
+  before the certificate is used or written. This covers `Network`'s
+  download and local load (`byoda/datamodel/network.py`, around lines 149
+  to 202 and 325 to 367) and tools that load the root directly, such as
+  `tools/create_service_secrets.py`.
 - A matching root CA certificate must also carry valid ECDSA and ML-DSA
-  self-signatures, and the CA profile below.
+  self-signatures, and pass the root CA profile below.
+- Creating a new root is the only path that skips the pin.
+  `tools/create_network.py` creates it with an explicit `--new-root` flag,
+  prints its fingerprint, and pins the rest of that run to it. Without the
+  flag, the tool refuses to create a root.
+- `NetworkRootCaSecret.save` overrides `Secret.save` and today writes only
+  the certificate and the EC key. It must persist the full private key
+  bundle (see Private keys).
 - The root CA file given to Angie (`ssl_client_certificate`) and to the
   HTTP clients is the same pinned file.
-- `tools/create_network.py` prints the fingerprint of a new root CA so it
-  can be committed.
 
 ### Hybrid certificates
 
@@ -168,14 +201,15 @@ Certificates of the following get the alternative-key extensions:
 TLS end-entity certificates (account, member, service, app TLS secrets) do
 not. Nothing checks a post-quantum path during a TLS handshake, so an
 ML-DSA key in them would add size and key management without adding
-protection (my call). Their issuing CAs are still hybrid.
+protection. Their issuing CAs are still hybrid.
 
 Extensions, all non-critical, as defined in ITU-T X.509 (10/2019):
 
-- `subjectAltPublicKeyInfo` (2.5.29.72): the subject's ML-DSA-65
-  SubjectPublicKeyInfo.
-- `altSignatureAlgorithm` (2.5.29.73): the ML-DSA-65 AlgorithmIdentifier.
-- `altSignatureValue` (2.5.29.74): the issuer's ML-DSA-65 signature.
+| Extension | OID | extnValue contains (DER) |
+|---|---|---|
+| `subjectAltPublicKeyInfo` | 2.5.29.72 | the subject's ML-DSA-65 `SubjectPublicKeyInfo` |
+| `altSignatureAlgorithm` | 2.5.29.73 | `AlgorithmIdentifier` with OID 2.16.840.1.101.3.4.3.18 (ML-DSA-65), parameters absent |
+| `altSignatureValue` | 2.5.29.74 | the issuer's ML-DSA-65 signature as a `BIT STRING` |
 
 The alternative signature is computed over the DER encoding of the
 `PreTbsCertificate`:
@@ -197,10 +231,19 @@ PreTbsCertificate ::= SEQUENCE {
 }
 ```
 
+The two reviews of this design disagreed on whether the `signature` field
+is omitted. This design follows ITU-T X.509 (10/2019) and Bouncy Castle's
+`generatePreTBSCertificate` as best understood, both of which omit it. The
+first implementation step confirms this against the ITU text and Bouncy
+Castle output before any other code is written; if they differ from this
+document, the standard wins and this section is corrected.
+
 Signing order:
 
 1. Build the TBSCertificate with every extension except
-   `altSignatureValue`, including `altSignatureAlgorithm`.
+   `altSignatureValue`, including `altSignatureAlgorithm`, in this order:
+   the existing extensions, then `subjectAltPublicKeyInfo`, then
+   `altSignatureAlgorithm`.
 2. Encode the `PreTbsCertificate` from it and sign that with the issuer's
    ML-DSA-65 key.
 3. Add `altSignatureValue` as the last extension and sign the full
@@ -215,10 +258,9 @@ Rust native module (`native/byoda_native`, which could use the RustCrypto
 `x509-cert` crate). The encoding must be byte-for-byte reproducible.
 
 Independent test vectors are required: certificates and CSRs with
-alternative signatures produced by Bouncy Castle (its X.509 builders
-support alternative signatures), which BYODA's code must verify, and
-certificates produced by BYODA's code, which Bouncy Castle must verify. The
-vectors are committed under `tests/collateral/`.
+alternative signatures produced by Bouncy Castle, which BYODA's code must
+verify, and certificates and CSRs produced by BYODA's code, which Bouncy
+Castle must verify. The vectors are committed under `tests/collateral/`.
 
 ### Validation profiles
 
@@ -226,25 +268,37 @@ Which checks apply depends on what the certificate is expected to be, as
 the caller states it. It is never inferred from the extensions the
 presented certificate happens to have.
 
-| Profile | ECDSA path | ML-DSA path | Used for |
+| Profile | ECDSA path | ML-DSA path | Leaf constraints |
 |---|---|---|---|
-| Root CA | Required | Required | The pinned trust anchor |
-| Intermediate CA | Required | Required | Every CA between root and leaf |
-| Data leaf | Required | Required | Data certificates |
-| TLS leaf | Required | Not checked | TLS certificates of accounts, members, services, apps |
+| Root CA | Required | Required | CA true; keyCertSign |
+| Intermediate CA | Required | Required | CA true; keyCertSign; path length honored |
+| Data leaf | Required | Required | CA false; keyUsage as set by `DataSecret`; no serverAuth or clientAuth EKU |
+| TLS leaf | Required | Not checked | CA false; digitalSignature; serverAuth and/or clientAuth EKU as the role needs |
+
+All validation goes through one implementation, a `CertValidator` with one
+entry point per profile. `Secret.validate` takes the profile as a required
+argument. `RequestAuth._verify_pod_client_certchain`
+(`byoda/requestauth/requestauth.py`, around lines 546 to 599) uses the
+TLS leaf profile of the same validator instead of its own path check.
 
 For every link in the path, validation checks:
 
+- the issuer's subject name equals the certificate's issuer name;
+- the certificate's authority key identifier equals the issuer's subject
+  key identifier (issuance must add both to every certificate);
 - the ECDSA signature by the issuer, and for hybrid profiles the ML-DSA
   signature by the issuer's `subjectAltPublicKeyInfo` key;
-- that all three extensions are present on hybrid profiles, and that the
-  alternative key and algorithm are ML-DSA-65;
+- on hybrid profiles: all three alternative extensions are present, and
+  the alternative key and algorithm are ML-DSA-65;
+- no duplicate extensions, and no critical extension the validator doesn't
+  know;
 - the validity period at the time of checking;
-- for CAs: `basicConstraints` CA true and its path-length limit;
-  `keyUsage` keyCertSign;
-- for data leaves: `basicConstraints` CA false; `keyUsage` as set by
-  `DataSecret`;
-- that the path ends at the pinned root CA, within the maximum depth of 5.
+- CA certificates: `basicConstraints` CA true, `keyUsage` keyCertSign, and
+  the number of CAs below it within its `pathLenConstraint`;
+- the leaf constraints of the profile, from the table above;
+- the immediate issuer is the CA expected for the entity (see below);
+- the path ends at the pinned root CA, with at most 3 intermediate CAs
+  between the root and the leaf.
 
 Validation fails closed: any failed check raises an error.
 `validate_python_cryptography` currently catches and ignores
@@ -252,51 +306,116 @@ Validation fails closed: any failed check raises an error.
 If `cryptography`'s path validator rejects BYODA's certificates for reasons
 such as missing extended key usage, the builder uses its extension
 policies, or a path walk of its own, but never ignores the error.
-`validate_with_openssl` checks only the ECDSA path, because OpenSSL doesn't
-know the alternative extensions, so it is never the only check.
+`validate_with_openssl` and `tools/openssl-certchain.sh` check only the
+ECDSA path, because OpenSSL doesn't know the alternative extensions, so
+they are never the only check.
 
-### Validating downloaded data certificates
+### Expected identity and issuer
 
-Today, downloaded data certificates are not validated against the CA path.
-`Secret.validate` is called only by tests. `DataSecret.download` and
-`MemberDataSecret.download` trust a certificate because it arrived over a
-TLS connection, and take the common name from the certificate itself.
+Each validation states the expected identity: the profile, the entity type,
+the entity ID (member or account UUID, service ID, app ID), the service ID
+where applicable, and the network. Validation checks that:
 
-New behavior, for every download and cache of a data certificate
-(`byoda/secrets/secret.py` `Secret.download`, `byoda/secrets/data_secret.py`,
-`byoda/secrets/member_data_secret.py`, and the equivalents for service,
-account and app data secrets):
+- the leaf's common name equals the common name built from those values,
+  with the existing `create_common_name` helpers;
+- the immediate issuer is the CA that issues that entity type:
 
-- The caller states what it expects: the profile (data leaf), the entity
-  type, the entity ID (member, account or service UUID or ID), the service
-  ID where applicable, and the network.
-- The certificate and its chain are validated against the pinned root with
-  the data leaf profile.
-- The common name must equal the expected common name built from those
-  values (for example `MemberDataSecret.create_common_name`), and must be
-  issued by the CA that issues that entity type. A valid certificate of a
-  different member, service or purpose is rejected.
-- Only validated certificates are cached by fingerprint. A cache hit is
-  only used for the identity it was validated for.
+| Leaf | Immediate issuer |
+|---|---|
+| Network data | Network root CA |
+| Account data, account TLS | Network accounts CA |
+| Service CA | Network services CA |
+| Service data, service TLS | The service CA of the same service ID |
+| Members CA, apps CA | The service CA of the same service ID |
+| Member data, member TLS | The members CA of the same service ID |
+| App data, app TLS | The apps CA of the same service ID |
 
-The same validation applies to data certificate chains returned by CSR
-endpoints, such as `service_data_cert_chain` from the member registration
-endpoint.
+So a certificate with the expected common name, issued by another service's
+members CA under the same root, is rejected.
+
+### Where certificates enter a process
+
+Today, data certificates are never validated against the CA path.
+`Secret.validate` is called only by tests, and the download and load paths
+trust a certificate because it arrived over a TLS connection or from local
+storage.
+
+Every place where a certificate enters a process calls the validator with
+an expected identity before the certificate is used or cached. The known
+places are:
+
+- `Secret.download`, `DataSecret.download`, `MemberDataSecret.download`
+  (`byoda/secrets/secret.py`, `data_secret.py`, `member_data_secret.py`);
+- `Network.load_network_secrets` for the network data certificate
+  (`byoda/datamodel/network.py`, around lines 325 to 367);
+- `Service.get_csr_signature` and `Service.download_data_secret`
+  (`byoda/datamodel/service.py`, around lines 540 and 802);
+- `Member.update_registration` and `Member.download_secret`
+  (`byoda/datamodel/member.py`, around lines 716, 804 and 969);
+- `Account._create_secret` (`byoda/datamodel/account.py`, around line 232);
+- the app data certificate cache (`byoda/secrets/app_data_secret.py`,
+  around lines 155 to 190);
+- the PUT endpoints that accept an uploaded data certificate: service data
+  (`dirserver/routers/service.py`, around line 342) and member data
+  (`svcserver/routers/member.py`, around line 218). Their expected
+  identity is the authenticated caller;
+- data certificate chains returned by CSR endpoints.
+
+`from_string` itself stays a parser. To make a missed call site fail
+rather than silently trust, a secret built by `from_string` or by a
+certificate-only `load` is marked unvalidated, and `verify_message_signature`
+and key wrapping refuse an unvalidated secret. The builder adds any further
+entry points found while implementing.
+
+Endpoints that return a data certificate "chain" return only the leaf
+today (`svcserver/routers/member.py` line 162, `dirserver/routers/account.py`
+line 160, `dirserver/routers/service.py` line 292). They return the leaf
+and its intermediate CAs, without the root, so callers can validate to the
+pinned root.
+
+### Validated-certificate cache
+
+`config.data_certs`, keyed by fingerprint and `IdType` (`byoda/config.py`,
+line 141), is replaced by a cache of validated certificates:
+
+- key: (SHA-256 fingerprint, profile, entity type, entity ID, service ID,
+  network);
+- value: the certificate, its chain and the earliest `not_after` in the
+  path;
+- on each hit, the cached `not_after` is compared with the current time,
+  and an expired entry is removed and revalidated;
+- bounded size with least-recently-used eviction (builder's choice of
+  size, sized for the scale budget above).
+
+A certificate validated for one identity is never returned for another.
 
 ### CSRs and issuance
 
-A CSR for a hybrid certificate carries the subject's ML-DSA key in
-`subjectAltPublicKeyInfo` and `altSignatureAlgorithm`, and an
+A CSR for a hybrid certificate carries `subjectAltPublicKeyInfo` and
+`altSignatureAlgorithm` in its `extensionRequest` attribute, and an
 `altSignatureValue` made with the subject's ML-DSA key over the
-CertificationRequestInfo without `altSignatureValue`, encoded as for
-certificates. This proves possession of the ML-DSA private key.
+`CertificationRequestInfo` with `altSignatureValue` removed, encoded as for
+certificates and confirmed against Bouncy Castle with the same test
+vectors. This proves possession of the ML-DSA private key.
 
-`CaSecret.review_csr_crypto` keeps today's EC P-256 and ECDSA/SHA-256
-checks. For CSRs that become CA or data certificates, it requires the
-alternative key to be ML-DSA-65 and verifies the alternative signature.
-CSRs for TLS leaves must not carry the extensions. `sign_csr` copies the
-subject's alternative key into the certificate and adds the issuer's
-alternative signature.
+The CA selects the expected profile from the entity type in the CSR's
+common name, which `review_commonname` already parses (for example a
+members-data name versus a member name). It never selects it from the
+extensions present.
+
+- `CaSecret.review_csr_crypto` becomes an instance method that takes the
+  expected profile. It keeps today's EC P-256 and ECDSA/SHA-256 checks.
+  For the CA and data leaf profiles it requires the alternative key to be
+  ML-DSA-65 and verifies the alternative signature. For the TLS leaf
+  profile it rejects CSRs that carry the extensions.
+- `sign_csr` always runs the common name review and `review_csr_crypto`
+  with the profile, including when `expire` is given.
+- `sign_csr` copies the subject's alternative key into the certificate,
+  adds the issuer's alternative signature, and adds subject and authority
+  key identifiers.
+- For CA certificates, `sign_csr` sets `pathLenConstraint` to one less than
+  the issuing CA's own limit, instead of today's `path_length=None`
+  (`byoda/secrets/ca_secret.py`, around lines 401 to 455).
 
 Identity: every CSR endpoint checks that the caller is entitled to the
 identity in the CSR.
@@ -305,44 +424,50 @@ identity in the CSR.
   when the caller is authenticated, the member UUID and service ID of the
   client certificate must equal those in the CSR. Today they are not
   compared.
-- The directory server's account and service endpoints and the service
-  server's app endpoint are checked for the same comparison and fixed
-  where it is missing.
-- The unauthenticated new-member path keeps its current rule: the identity
-  must not yet be registered.
+- App registration (`svcserver/routers/app.py`, around lines 97 to 151):
+  the authenticated path accepts both app and app data CSRs, and the app
+  ID and service ID of the client certificate must equal those in the CSR.
+  Today it accepts only app CSRs, so an app data renewal falls into the
+  unauthenticated path.
+- The directory server's account and service endpoints are checked for the
+  same comparison and fixed where it is missing.
+- The unauthenticated new-entity paths keep their current rule: the
+  identity must not yet be registered.
 
-This applies to every CSR endpoint and tool: the directory server's account
-and service endpoints, the service server's member and app endpoints,
-`tools/create_network.py`, `tools/create_service_secrets.py` and
-`tools/sign_csr.py`.
+Tools that create or sign CSRs follow the same rules:
+`tools/create_network.py`, `tools/create_service_secrets.py`,
+`tools/sign_csr.py` and `tools/create_csr.py`.
 
 ### Private keys
 
-Each hybrid secret gets a second private key file: its ML-DSA-65 key. Data
-secrets also get a third: an ML-KEM-768 key, for encryption only. The
-ML-KEM public key never needs a certificate, because data is encrypted only
-to the secret's own key pair: every call to `create_shared_key` and
-`load_shared_key` is for the account's or member's own backups. All keys are
-stored as encrypted PKCS8 PEM, with the same password and storage driver as
-today's EC key. File names follow the existing pattern with a suffix
-(builder's choice, for example `-mldsa-key.pem` and `-mlkem-key.pem`).
+A hybrid secret has two private keys, EC and ML-DSA-65. A data secret has a
+third, ML-KEM-768, for encryption only. All of a secret's private keys are
+stored in its one existing key file, as consecutive encrypted PKCS8 PEM
+blocks in a fixed order (EC, ML-DSA, ML-KEM), with the same password and
+storage driver as today.
 
-Consistency rules:
-
-- Saving writes every key file, and the certificate, to temporary names
-  first and renames them only after all writes succeeded. A failed save
-  leaves the previous set intact.
-- Loading a hybrid secret requires every key file. A missing file raises an
-  error. There is no fallback to classical-only operation.
-- On load, each private key must match its public key: the EC key the
-  certificate's public key, the ML-DSA key its `subjectAltPublicKeyInfo`.
-  The ML-KEM key must match the ML-KEM public key recorded in the protected
-  shared key's envelope (see Key wrapping).
-- Restoring a secret from backup restores all of its files together. A
-  restore with a missing or mismatched file fails with an error that names
-  the file.
+- Because it is one file, saving the keys is one write: a temporary file
+  and a rename on local storage, and a single object write on cloud
+  storage. The certificate is written after the key file. A crash between
+  the two writes is detected on load by the match check below.
+- `load(with_private_key=True)` requires every key the secret's type has,
+  and checks that each matches: the EC key the certificate's public key,
+  the ML-DSA key the certificate's `subjectAltPublicKeyInfo`. The ML-KEM key
+  is checked against the ML-KEM public key hash recorded in the protected
+  shared key's envelope (see Key wrapping). A missing or mismatched key
+  raises an error that names the secret. There is no fallback to
+  classical-only operation.
+- `load(with_private_key=False)` and `from_string` need only the
+  certificate. Verification uses the EC public key and the ML-DSA public
+  key from `subjectAltPublicKeyInfo`.
+- Restoring a secret from backup restores its certificate and key file
+  together, and is subject to the same checks.
 - `save_tmp_private_key`, which writes an unencrypted key for Angie, writes
   only the EC key. It must never write an ML-DSA or ML-KEM key.
+- Every class or tool that writes keys writes the full bundle:
+  `Secret.save_private_key`, the `NetworkRootCaSecret.save` override and
+  `tools/create_csr.py`. `CertChain.save` writes only certificates and is
+  unchanged.
 
 ### Data signatures
 
@@ -357,30 +482,105 @@ signed_bytes = "BYODA-SIG" || 0x00
 ```
 
 Purposes are ASCII strings: `data-contract`, `claim`, `data-proxy-request`.
-ECDSA signs SHA-256 of `signed_bytes`. ML-DSA signs `signed_bytes` with the
-purpose as its context string. A signature made for one purpose or version
-fails for any other.
+The format version is 3 for all of them. ECDSA signs SHA-256 of
+`signed_bytes`. ML-DSA signs `signed_bytes` with the purpose as its context
+string. A signature made for one purpose or version fails for any other.
 
-`DataSecret.sign_message` takes the purpose and returns both signatures.
-`verify_message_signature` takes the expected purpose and version and
-requires both signatures.
+API:
 
-Formats, all with a new version, since nothing old needs to be read:
+- `DataSecret.sign_message(message: bytes, purpose: SignaturePurpose)`
+  returns a `HybridSignature` with two fields, `ecdsa: bytes` and
+  `mldsa: bytes`.
+- `DataSecret.verify_message_signature(message, signature: HybridSignature,
+  purpose)` requires both. The secret must be validated (see Where
+  certificates enter a process).
 
-- `MessageSignature.as_dict` (data contracts) adds `pq_signature` and
-  `pq_algorithm` next to `signature` and `hash_algorithm`, and a
-  `format_version` of 3.
-- Claims add the ML-DSA signature next to `signature`, with
-  `signature_format_version` 3. Claim fields are defined in the service
-  schemas, so the claim objects in `tests/collateral/byotube.json` and
-  `tests/collateral/addressbook.json` gain a required `pq_signature`
-  field. The BYO.Tube contract gets a new version, signed with the new
-  hybrid network and service data secrets (my call). Repos that create or
-  store claims through these libraries, such as byomod and byotube, need
-  the same field.
-- Data-proxy requests carry the ML-DSA signature with
-  `signature_format_version` 3. `DataProxy.verify_signature` accepts only
-  version 3; versions 1 and 2 are removed.
+On the wire, the two signatures always travel as two separate Base64
+fields. Each format below names them.
+
+**Data contracts.** `message` is the schema string, as today.
+`MessageSignature.as_dict` returns:
+
+```json
+{
+  "format_version": 3,
+  "hash_algorithm": "SHA256",
+  "signature": "<Base64 ECDSA>",
+  "pq_algorithm": "ML-DSA-65",
+  "pq_signature": "<Base64 ML-DSA>"
+}
+```
+
+`MessageSignature.from_dict` (`byoda/util/message_signature.py`) and
+`Schema.verify_signature` (`byoda/datamodel/schema.py`) reject a dict
+without `format_version` 3 or without either signature.
+
+**Claims.** Version 1 concatenates field values without separators
+(`Claim._get_bytes`, `byoda/datamodel/claim.py`, around lines 423 to 460),
+so different claims can produce the same bytes. Version 3 replaces it:
+
+```text
+message = orjson.dumps(
+    {
+        "claim": {<each field in CLAIM_FORMAT_VERSION[3]
+                   ['additional_claim_fields']>: <value>},
+        "object": {<each field in object_fields>: data[field]},
+    },
+    option=orjson.OPT_SORT_KEYS,
+)
+```
+
+- `additional_claim_fields` for version 3 is version 1's list.
+  `signature` and `pq_signature` are never in it.
+  `signature_format_version` is set to 3 before the message is built.
+- Datetimes are ISO 8601 strings in UTC, UUIDs strings, lists JSON arrays,
+  as orjson serializes them. A missing object field raises an error, as
+  today.
+- The claim stores `signature` (ECDSA, Base64) and `pq_signature` (ML-DSA,
+  Base64), with `signature_format_version` 3.
+
+Code to update: `CLAIM_FIELDS` and `CLAIM_FORMAT_VERSION`
+(`byoda/datamodel/claim.py`, around lines 48 to 83), `Claim.create_signature`
+(which hard-codes version 1, around line 377), `Claim._get_bytes`,
+`Claim.verify_signature`, `from_model`, `from_dict`, `as_dict` and
+`store_claim`, the `Claim` model in `byoda/models/content_key.py` (around
+lines 19 to 102), and `tools/sign_claims.py`. The claim objects in
+`tests/collateral/byotube.json` and `tests/collateral/addressbook.json`
+gain a required `pq_signature` string. The BYO.Tube contract gets a new
+version, signed with the new hybrid network and service data secrets.
+Repos that create or store claims through these libraries, such as byomod
+and byotube, need the same field.
+
+**Data-proxy requests.** `message` is version 2's canonical JSON envelope
+with `signature_format_version` 3:
+
+```text
+message = orjson.dumps(
+    {
+        "signature_format_version": 3,
+        "service_id": service_id,
+        "relations": relations,
+        "timestamp": timestamp,
+        "origin_member_id": origin_member_id,
+        "filters": filters,
+    },
+    option=orjson.OPT_SORT_KEYS,
+)
+```
+
+Nested and logical filters are included as they are in version 2. The ECDSA
+signature travels in the existing `origin_signature` field, and the ML-DSA
+signature in a new `origin_pq_signature` field.
+
+Code to update: `QueryModel` and `UpdatesModel`
+(`byoda/models/data_api_models.py`, around lines 184 to 195) gain
+`origin_pq_signature`; `check_signature_format_version` (around line 119)
+accepts only 3; `DataProxy._create_plaintext`, `create_signature` and
+`verify_signature` (`byoda/datamodel/data_proxy.py`, around lines 429 to
+547) support only version 3, with no default; and
+`MemberData._get_data_from_pods_recursively`
+(`byoda/datamodel/memberdata.py`, around lines 642 to 650) always uses
+version 3. A missing version, or version 1 or 2, is rejected everywhere.
 
 Verification rejects a signature that lacks its post-quantum part, whatever
 version it claims.
@@ -391,11 +591,18 @@ Fernet is replaced by AES-256-GCM. The data key (today's shared key)
 becomes 32 random bytes. It is never used directly to encrypt: every file
 and message gets its own key derived from it.
 
+Callers pass a `context` string that names what is encrypted, for example
+`sqlite-backup:<database name>` or `document:<document name>`. It is a
+logical name, not a storage path, so moving a file doesn't break it. A
+file or message decrypts only under the context it was encrypted for, so
+one valid backup can't be substituted for another.
+
 Messages (`encrypt`/`decrypt`, used by the document store):
 
 ```text
 salt     = 16 random bytes
-msg_key  = HKDF-SHA256(ikm=data_key, salt=salt, info="BYODA-MSG-v1", L=32)
+msg_key  = HKDF-SHA256(ikm=data_key, salt=salt,
+                       info="BYODA-MSG-v1" || 0x00 || context, L=32)
 nonce    = 12 random bytes
 aad      = u8(1) || salt
 output   = u8(1) || salt || nonce || AES-256-GCM(msg_key, nonce, data, aad)
@@ -405,20 +612,28 @@ Files (`encrypt_file`/`decrypt_file`, used by SQLite and Postgres backups):
 
 ```text
 header    = "BYODAENC" || u8(1) || file_id         (file_id: 32 random bytes)
-file_key  = HKDF-SHA256(ikm=data_key, salt=file_id, info="BYODA-FILE-v1",
-                        L=32)
-chunk i   = u32le(len(ct)) || ct
+file_key  = HKDF-SHA256(ikm=data_key, salt=file_id,
+                        info="BYODA-FILE-v1" || 0x00 || context, L=32)
+chunk i   = u32le(len(ct)) || ct                    (i = 0, 1, 2, ...)
 ct        = AES-256-GCM(file_key, nonce_i, plaintext_i, aad_i)
 nonce_i   = u32be(0) || u64be(i)
 aad_i     = header || u64be(i) || u8(final)
 ```
 
+- Chunks hold 65,536 bytes of plaintext, except the last, which may be
+  shorter. This also fixes today's `block_size = 1 << 16 - 4`, which is
+  4,096 because of operator precedence.
 - `final` is 1 on the last chunk and 0 on all others. The writer reads one
   chunk ahead to know which is last.
 - An empty file is a single empty chunk with `final` 1.
+- On decryption, a chunk length above 65,536 + 16 bytes is rejected before
+  anything is read or allocated.
 - Decryption rejects: a wrong magic or version; a chunk that fails
   authentication; end of file before a chunk with `final` 1; any data
   after it.
+- `decrypt_file` writes to a temporary file and renames it to the target
+  only after the final chunk is verified. On any failure the temporary file
+  is removed and the target is untouched.
 - Because each file has its own key and the header is in every chunk's
   associated data, a chunk can't be moved to another file, reordered,
   dropped or truncated without detection.
@@ -426,14 +641,18 @@ aad_i     = header || u64be(i) || u8(final)
 ### Key wrapping
 
 The data key is wrapped for the secret's own key pair with both algorithms.
+`create_shared_key` loses its `target_secret` parameter: wrapping is only
+ever for the secret's own keys, whose ML-KEM key is in its own key file.
+The test that wraps for another secret (`tests/unit/secret_test.py`, around
+lines 702 to 725) is removed.
 
 ```text
 eph        = new ECDH P-256 key pair
-ss_ec      = ECDH(eph.private, recipient EC public key)       (32 bytes)
-(ss_kem, ct_kem) = ML-KEM-768.Encaps(recipient ML-KEM public key)
+ss_ec      = ECDH(eph.private, own EC public key)              (32 bytes)
+(ss_kem, ct_kem) = ML-KEM-768.Encaps(own ML-KEM public key)
                                        (32 bytes, 1,088 bytes)
-info       = "BYODA-KEYWRAP-v1" || ct_kem || eph_pub || rcpt_ec_pub
-             || rcpt_kem_pub
+info       = "BYODA-KEYWRAP-v1" || ct_kem || eph_pub || own_ec_pub
+             || own_kem_pub
 wrap_key   = HKDF-SHA256(ikm = ss_kem || ss_ec, salt = 32 zero bytes,
                          info = info, L = 32)
 nonce      = 12 random bytes
@@ -447,9 +666,9 @@ concatenation is unambiguous.
 
 The envelope stays JSON, with Base64 fields: `algorithm`
 (`MLKEM768-ECDHP256-HKDF-SHA256-AESGCM256`), `ephemeral_public_key`,
-`kem_ciphertext`, `recipient_kem_public_key_sha256`, `nonce` and
-`ciphertext`. Unwrapping checks that the SHA-256 of its own ML-KEM public
-key matches, and rejects any other algorithm, including today's
+`kem_ciphertext`, `kem_public_key_sha256`, `nonce` and `ciphertext`.
+Unwrapping checks that the SHA-256 of its own ML-KEM public key matches,
+and rejects any other algorithm, including today's
 `ECDH-P256-HKDF-SHA256-AESGCM`.
 
 Test vectors with fixed keys and randomness are committed under
@@ -462,32 +681,47 @@ accounts and members.
 
 ### TLS
 
-Angie, on Ubuntu 26.10, has two kinds of server:
+Angie, on Ubuntu 26.10, has two kinds of server, told apart by the
+certificate they present:
 
-- **Mandatory hybrid:** servers that check client certificates
-  (`ssl_verify_client on` or `optional`), which serve mTLS between pods,
-  services and the directory. TLS 1.3 only, groups `X25519MLKEM768` only.
-  All their clients are our own Python code, so no classical fallback is
-  needed, and a client that can't negotiate the hybrid group fails. This
-  is where the hybrid requirement is enforced, since Python clients can't
-  restrict what they offer.
-- **Opportunistic hybrid:** all other servers, including those with Let's
-  Encrypt certificates and the pod server that presents a BYODA certificate
-  with `ssl_verify_client off`. Groups `X25519MLKEM768:X25519:secp384r1`,
-  with TLS 1.2 kept for clients that lack hybrid support (my call; tighten
-  them once their clients are known to be ours).
-- Upstream connections from Angie (`proxy_ssl_*`): offer `X25519MLKEM768`
-  first. Where the upstream is one of our mandatory-hybrid servers, offer
-  only `X25519MLKEM768`.
+- **Mandatory hybrid:** every server that presents a BYODA CA certificate.
+  Browsers don't trust BYODA's CAs, so only BYODA's own clients can
+  connect. This covers the service server (`svcserver/files/service.conf`,
+  `docs/files/angie-service.conf`) and the pod's servers that present a
+  BYODA certificate, with or without client-certificate checks
+  (`podserver/files/virtualserver.conf.jinja2`). Directives in each such
+  `server` block:
+
+  ```nginx
+  ssl_protocols  TLSv1.3;
+  ssl_ecdh_curve X25519MLKEM768;
+  ```
+
+- **Opportunistic hybrid:** every server that presents a Let's Encrypt
+  certificate, including `dir.byoda.net`
+  (`docs/files/dirserver-angie-virtualserver.conf`, also over QUIC) and the
+  pod's custom-domain server. Directives in each such `server` block:
+
+  ```nginx
+  ssl_protocols  TLSv1.3 TLSv1.2;
+  ssl_ecdh_curve X25519MLKEM768:X25519:secp384r1;
+  ```
+
+- The global `ssl_ecdh_curve secp384r1` lines
+  (`podserver/files/angie/angie.conf`, line 76; `docs/files/angie.conf`,
+  line 37) are removed, so they can't exclude the hybrid group.
+- Upstream connections from Angie (`svcserver/files/api.conf` and the
+  directory-server proxy in `docs/infrastructure/directoryserver.md`)
+  use `proxy_ssl_conf_command Groups X25519MLKEM768` when the upstream is
+  a mandatory-hybrid server, and `X25519MLKEM768:X25519:secp384r1`
+  otherwise.
+- `ssl_verify_depth` and `proxy_ssl_verify_depth` are set to 3 everywhere
+  (the number of intermediate CAs allowed), replacing today's mix of 2, 4
+  and 5.
 - Access logs include `$ssl_curve`, so the negotiated group can be checked
   in production.
 
-Files to update include `podserver/files/angie/angie.conf`,
-`podserver/files/virtualserver.conf.jinja2`,
-`svcserver/files/service.conf`, `svcserver/files/api.conf`,
-`docs/files/angie.conf` and the directory-server Angie configuration
-(`docs/files/dirserver-angie-virtualserver.conf`,
-`docs/infrastructure/directoryserver.md`).
+`Dockerfile-angie` moves to `FROM ubuntu:26.10`.
 
 Python clients (`ApiClient`, the websocket clients, `updates_listener`)
 offer X25519MLKEM768 first through OpenSSL 3.5's defaults. When the Python
@@ -498,41 +732,49 @@ version provides a way to set the client group list, set it explicitly.
 Unit tests, under `tests/unit`:
 
 - Root CA pinning: a matching root is accepted; a valid, independently
-  generated hybrid root is rejected, whether downloaded or found in local
-  storage, and is not saved.
+  generated hybrid root is rejected through `load`, `from_string` and
+  `save`, whether downloaded or found in local storage, and is not saved;
+  `create_network.py` refuses to create a root without `--new-root`.
 - Hybrid certificate issue and validation, root to data certificate, for
   every profile.
 - Path rejection cases: a tampered ECDSA signature; a tampered ML-DSA
   signature; a valid ML-DSA path with an invalid ECDSA path, and the
   reverse; each of the three extensions removed; an extension copied from
-  another certificate; an ML-DSA key of the wrong parameter set; an expired
-  intermediate; a violated path-length or CA constraint; a chain longer
-  than 5.
-- Profile selection: a TLS leaf presented where a data leaf is expected is
-  rejected; a data leaf without extensions is rejected, not validated as a
-  TLS leaf.
-- Downloaded data certificates: a valid hybrid certificate of another
-  member, another service or another purpose is rejected, and is not
-  cached.
+  another certificate; a duplicate extension; an unknown critical
+  extension; an ML-DSA key of the wrong parameter set; mismatched issuer
+  name or key identifier; an expired intermediate; a violated path-length
+  or CA constraint; more than 3 intermediates.
+- Profile and issuer selection: a TLS leaf presented where a data leaf is
+  expected, and the reverse; a data leaf without extensions; a certificate
+  with the expected common name issued by another service's CA.
+- Entry points: each listed entry point rejects a valid hybrid certificate
+  of another member, service, app or purpose, and doesn't cache it; an
+  unvalidated secret can't verify signatures or wrap keys.
+- Cache: a hit for another identity misses; an expired entry is
+  revalidated.
 - Independent encodings: the Bouncy Castle vectors verify; certificates
-  produced by BYODA verify in Bouncy Castle (this check may run as an
+  and CSRs produced by BYODA verify in Bouncy Castle (this may run as an
   integration test if it needs a JVM).
 - CSRs: no alternative key; a bad alternative signature; extensions on a
-  TLS CSR; an authenticated member requesting a certificate for another
-  member UUID or service ID.
+  TLS CSR; `sign_csr` with `expire` still reviews; path length on issued
+  CA certificates; an authenticated member requesting another member's
+  UUID or service ID; an authenticated app data renewal, and one for
+  another app ID.
 - Data signatures: round trip for each purpose; rejection when either
   signature is missing or tampered; a signature replayed under another
-  purpose or version; format versions 1 and 2.
-- Messages: round trip; tampering; the wrong version.
+  purpose or version; data-proxy format versions none, 1 and 2; claim
+  version 1; contract dicts without `format_version` 3.
+- Messages: round trip; tampering; the wrong version; the wrong context.
 - Files: round trip; a chunk swapped in from another file encrypted with
-  the same data key; reordered, dropped and truncated chunks; an empty
-  file; a file that is an exact multiple of the chunk size; data after the
-  final chunk.
+  the same data key; a whole file decrypted under another context;
+  reordered, dropped and truncated chunks; an empty file; a file that is an
+  exact multiple of the chunk size; data after the final chunk; an
+  oversized chunk length; no output left behind after a failure.
 - Key wrapping: the test vectors; tampering of each envelope field; the old
   algorithm rejected; a mismatched ML-KEM key.
-- Private keys: a missing key file; mismatched key pairs; a failed save
-  leaves the previous files intact; `save_tmp_private_key` writes only the
-  EC key.
+- Private keys: a key file missing a key; mismatched key pairs; a
+  certificate-only load needing no key file; `save_tmp_private_key` writes
+  only the EC key; the root CA save keeps its ML-DSA key.
 
 Integration tests, under `tests/integration`:
 
@@ -540,18 +782,19 @@ Integration tests, under `tests/integration`:
   pod to directory, service server to directory, Angie to upstream), the
   negotiated group is X25519MLKEM768. A client offering only classical
   groups is rejected by every mandatory-hybrid server.
+- The scale-budget benchmark.
 - The existing functional flow (create network, register service, create
   account and member, sign data contract) passes with hybrid secrets.
 
 ## Left to the builder
 
 - The ASN.1 library for `PreTbsCertificate` handling, Python or Rust.
-- The file names for the additional private keys.
-- How to structure the code: for example a `HybridSignature` helper and a
-  `CertValidator` with one method per profile, used by `Secret`,
-  `CaSecret` and `DataSecret`.
+- The size of the validated-certificate cache.
+- How to structure the code beyond the names this document fixes
+  (`CertValidator`, `HybridSignature`, `SignaturePurpose`).
 - Whether `cryptography`'s path validator, with its extension policies, can
   serve the ECDSA path, or a path walk of its own is needed.
+- Further certificate entry points found while implementing.
 
 ## Follow-ups
 
