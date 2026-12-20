@@ -269,12 +269,14 @@ class Network:
                     f'{secret.private_key_file}'
                 )
             await secret.load(password=password)
+            secret.validate_cached()
             return secret
 
         csr: CSR = await secret.create_csr()
         issuing_ca.review_csr(csr, source=CsrSource.LOCAL)
         certchain = issuing_ca.sign_csr(csr)
         secret.from_signed_cert(certchain)
+        secret.validate_cached()
         await secret.save(password=password, overwrite=True)
 
         return secret
@@ -288,14 +290,17 @@ class Network:
         await self.accounts_ca.load(
             with_private_key=True, password=self.private_key_password
         )
+        self.accounts_ca.validate_cached()
         self.services_ca = NetworkServicesCaSecret(self.paths)
         await self.services_ca.load(
             with_private_key=True, password=self.private_key_password
         )
+        self.services_ca.validate_cached()
         self.data_secret = NetworkDataSecret(self.paths)
         await self.data_secret.load(
             with_private_key=True, password=self.private_key_password
         )
+        self.data_secret.validate_cached()
 
     async def load_network_secrets(self, root_ca: NetworkRootCaSecret = None,
                                    storage_driver: FileStorage = None) -> None:
@@ -323,6 +328,7 @@ class Network:
             await self.data_secret.load(
                 with_private_key=True, password=self.private_key_password
             )
+            self.data_secret.validate_cached()
         elif ServerRole.Test in self.roles:
             # HACK: setting renew to True to avoid exception when secret
             # already exists. As this is for a test case, we don't really care

@@ -9,6 +9,7 @@ Cert manipulation signing data by an app
 
 from uuid import UUID
 from copy import copy
+from typing import ClassVar
 from typing import TypeVar
 from typing import override
 from logging import Logger
@@ -35,6 +36,16 @@ Network = TypeVar('Network')
 
 class AppDataSecret(DataSecret):
     __slots__: list[str] = ['app_id', 'service_id', 'network', 'fqdn', 'paths']
+    profile: ClassVar[CertProfile] = CertProfile.DATA_LEAF
+
+    @override
+    def expected_identity(self) -> ExpectedIdentity:
+        return ExpectedIdentity(
+            id_type=IdType.APP_DATA,
+            network=self._network_name(),
+            entity_id=self.app_id,
+            service_id=self.service_id,
+        )
 
     @override
     def __init__(self, app_id: UUID, service_id: int,

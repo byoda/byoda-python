@@ -8,6 +8,7 @@ Service secret
 '''
 
 from copy import copy
+from typing import ClassVar
 from typing import TypeVar
 from typing import override
 from logging import Logger
@@ -20,6 +21,8 @@ from byoda.util.paths import Paths
 from byoda.datatypes import TEMP_SSL_DIR
 from byoda.datatypes import IdType, EntityId
 
+from .cert_validator import CertProfile
+from .cert_validator import ExpectedIdentity
 from .secret import Secret
 
 _LOGGER: Logger = getLogger(__name__)
@@ -29,6 +32,15 @@ Network = TypeVar('Network', bound='Network')
 
 class ServiceSecret(Secret):
     __slots__: list[str] = ['network', 'service_id']
+    profile: ClassVar[CertProfile] = CertProfile.TLS_LEAF
+
+    @override
+    def expected_identity(self) -> ExpectedIdentity:
+        return ExpectedIdentity(
+            id_type=IdType.SERVICE,
+            network=self._network_name(),
+            service_id=self.service_id,
+        )
 
     @override
     def __init__(self, service_id: int, network: Network) -> None:

@@ -8,6 +8,7 @@ Cert manipulation for data of an account
 
 from uuid import UUID
 from copy import copy
+from typing import ClassVar
 from typing import TypeVar
 from typing import override
 from logging import Logger
@@ -19,6 +20,8 @@ from byoda.util.paths import Paths
 
 from byoda.datatypes import IdType
 
+from .cert_validator import CertProfile
+from .cert_validator import ExpectedIdentity
 from .data_secret import DataSecret
 
 _LOGGER: Logger = getLogger(__name__)
@@ -32,6 +35,15 @@ class AccountDataSecret(DataSecret):
     '''
 
     __slots__: list[str] = ['account_id', 'account', 'network']
+    profile: ClassVar[CertProfile] = CertProfile.DATA_LEAF
+
+    @override
+    def expected_identity(self) -> ExpectedIdentity:
+        return ExpectedIdentity(
+            id_type=IdType.ACCOUNT_DATA,
+            network=self._network_name(),
+            entity_id=self.account_id,
+        )
 
     @override
     def __init__(self, account: str = 'pod', account_id: UUID = None,

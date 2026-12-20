@@ -521,12 +521,13 @@ class Member:
 
         if self.tls_secret and await self.tls_secret.cert_file_exists():
             self.tls_secret = MemberSecret(
-                None, self.service_id, self.account
+                self.member_id, self.service_id, self.account
             )
             _LOGGER.debug('Loading member TLS secret', extra=self.log_extra)
             await self.tls_secret.load(
                 with_private_key=True, password=self.private_key_password
             )
+            self.tls_secret.validate_cached()
             self.member_id = self.tls_secret.member_id
         else:
             _LOGGER.debug('Creating member TLS secret', extra=self.log_extra)
@@ -552,6 +553,7 @@ class Member:
                 with_private_key=True, password=self.private_key_password
 
             )
+            self.data_secret.validate_cached()
         else:
             _LOGGER.debug('Creating member data secret', extra=self.log_extra)
             self.data_secret = await self._create_secret(
@@ -600,7 +602,8 @@ class Member:
                     'Not creating new private key for secret because '
                     f'the renew flag is not set for {type(secret)}'
                 )
-            secret.load(with_private_key=True)
+            await secret.load(with_private_key=True)
+            secret.validate_cached()
 
         if not issuing_ca:
             if secret_cls != MemberSecret and secret_cls != MemberDataSecret:
@@ -618,6 +621,7 @@ class Member:
             issuing_ca.review_csr(csr, source=CsrSource.LOCAL)
             certchain = issuing_ca.sign_csr(csr)
             secret.from_signed_cert(certchain)
+            secret.validate_cached()
             await secret.save(password=self.private_key_password)
 
         return secret
@@ -628,17 +632,19 @@ class Member:
         '''
 
         self.tls_secret = MemberSecret(
-            None, self.service_id, self.account
+            self.member_id, self.service_id, self.account
         )
         await self.tls_secret.load(
             with_private_key=True, password=self.private_key_password
         )
+        self.tls_secret.validate_cached()
         self.member_id = self.tls_secret.member_id
 
         self.data_secret = MemberDataSecret(self.member_id, self.service_id)
         await self.data_secret.load(
             with_private_key=True, password=self.private_key_password
         )
+        self.data_secret.validate_cached()
 
     def create_jwt(self, target_id: UUID = None, target_type: IdType = None,
                    expiration_seconds: int = 365 * 24 * 60 * 60) -> JWT:
@@ -716,6 +722,7 @@ class Member:
         secret.from_string(
             cert_data['signed_cert'], certchain=cert_data['cert_chain']
         )
+        secret.validate_cached()
         await secret.save(password=self.private_key_password)
 
         # Register with the Directory server so a DNS record gets

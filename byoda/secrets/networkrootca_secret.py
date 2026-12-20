@@ -8,6 +8,7 @@ Cert manipulation of network secrets: root CA
 
 import os
 from copy import copy
+from typing import ClassVar
 from typing import override
 from logging import Logger
 from logging import getLogger
@@ -29,6 +30,7 @@ from .secret import CSR
 from .ca_secret import CaSecret
 from .cert_validator import CertProfile
 from .cert_validator import CertValidator
+from .cert_validator import ExpectedIdentity
 
 _LOGGER: Logger = getLogger(__name__)
 
@@ -45,6 +47,14 @@ class RootCaPinError(ValueError):
 
 class NetworkRootCaSecret(CaSecret):
     __slots__: list[str] = ['network', 'new_root', 'created_here']
+    profile: ClassVar[CertProfile] = CertProfile.ROOT_CA
+
+    @override
+    def expected_identity(self) -> ExpectedIdentity:
+        return ExpectedIdentity(
+            id_type=IdType.NETWORK_DATA,
+            network=self._network_name(),
+        )
 
     # CSRs that we are willing to sign and what we set for their expiration
     _ACCEPTED_CSRS: dict[IdType, int] = {

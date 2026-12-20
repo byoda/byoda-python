@@ -8,6 +8,7 @@ Cert manipulation for apps
 
 from uuid import UUID
 from copy import copy
+from typing import ClassVar
 from typing import TypeVar
 from typing import override
 from logging import Logger
@@ -20,6 +21,8 @@ from byoda.util.paths import Paths
 from byoda.datatypes import IdType
 from byoda.datatypes import TEMP_SSL_DIR
 
+from .cert_validator import CertProfile
+from .cert_validator import ExpectedIdentity
 from .secret import Secret
 
 _LOGGER: Logger = getLogger(__name__)
@@ -31,6 +34,16 @@ Network = TypeVar('Network')
 
 class AppSecret(Secret):
     __slots__: list[str] = ['app_id', 'service_id', 'network', 'fqdn']
+    profile: ClassVar[CertProfile] = CertProfile.TLS_LEAF
+
+    @override
+    def expected_identity(self) -> ExpectedIdentity:
+        return ExpectedIdentity(
+            id_type=IdType.APP,
+            network=self._network_name(),
+            entity_id=self.app_id,
+            service_id=self.service_id,
+        )
 
     @override
     def __init__(self, app_id: UUID, service_id: int, network: Network):

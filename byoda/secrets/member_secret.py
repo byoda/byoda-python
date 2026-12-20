@@ -8,6 +8,7 @@ Cert manipulation for accounts and members
 
 from uuid import UUID
 from copy import copy
+from typing import ClassVar
 from typing import Self
 from typing import override
 from typing import TypeVar
@@ -21,6 +22,8 @@ from byoda.util.paths import Paths
 from byoda.datatypes import IdType
 from byoda.datatypes import TEMP_SSL_DIR
 
+from .cert_validator import CertProfile
+from .cert_validator import ExpectedIdentity
 from .secret import Secret
 
 _LOGGER: Logger = getLogger(__name__)
@@ -31,6 +34,16 @@ Network = TypeVar('Network')
 
 class MemberSecret(Secret):
     __slots__: list[str] = ['member_id', 'network', 'service_id', 'account_id']
+    profile: ClassVar[CertProfile] = CertProfile.TLS_LEAF
+
+    @override
+    def expected_identity(self) -> ExpectedIdentity:
+        return ExpectedIdentity(
+            id_type=IdType.MEMBER,
+            network=self._network_name(),
+            entity_id=self.member_id,
+            service_id=self.service_id,
+        )
 
     @override
     def __init__(self, member_id: UUID, service_id: int,

@@ -7,6 +7,7 @@ Cert manipulation for data of an account
 '''
 
 from copy import copy
+from typing import ClassVar
 from typing import override
 from logging import Logger
 from logging import getLogger
@@ -16,6 +17,8 @@ from cryptography.x509 import CertificateSigningRequest
 from byoda.util.paths import Paths
 
 from byoda.datatypes import IdType
+from .cert_validator import CertProfile
+from .cert_validator import ExpectedIdentity
 from .data_secret import DataSecret
 
 _LOGGER: Logger = getLogger(__name__)
@@ -23,6 +26,14 @@ _LOGGER: Logger = getLogger(__name__)
 
 class NetworkDataSecret(DataSecret):
     __slots__: list[str] = ['network']
+    profile: ClassVar[CertProfile] = CertProfile.DATA_LEAF
+
+    @override
+    def expected_identity(self) -> ExpectedIdentity:
+        return ExpectedIdentity(
+            id_type=IdType.NETWORK_DATA,
+            network=self._network_name(),
+        )
 
     @override
     def __init__(self, paths: Paths) -> None:

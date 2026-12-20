@@ -204,6 +204,8 @@ async def setup_account(
         await account.data_secret.load(
             with_private_key=True, password=data['private_key_password']
         )
+    account.tls_secret.validate_cached()
+    account.data_secret.validate_cached()
     account.data_secret.create_shared_key()
     await account.register()
 

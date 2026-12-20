@@ -35,6 +35,7 @@ from .secret import Secret
 from .secret import CertChain
 from . import altsig
 from .cert_validator import CertProfile
+from .cert_validator import ExpectedIdentity
 
 _LOGGER: Logger = getLogger(__name__)
 
@@ -57,6 +58,16 @@ class CaSecret(Secret):
     __slots__: list[str] = []
 
     HYBRID: ClassVar[bool] = True
+    profile: ClassVar[CertProfile] = CertProfile.INTERMEDIATE_CA
+
+    @override
+    def expected_identity(self) -> ExpectedIdentity:
+        service_id: int | None = getattr(self, 'service_id', None)
+        return ExpectedIdentity(
+            id_type=self.id_type,
+            network=self._network_name(),
+            service_id=service_id,
+        )
 
     # How long before the expiration of a CA cert we want to renew it
     # and how long before the expiration renewal is needed

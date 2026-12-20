@@ -473,12 +473,14 @@ class Service:
                     'Not creating new private key for secret because '
                     f'the renew flag is not set for {type(secret)}'
                 )
-            secret.load(with_private_key=True)
+            await secret.load(with_private_key=True)
+            secret.validate_cached()
 
         csr: CSR = await secret.create_csr()
         await self.get_csr_signature(
             secret, csr, issuing_ca, private_key_password=private_key_password
         )
+        secret.validate_cached()
         if not secret.cert_chain and issuing_ca:
             secret.cert_chain += [issuing_ca.cert + issuing_ca.cert_chain]
 
@@ -730,6 +732,7 @@ class Service:
                 await self.service_ca.load(
                     with_private_key=True, password=service_ca_password
                 )
+                self.service_ca.validate_cached()
             else:
                 await self.service_ca.load(with_private_key=False)
 
@@ -740,6 +743,8 @@ class Service:
             await self.apps_ca.load(
                 with_private_key=with_private_key, password=password
             )
+            if with_private_key:
+                self.apps_ca.validate_cached()
 
         if not self.members_ca:
             self.members_ca = MembersCaSecret(
@@ -748,6 +753,8 @@ class Service:
             await self.members_ca.load(
                 with_private_key=with_private_key, password=password
             )
+            if with_private_key:
+                self.members_ca.validate_cached()
 
         if not self.tls_secret:
             self.tls_secret = ServiceSecret(
@@ -756,6 +763,8 @@ class Service:
             await self.tls_secret.load(
                 with_private_key=with_private_key, password=password
             )
+            if with_private_key:
+                self.tls_secret.validate_cached()
 
         if not self.data_secret:
             await self.load_data_secret(with_private_key, password=password)
@@ -798,6 +807,8 @@ class Service:
                 await self.data_secret.load(
                     with_private_key=with_private_key, password=password
                 )
+                if with_private_key:
+                    self.data_secret.validate_cached()
 
     async def download_data_secret(self, save: bool = True,
                                    failhard: bool = False) -> str | None:

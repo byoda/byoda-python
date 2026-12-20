@@ -110,6 +110,9 @@ class Secret:
     # Does this type of secret have an ML-KEM key for encryption?
     KEM: ClassVar[bool] = False
 
+    # The validation profile for this type of secret
+    profile: ClassVar[CertProfile]
+
     # How long before the expiration of the cert we want to renew it
     # and how long before the expiration renewal is needed
     RENEW_WANTED: timedelta = timedelta(days=180)
@@ -616,9 +619,33 @@ class Secret:
             f'Could not load the pinned root CA for network {network_name}'
         )
 
+    def _network_name(self) -> str:
+        '''
+        Returns the name of the network this secret was constructed for
+        '''
+
+        network = getattr(self, 'network', None)
+        if isinstance(network, str):
+            return network
+        if network is not None:
+            name: str | None = getattr(network, 'name', None)
+            if name is not None:
+                return str(name)
+        raise CertValidationError(
+            f'Secret {self._secret_name()} has no network'
+        )
+
+    def expected_identity(self) -> ExpectedIdentity:
+        '''
+        Returns the identity this secret was constructed for, never built
+        from the certificate
+        '''
+
+        raise NotImplementedError
+
     def validate(self, profile: CertProfile,
                  expected: ExpectedIdentity | None,
-                 root_ca: CaSecret | None = None) -> None:
+                 root_ca: CaSecret | None = None) -> datetime:
         '''
         Validate that the cert and its certchain are anchored to the root cert
         using the given validation profile and expected identity. This does
@@ -628,7 +655,7 @@ class Secret:
         :param expected: the expected identity of the certificate
         :param root_ca: the self-signed root CA to validate against. If None,
         the pinned root CA of the secret's network is loaded
-        :returns: (none)
+        :returns: the earliest not_after on the validated path
         :raises: CertValidationError if the certchain is invalid
         '''
 
@@ -643,21 +670,55 @@ class Secret:
                 'The root CA must be a network root CA that passed the pin '
                 'check'
             )
-        self.validate_python_cryptography(profile, expected, root_ca)
+        not_after: datetime = self.validate_python_cryptography(
+            profile, expected, root_ca
+        )
         self.validated = True
+        return not_after
+
+    def validate_cached(
+        self, expected: ExpectedIdentity | None = None
+    ) -> None:
+        '''
+        Validates the certificate using the validated-certificate cache.
+        On a cache hit the secret is marked validated without validating
+        the certificate path again.
+        '''
+
+        from byoda import config
+
+        expected_identity: ExpectedIdentity = \
+            expected or self.expected_identity()
+        fingerprint: bytes = self.fingerprint()
+        cached: tuple[x509.Certificate, list[x509.Certificate]] | None = \
+            config.validated_certs.get(
+                fingerprint, self.profile, expected_identity
+            )
+        if cached is not None:
+            self.validated = True
+            return
+
+        not_after: datetime = self.validate(
+            self.profile, expected_identity
+        )
+        cert: x509.Certificate = self.cert
+        config.validated_certs.put(
+            fingerprint, self.profile, expected_identity, cert,
+            list(self.cert_chain or []), not_after,
+        )
 
     def validate_python_cryptography(
         self,
         profile: CertProfile,
         expected: ExpectedIdentity | None,
         root_ca: CaSecret,
-    ) -> None:
+    ) -> datetime:
         if not self.cert:
             raise CertValidationError(
                 f'Secret {self._secret_name()} has no certificate'
             )
         validator: CertValidator = CertValidator(root_ca.cert)
-        validator.validate(
+        return validator.validate(
             self.cert, list(self.cert_chain or []), profile, expected
         )
 
