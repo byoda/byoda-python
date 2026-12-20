@@ -506,5 +506,8 @@ class DataSecret(Secret):
             url, root_ca_filepath=ca_filepath, network_name=network_name,
             fingerprint=fingerprint
         )
+        if cert_data is not None:
+            self.from_string(cert_data)
+            self.validate_cached()
 
         return cert_data

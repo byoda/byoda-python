@@ -149,6 +149,7 @@ class AppServer(Server):
 
         try:
             await secret.load(with_private_key=False)
+            secret.validate_cached()
         except FileNotFoundError:
             secret = await secret.download(
                 jwt.issuer_id, self.service.service_id,

@@ -230,11 +230,11 @@ class ServiceServer(Server):
         key of all member secrets
         '''
         secret: MemberDataSecret = MemberDataSecret(
-            jwt.issuer_id, jwt.service_id, None,
-            config.server.service.network
+            jwt.issuer_id, jwt.service_id, None
         )
 
         await secret.load(with_private_key=False)
+        secret.validate_cached()
 
         return secret
 

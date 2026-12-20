@@ -26,6 +26,7 @@ from byoda.servers.server import Server
 from byoda import config
 
 from .cert_validator import CertProfile
+from .cert_validator import CertValidationError
 from .cert_validator import ExpectedIdentity
 from .data_secret import DataSecret
 
@@ -162,7 +163,14 @@ class AppDataSecret(DataSecret):
             Paths.APP_DATACERT_DOWNLOAD, app_id=self.app_id
         )
 
-        return await super().download(url, fingerprint=fingerprint)
+        cert_data: str | None = await super().download(
+            url, fingerprint=fingerprint
+        )
+        if cert_data is not None and not self.validated:
+            self.from_string(cert_data)
+            self.validate_cached()
+
+        return cert_data
 
     async def download_cert(self, fingerprint: str | None = None) -> None:
         '''
@@ -199,6 +207,7 @@ class AppDataSecret(DataSecret):
             )
             if cached is not None:
                 self.cert, self.cert_chain = cached
+                self.validated = True
                 _LOGGER.debug('Got data cert from cache', extra=log_data)
                 return
 
@@ -209,11 +218,15 @@ class AppDataSecret(DataSecret):
         cert_data: str | None = await super().download(
             url, fingerprint=fingerprint
         )
+        if cert_data is None:
+            return
         self.from_string(cert_data)
-
-        if fingerprint_bytes is not None:
-            _LOGGER.debug('Adding data cert to cache', extra=log_data)
-            config.validated_certs.put(
-                fingerprint_bytes, profile, expected, self.cert,
-                list(self.cert_chain), self.cert.not_valid_after_utc,
+        if fingerprint_bytes is not None \
+                and self.fingerprint() != fingerprint_bytes:
+            self.validated = False
+            raise CertValidationError(
+                f'Downloaded app data cert for app {self.app_id} does not '
+                f'have the requested fingerprint {fingerprint}'
             )
+        self.validate_cached()
+        _LOGGER.debug('Added data cert to cache', extra=log_data)

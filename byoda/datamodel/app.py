@@ -56,6 +56,7 @@ class App:
         await self.tls_secret.load(
             with_private_key=with_private_key, password=password
         )
+        self.tls_secret.validate_cached()
 
         self.data_secret = AppDataSecret(
             self.app_id, service_id=self.service.service_id,
@@ -64,6 +65,7 @@ class App:
         await self.data_secret.load(
             with_private_key=with_private_key, password=password
         )
+        self.data_secret.validate_cached()
 
 
 class CdnApp(App):

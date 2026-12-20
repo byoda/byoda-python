@@ -364,6 +364,7 @@ class Network:
             if not self.data_secret.cert:
                 try:
                     await self.data_secret.load(with_private_key=False)
+                    self.data_secret.validate_cached()
                 except FileNotFoundError:
                     resp: Response = await ApiClient.call(
                         Paths.NETWORK_DATACERT_DOWNLOAD, network_name=self.name
@@ -374,6 +375,7 @@ class Network:
                             'network'
                         )
                     self.data_secret.from_string(resp.text)
+                    self.data_secret.validate_cached()
 
                 if self.data_secret.cert:
                     try:

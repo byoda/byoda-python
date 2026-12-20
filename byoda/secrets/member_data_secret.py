@@ -201,6 +201,13 @@ class MemberDataSecret(DataSecret):
         )
 
         member_data_secret.from_string(cert_data)
+        expected: ExpectedIdentity = ExpectedIdentity(
+            id_type=IdType.MEMBER_DATA,
+            network=str(network),
+            entity_id=member_data_secret.member_id,
+            service_id=member_data_secret.service_id,
+        )
+        member_data_secret.validate_cached(expected=expected)
 
         return member_data_secret
 

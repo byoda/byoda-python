@@ -449,6 +449,7 @@ async def patch_service(request: Request, schema: SchemaModel, service_id: int,
                             service_id, network
                         )
                         await service.data_secret.load(with_private_key=False)
+                        service.data_secret.validate_cached()
 
                     service_contract.verify_signature(
                         service.data_secret, SignatureType.SERVICE

@@ -279,9 +279,11 @@ class Member:
         )
         if await self.service_data_secret.cert_file_exists():
             await self.service_data_secret.load(with_private_key=False)
+            self.service_data_secret.validate_cached()
         elif not local_service_contract:
             await self.service.download_data_secret(save=True)
             await self.service_data_secret.load(with_private_key=False)
+            self.service_data_secret.validate_cached()
         else:
             _LOGGER.debug(
                 'Not loading service data secret as we are sideloading the '
@@ -786,6 +788,7 @@ class Member:
             await self.service_ca_certchain.load(
                 with_private_key=False, storage_driver=server.local_storage
             )
+            self.service_ca_certchain.validate_cached()
             return
         except FileNotFoundError:
             _LOGGER.debug(
@@ -809,6 +812,7 @@ class Member:
             )
 
         self.service_ca_certchain.from_string(resp.text)
+        self.service_ca_certchain.validate_cached()
 
         await self.service_ca_certchain.save(
             storage_driver=server.local_storage, overwrite=True
@@ -974,5 +978,6 @@ class Member:
 
         secret = MemberSecret(member_id, self.service_id, self.account)
         secret.from_string(certchain)
+        secret.validate_cached()
 
         return secret

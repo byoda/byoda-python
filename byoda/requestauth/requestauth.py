@@ -38,6 +38,7 @@ from byoda.datatypes import EntityId
 from byoda.datatypes import ServerType
 
 from byoda.secrets.secret import Secret
+from byoda.secrets.cert_validator import CertValidationError
 from byoda.secrets.service_secret import ServiceSecret
 from byoda.secrets.membersca_secret import MembersCaSecret
 from byoda.secrets.appsca_secret import AppsCaSecret
@@ -849,10 +850,13 @@ class RequestAuth:
             # TODO: next 2 lines can be removed?
             if not secret.cert:
                 await secret.load(with_private_key=False)
+                secret.validate_cached()
         except ExpiredSignatureError:
             raise HTTPException(
                 status_code=401, detail='JWT has expired'
             )
+        except CertValidationError:
+            raise
         except (ValueError, KeyError) as exc:
             _LOGGER.exception(f'Invalid JWT: {exc}')
             raise HTTPException(status_code=401, detail='Invalid JWT')

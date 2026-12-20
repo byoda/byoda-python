@@ -230,6 +230,14 @@ class MemberSecret(Secret):
         )
 
         member_secret.from_string(cert_data)
+        expected: ExpectedIdentity = ExpectedIdentity(
+            id_type=IdType.MEMBER,
+            network=str(network),
+            entity_id=UUID(member_id) if not isinstance(member_id, UUID)
+            else member_id,
+            service_id=service_id,
+        )
+        member_secret.validate_cached(expected=expected)
         await member_secret.save(overwrite=True)
 
         return member_secret

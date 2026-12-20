@@ -285,9 +285,11 @@ class Service:
             # Let's see if we can read the data secret ourselves
             self.data_secret = ServiceDataSecret(self.service_id, self.network)
             await self.data_secret.load(with_private_key=False)
+            self.data_secret.validate_cached()
         if not self.network.data_secret or not self.network.data_secret.cert:
             self.network.data_secret = NetworkDataSecret(self.network.paths)
             await self.network.data_secret.load(with_private_key=False)
+            self.network.data_secret.validate_cached()
 
         self.schema.verify_signature(self.data_secret, SignatureType.SERVICE)
 
@@ -510,6 +512,7 @@ class Service:
             issuing_ca.review_csr(csr, source=CsrSource.LOCAL)
             certchain: CertChain = issuing_ca.sign_csr(csr)
             secret.from_signed_cert(certchain)
+            secret.validate_cached()
             await secret.save(password=private_key_password, overwrite=False)
             # We do not set self.registration_status as locally signing
             # does not provide information about the status of service in
@@ -540,6 +543,7 @@ class Service:
             )
         data = resp.json()
         secret.from_string(data['signed_cert'] + data['cert_chain'])
+        secret.validate_cached()
         self.registration_status = RegistrationStatus.CsrSigned
         await secret.save(password=private_key_password, overwrite=False)
 
@@ -550,6 +554,7 @@ class Service:
         if not network.data_secret:
             network.data_secret = NetworkDataSecret(network.paths)
         network.data_secret.from_string(data['network_data_cert_chain'])
+        network.data_secret.validate_cached()
         await network.data_secret.save(overwrite=True)
 
     @staticmethod
@@ -638,6 +643,7 @@ class Service:
                     )
                 else:
                     await self.service_ca.load(with_private_key=False)
+                    self.service_ca.validate_cached()
 
                 return RegistrationStatus.CsrSigned
         else:
@@ -735,6 +741,7 @@ class Service:
                 self.service_ca.validate_cached()
             else:
                 await self.service_ca.load(with_private_key=False)
+            self.service_ca.validate_cached()
 
         if not self.apps_ca:
             self.apps_ca = AppsCaSecret(
@@ -743,8 +750,7 @@ class Service:
             await self.apps_ca.load(
                 with_private_key=with_private_key, password=password
             )
-            if with_private_key:
-                self.apps_ca.validate_cached()
+            self.apps_ca.validate_cached()
 
         if not self.members_ca:
             self.members_ca = MembersCaSecret(
@@ -753,8 +759,7 @@ class Service:
             await self.members_ca.load(
                 with_private_key=with_private_key, password=password
             )
-            if with_private_key:
-                self.members_ca.validate_cached()
+            self.members_ca.validate_cached()
 
         if not self.tls_secret:
             self.tls_secret = ServiceSecret(
@@ -763,8 +768,7 @@ class Service:
             await self.tls_secret.load(
                 with_private_key=with_private_key, password=password
             )
-            if with_private_key:
-                self.tls_secret.validate_cached()
+            self.tls_secret.validate_cached()
 
         if not self.data_secret:
             await self.load_data_secret(with_private_key, password=password)
@@ -807,8 +811,7 @@ class Service:
                 await self.data_secret.load(
                     with_private_key=with_private_key, password=password
                 )
-                if with_private_key:
-                    self.data_secret.validate_cached()
+                self.data_secret.validate_cached()
 
     async def download_data_secret(self, save: bool = True,
                                    failhard: bool = False) -> str | None:
@@ -833,6 +836,7 @@ class Service:
             if save:
                 self.data_secret = ServiceDataSecret(self.service_id, self.network)
                 self.data_secret.from_string(resp.text)
+                self.data_secret.validate_cached()
                 await self.data_secret.save(overwrite=(not failhard))
 
             return resp.text
