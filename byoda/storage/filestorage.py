@@ -159,7 +159,10 @@ class FileStorage:
         relative_path = relative_path.rstrip('/')
 
         if storage_type == StorageType.PRIVATE:
-            if relative_path.startswith(self.local_path):
+            # local_path ends with '/', so a path directly under it has
+            # local_path without that '/' as its directory
+            if (relative_path.startswith(self.local_path)
+                    or relative_path == self.local_path.rstrip('/')):
                 dirpath = relative_path
             else:
                 dirpath = self.local_path + relative_path
