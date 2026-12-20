@@ -718,9 +718,17 @@ class Secret:
                 f'Secret {self._secret_name()} has no certificate'
             )
         validator: CertValidator = CertValidator(root_ca.cert)
-        return validator.validate(
+        not_after: datetime = validator.validate(
             self.cert, list(self.cert_chain or []), profile, expected
         )
+        # Keep only the intermediates of the validated path, so certificates
+        # a peer added to the chain are neither used nor cached
+        path: list[x509.Certificate] | None = getattr(
+            validator, 'last_path', None
+        )
+        if path and profile != CertProfile.ROOT_CA:
+            self.cert_chain = list(path[1:-1])
+        return not_after
 
     def validate_with_openssl(self, root_ca: CaSecret) -> None:
         tmpdir: tempfile.TemporaryDirectory = tempfile.TemporaryDirectory()
@@ -1146,7 +1154,32 @@ class Secret:
                     file_mode=FileMode.BINARY
                 )
 
-    def private_key_as_bytes(self, password: str = None) -> bytes:
+    def private_key_as_bytes(self, password: str = None,
+                             classical_only: bool = False) -> bytes:
+        '''
+        Returns the private keys: with a password, the encrypted key
+        bundle with all keys of the secret; with classical_only, the
+        unencrypted EC key only (for the TLS key that Angie and the HTTP
+        clients read)
+
+        :raises: ValueError when a secret with ML-DSA or ML-KEM keys would
+        be written without a password, which would silently drop them
+        '''
+
+        if classical_only:
+            return self.private_key.private_bytes(
+                encoding=serialization.Encoding.PEM,
+                format=serialization.PrivateFormat.PKCS8,
+                encryption_algorithm=serialization.NoEncryption()
+            )
+
+        if not password and (self.mldsa_private_key is not None
+                             or self.mlkem_private_key is not None):
+            raise ValueError(
+                f'A password is required to write the key bundle of '
+                f'{self._secret_name()}: it has post-quantum keys'
+            )
+
         if password:
             return KeyBundle(
                 ec=self.private_key,
@@ -1160,12 +1193,15 @@ class Secret:
             encryption_algorithm=serialization.NoEncryption()
         )
 
-    def private_key_as_pem(self, password: str = None) -> str:
+    def private_key_as_pem(self, password: str = None,
+                           classical_only: bool = False) -> str:
         '''
-        Returns the private key in PEM format
+        Returns the private key in PEM format, see private_key_as_bytes
         '''
 
-        private_key_bytes: bytes = self.private_key_as_bytes(password)
+        private_key_bytes: bytes = self.private_key_as_bytes(
+            password, classical_only=classical_only
+        )
         return private_key_bytes.decode('utf-8')
 
     def certchain_as_pem(
@@ -1236,7 +1272,7 @@ class Secret:
         _LOGGER.debug('Saving private key to %s', filepath)
 
         os.makedirs(os.path.dirname(filepath), exist_ok=True)
-        private_key_pem: str = self.private_key_as_pem()
+        private_key_pem: str = self.private_key_as_pem(classical_only=True)
         with open(filepath, 'w') as file_desc:
             file_desc.write(private_key_pem)
 

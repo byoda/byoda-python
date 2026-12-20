@@ -398,6 +398,33 @@ class TestHybridSecret(unittest.IsolatedAsyncioTestCase):
                     self.assertIsNotNone(loaded.mlkem_private_key)
                     self.assertFalse(loaded.validated)
 
+    def test_hybrid_key_without_password_rejected(self) -> None:
+        '''
+        Without a password, a hybrid secret's key bundle can't be written:
+        an EC-only file would silently drop the ML-DSA and ML-KEM keys
+        '''
+
+        secret = DataSecret()
+        secret.private_key = secret.generate_private_key()
+        self.assertIsNotNone(secret.mldsa_private_key)
+
+        for password in (None, ''):
+            with self.subTest(password=password):
+                with self.assertRaises(ValueError):
+                    secret.private_key_as_bytes(password)
+                with self.assertRaises(ValueError):
+                    secret.private_key_as_pem(password)
+
+        ec_only: bytes = secret.private_key_as_bytes(classical_only=True)
+        blocks: list[bytes] = _pem_blocks(ec_only)
+        self.assertEqual(len(blocks), 1)
+
+    async def test_hybrid_save_without_password_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            secret: DataSecret = self._new_data_secret(tmp_dir)
+            with self.assertRaises(ValueError):
+                await secret.save_private_key(password='')
+
     def test_tmp_private_key_is_ec_only(self) -> None:
         secret = DataSecret()
         secret.private_key = secret.generate_private_key()

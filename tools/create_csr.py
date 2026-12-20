@@ -103,7 +103,10 @@ async def main(argv) -> None:
     parser.add_argument('--app-id', '-a', type=str, default=uuid4())
     parser.add_argument('--type', '-t', type=str, default='app')
     parser.add_argument('--fqdn', '-f', type=str)
-    parser.add_argument('--password', '-p', type=str)
+    parser.add_argument(
+        '--password', '-p', type=str, required=True,
+        help='password for the key bundle, which holds post-quantum keys'
+    )
     parser.add_argument('--out-dir', '-o', type=str, default='/tmp')
     parser.add_argument(
         '--no-submit', default=False, action='store_true',

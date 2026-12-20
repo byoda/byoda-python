@@ -124,10 +124,20 @@ class NetworkRootCaSecret(CaSecret):
         if its pin is the 'UNSET' placeholder
         '''
 
-        fingerprint: str | None = \
+        override: str | None = \
             config.root_ca_fingerprint_overrides.get(network)
-        if fingerprint is None:
-            fingerprint = ROOT_CA_FINGERPRINTS.get(network)
+        compiled: str | None = ROOT_CA_FINGERPRINTS.get(network)
+        fingerprint: str | None = override or compiled
+        # Overrides are for networks without a compiled-in pin; one can't
+        # replace the trust anchor of a pinned network
+        if compiled is not None and compiled.lower() != 'unset':
+            if override is not None \
+                    and override.lower() != compiled.lower():
+                raise RootCaPinError(
+                    f'Refusing a root CA fingerprint override for network '
+                    f'{network}, which has a compiled-in pin'
+                )
+            fingerprint = compiled
         if fingerprint is None:
             raise RootCaPinError(
                 f'No root CA fingerprint pin or override for '

@@ -320,7 +320,9 @@ class Member:
             'supportemail': self.schema.supportemail,
             'description': self.schema.description,
             'certificate': self.tls_secret.cert_as_pem(),
-            'private_key': self.tls_secret.private_key_as_pem(),
+            'private_key': self.tls_secret.private_key_as_pem(
+                classical_only=True
+            ),
         }
 
         return data

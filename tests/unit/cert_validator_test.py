@@ -50,6 +50,8 @@ from byoda.secrets.cert_validator import CertProfile
 from byoda.secrets.cert_validator import CertValidationError
 from byoda.secrets.cert_validator import CertValidator
 from byoda.secrets.cert_validator import ExpectedIdentity
+from byoda.secrets.account_data_secret import AccountDataSecret
+from byoda.secrets.data_secret import DataSecret
 from byoda.secrets.member_data_secret import MemberDataSecret
 from byoda.secrets.member_secret import MemberSecret
 
@@ -667,6 +669,182 @@ class TestCertValidator(unittest.IsolatedAsyncioTestCase):
                 leaf_from_service2, chain, CertProfile.DATA_LEAF,
                 self._data_expected(member_id, SERVICE_ID_1),
             )
+
+    async def test_rogue_ca_under_other_service_ca(self) -> None:
+        '''
+        Service 2's operator holds its service CA keys and creates a CA
+        under it that copies the name of service 1's members CA: a leaf it
+        signs must not validate as a member data cert of service 1
+        '''
+
+        member_id: UUID = uuid4()
+        leaf = await self._member_data(self.service1, member_id)
+        real_members_ca: x509.Certificate = self.service1.members_ca.cert
+        rogue_ec: EllipticCurvePrivateKey = ec.generate_private_key(
+            ec.SECP256R1()
+        )
+        rogue_mldsa: MLDSA65PrivateKey = MLDSA65PrivateKey.generate()
+        rogue_ca: x509.Certificate = _make_ca_cert(
+            real_members_ca.subject, rogue_ec.public_key(),
+            rogue_mldsa.public_key(), self.service2.service_ca.cert,
+            self.service2.service_ca.private_key,
+            self.service2.service_ca.mldsa_private_key, path_length=0,
+        )
+        aki: x509.AuthorityKeyIdentifier = x509.AuthorityKeyIdentifier(
+            key_identifier=_ski(rogue_ca), authority_cert_issuer=None,
+            authority_cert_serial_number=None,
+        )
+        forged: x509.Certificate = _builder_from_cert(
+            leaf.cert, subject_mldsa_pub=altsig.alt_public_key(leaf.cert),
+            issuer_ec_key=rogue_ec, issuer_mldsa_key=rogue_mldsa,
+            issuer_name=rogue_ca.subject,
+            overrides={_AKI_OID: (aki, False)},
+        )
+        chain: list[x509.Certificate] = [
+            rogue_ca, self.service2.service_ca.cert,
+            self.network.services_ca.cert,
+        ]
+        with self.assertRaises(CertValidationError):
+            self.validator.validate(
+                forged, chain, CertProfile.DATA_LEAF,
+                self._data_expected(member_id),
+            )
+
+    async def test_rogue_accounts_ca_under_service_ca(self) -> None:
+        '''
+        A CA under a service CA that copies the accounts CA name must not
+        issue account data certs: the accounts CA is issued by the root
+        '''
+
+        account_id: UUID = uuid4()
+        real_accounts_ca: x509.Certificate = self.network.accounts_ca.cert
+        rogue_ec: EllipticCurvePrivateKey = ec.generate_private_key(
+            ec.SECP256R1()
+        )
+        rogue_mldsa: MLDSA65PrivateKey = MLDSA65PrivateKey.generate()
+        rogue_ca: x509.Certificate = _make_ca_cert(
+            real_accounts_ca.subject, rogue_ec.public_key(),
+            rogue_mldsa.public_key(), self.service2.service_ca.cert,
+            self.service2.service_ca.private_key,
+            self.service2.service_ca.mldsa_private_key, path_length=0,
+        )
+        leaf_ec: EllipticCurvePrivateKey = ec.generate_private_key(
+            ec.SECP256R1()
+        )
+        leaf_mldsa: MLDSA65PrivateKey = MLDSA65PrivateKey.generate()
+        now: datetime = datetime.now(tz=UTC)
+        common_name: str = AccountDataSecret.create_commonname(
+            account_id, NETWORK
+        )
+        builder: x509.CertificateBuilder = (
+            x509.CertificateBuilder()
+            .subject_name(
+                x509.Name([
+                    x509.NameAttribute(NameOID.COMMON_NAME, common_name)
+                ])
+            )
+            .issuer_name(rogue_ca.subject)
+            .public_key(leaf_ec.public_key())
+            .serial_number(x509.random_serial_number())
+            .not_valid_before(now - timedelta(days=1))
+            .not_valid_after(now + timedelta(days=10))
+            .add_extension(
+                x509.BasicConstraints(ca=False, path_length=None),
+                critical=True,
+            )
+            .add_extension(
+                x509.KeyUsage(**DataSecret._KEY_USAGE_CONSTRAINTS),
+                critical=True,
+            )
+            .add_extension(
+                x509.ExtendedKeyUsage(DataSecret._EXTENDED_KEY_USAGE),
+                critical=False,
+            )
+            .add_extension(
+                x509.SubjectKeyIdentifier.from_public_key(
+                    leaf_ec.public_key()
+                ),
+                critical=False,
+            )
+            .add_extension(
+                x509.AuthorityKeyIdentifier(
+                    key_identifier=_ski(rogue_ca),
+                    authority_cert_issuer=None,
+                    authority_cert_serial_number=None,
+                ),
+                critical=False,
+            )
+        )
+        leaf: x509.Certificate = altsig.sign_hybrid_certificate(
+            builder, leaf_mldsa.public_key(), rogue_ec, rogue_mldsa
+        )
+        chain: list[x509.Certificate] = [
+            rogue_ca, self.service2.service_ca.cert,
+            self.network.services_ca.cert,
+        ]
+        expected: ExpectedIdentity = ExpectedIdentity(
+            IdType.ACCOUNT_DATA, NETWORK, entity_id=account_id
+        )
+        with self.assertRaises(CertValidationError):
+            self.validator.validate(
+                leaf, chain, CertProfile.DATA_LEAF, expected
+            )
+
+    async def test_expired_same_key_issuer_listed_first(self) -> None:
+        '''
+        A renewed CA keeps its key: when the expired and the current copy
+        are both in the chain, the path through the current one is found
+        '''
+
+        member_id: UUID = uuid4()
+        leaf = await self._member_data(self.service1, member_id)
+        current: x509.Certificate = self.service1.members_ca.cert
+        now: datetime = datetime.now(tz=UTC)
+        expired: x509.Certificate = _builder_from_cert(
+            current, subject_mldsa_pub=altsig.alt_public_key(current),
+            issuer_ec_key=self.service1.service_ca.private_key,
+            issuer_mldsa_key=self.service1.service_ca.mldsa_private_key,
+            not_before=now - timedelta(days=30),
+            not_after=now - timedelta(days=1),
+        )
+        chain: list[x509.Certificate] = [
+            expired, current, self.service1.service_ca.cert,
+            self.network.services_ca.cert,
+        ]
+        self.validator.validate(
+            leaf.cert, chain, CertProfile.DATA_LEAF,
+            self._data_expected(member_id),
+        )
+
+    async def test_validated_chain_drops_extras(self) -> None:
+        '''
+        After validation the secret's chain is the validated path: extra
+        certificates and the root that a peer sent are not kept, so they
+        are not cached either
+        '''
+
+        member_id: UUID = uuid4()
+        leaf = await self._member_data(self.service1, member_id)
+        unrelated = await self._member_data(self.service1, uuid4())
+        path_ders: list[bytes] = [
+            cert.public_bytes(serialization.Encoding.DER)
+            for cert in leaf.cert_chain
+        ]
+        leaf.cert_chain = (
+            [unrelated.cert] + list(leaf.cert_chain)
+            + [self.network.root_ca.cert]
+        )
+        leaf.validate(
+            CertProfile.DATA_LEAF, self._data_expected(member_id),
+            self.network.root_ca,
+        )
+        self.assertEqual(
+            [
+                cert.public_bytes(serialization.Encoding.DER)
+                for cert in leaf.cert_chain
+            ],
+            path_ders,
+        )
 
     async def test_chain_order_and_extras(self) -> None:
         member_id: UUID = uuid4()

@@ -241,6 +241,31 @@ class TestRootCaPin(unittest.IsolatedAsyncioTestCase):
             await loaded.load(with_private_key=False)
         self.assertIn(network, str(load_context.exception))
 
+    def test_override_cannot_replace_compiled_pin(self) -> None:
+        '''
+        Overrides are for networks without a compiled-in pin: one that
+        names another fingerprint for a pinned network is refused
+        '''
+
+        pinned: str = 'ab' * 48
+        other: str = 'cd' * 48
+        with patch.dict(ROOT_CA_FINGERPRINTS, {NETWORK: pinned}), \
+                patch.dict(
+                    config.root_ca_fingerprint_overrides, {NETWORK: other}
+                ):
+            with self.assertRaises(RootCaPinError) as context:
+                NetworkRootCaSecret.pinned_fingerprint(NETWORK)
+            self.assertIn(NETWORK, str(context.exception))
+
+        with patch.dict(ROOT_CA_FINGERPRINTS, {NETWORK: pinned}), \
+                patch.dict(
+                    config.root_ca_fingerprint_overrides,
+                    {NETWORK: pinned.upper()},
+                ):
+            self.assertEqual(
+                NetworkRootCaSecret.pinned_fingerprint(NETWORK), pinned
+            )
+
     def test_byoda_net_pin_unset(self) -> None:
         self.assertEqual(ROOT_CA_FINGERPRINTS.get('byoda.net'), 'UNSET')
         config.root_ca_fingerprint_overrides.pop('byoda.net', None)

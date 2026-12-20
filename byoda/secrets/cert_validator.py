@@ -7,6 +7,7 @@ Certificate validation profiles and validator
 '''
 
 from enum import Enum
+from typing import Iterator
 from dataclasses import dataclass
 from uuid import UUID
 from logging import Logger
@@ -32,6 +33,10 @@ from . import altsig
 _LOGGER: Logger = getLogger(__name__)
 
 MAX_INTERMEDIATES: int = 3
+
+# Upper bound on the candidate paths tried for one certificate, so that a
+# chain with many same-name candidates can't make validation expensive
+MAX_CANDIDATE_PATHS: int = 8
 
 _DER = serialization.Encoding.DER
 
@@ -185,6 +190,9 @@ class CertValidator:
 
     def __init__(self, root: x509.Certificate) -> None:
         self.root: x509.Certificate = root
+        # The path, leaf first and root last, of the last validation that
+        # passed
+        self.last_path: list[x509.Certificate] | None = None
 
     @staticmethod
     def _extensions(
@@ -386,51 +394,41 @@ class CertValidator:
     def _is_root(self, cert: x509.Certificate) -> bool:
         return cert.public_bytes(_DER) == self.root.public_bytes(_DER)
 
-    def _find_issuer(
+    def _issuer_candidates(
         self,
         child: x509.Certificate,
         candidates: list[x509.Certificate],
         child_is_hybrid: bool,
         path_ders: set[bytes],
         verified: set[tuple[bytes, bytes, bool]],
-    ) -> tuple[x509.Certificate, bool]:
-        matches: list[x509.Certificate] = []
+        errors: list[CertValidationError],
+    ) -> list[x509.Certificate]:
+        '''
+        Returns the candidates that issued the child: same name as the
+        child's issuer, not yet on the path, and whose link (names, key
+        identifiers, ECDSA and, for hybrid children, ML-DSA signatures)
+        verifies. A candidate that is the pinned root is returned as
+        self.root.
+        '''
+
+        root_der: bytes = self.root.public_bytes(_DER)
+        child_der: bytes = child.public_bytes(_DER)
+        issuers: list[x509.Certificate] = []
         for candidate in candidates:
             if candidate.subject != child.issuer:
                 continue
             candidate_der: bytes = candidate.public_bytes(_DER)
             if candidate_der in path_ders:
                 continue
-            matches.append(candidate)
-
-        if not matches:
-            raise CertValidationError(
-                'No issuer found for certificate: '
-                f'{child.subject.rfc4514_string()}'
-            )
-
-        last_error: CertValidationError | None = None
-        for candidate in matches:
             try:
-                self._verify_link(
-                    child, candidate, child_is_hybrid
-                )
+                self._verify_link(child, candidate, child_is_hybrid)
             except CertValidationError as exc:
-                last_error = exc
+                errors.append(exc)
                 continue
-            candidate_der = candidate.public_bytes(_DER)
-            verified.add(
-                (child.public_bytes(_DER), candidate_der, child_is_hybrid)
-            )
-            is_root: bool = candidate_der == self.root.public_bytes(_DER)
-            if is_root:
-                candidate = self.root
-            return candidate, is_root
-
-        raise CertValidationError(
-            'No valid issuer found for certificate: '
-            f'{child.subject.rfc4514_string()}: {last_error}'
-        )
+            verified.add((child_der, candidate_der, child_is_hybrid))
+            issuers.append(self.root if candidate_der == root_der
+                           else candidate)
+        return issuers
 
     def _check_ca(
         self,
@@ -541,25 +539,60 @@ class CertValidator:
             raise CertValidationError(
                 f'No expected issuer for identity type {expected.id_type}'
             )
-        issuer_type: IdType | None = EXPECTED_ISSUER[expected.id_type]
-        issuer_cert: x509.Certificate = path[1]
-        issuer_common_name: str = self._common_name(issuer_cert)
-        if issuer_type is None:
-            if issuer_cert.public_bytes(_DER) != \
-                    self.root.public_bytes(_DER):
-                raise CertValidationError(
-                    'Immediate issuer is not the pinned network root CA'
-                )
-            from .networkrootca_secret import NetworkRootCaSecret
-            expected_issuer_name: str = \
-                NetworkRootCaSecret.create_commonname(expected.network)
-            if issuer_common_name != expected_issuer_name:
-                raise CertValidationError(
-                    f'Immediate issuer {issuer_common_name} is not the '
-                    f'network root CA {expected_issuer_name}'
-                )
-            return
 
+        # Walk the whole path, not just the immediate issuer: every CA
+        # must be of the type the issuer table names for the certificate
+        # below it, for the same service, up to the pinned root. Otherwise
+        # a service operator, who holds its service CA keys, could create a
+        # CA under its own service CA that copies the name of another CA
+        # and issue certificates of other services or of accounts.
+        child_type: IdType = expected.id_type
+        for index in range(1, len(path)):
+            issuer_cert: x509.Certificate = path[index]
+            issuer_type: IdType | None = EXPECTED_ISSUER.get(child_type)
+            if issuer_type is None:
+                self._check_root_issuer(issuer_cert, expected, index, path)
+                return
+            self._check_ca_issuer(issuer_cert, issuer_type, expected)
+            child_type = issuer_type
+
+        raise CertValidationError(
+            'Certificate path ends before the pinned network root CA'
+        )
+
+    def _check_root_issuer(
+        self,
+        issuer_cert: x509.Certificate,
+        expected: ExpectedIdentity,
+        index: int,
+        path: list[x509.Certificate],
+    ) -> None:
+        if issuer_cert.public_bytes(_DER) != self.root.public_bytes(_DER):
+            raise CertValidationError(
+                f'Issuer {self._common_name(issuer_cert)} at depth {index} '
+                'is not the pinned network root CA'
+            )
+        if index != len(path) - 1:
+            raise CertValidationError(
+                'Certificate path continues past the pinned network root CA'
+            )
+        from .networkrootca_secret import NetworkRootCaSecret
+        expected_issuer_name: str = \
+            NetworkRootCaSecret.create_commonname(expected.network)
+        issuer_common_name: str = self._common_name(issuer_cert)
+        if issuer_common_name != expected_issuer_name:
+            raise CertValidationError(
+                f'Issuer {issuer_common_name} is not the network root CA '
+                f'{expected_issuer_name}'
+            )
+
+    def _check_ca_issuer(
+        self,
+        issuer_cert: x509.Certificate,
+        issuer_type: IdType,
+        expected: ExpectedIdentity,
+    ) -> None:
+        issuer_common_name: str = self._common_name(issuer_cert)
         from .secret import Secret
         try:
             issuer_entity = Secret.review_commonname_by_parameters(
@@ -571,13 +604,12 @@ class CertValidator:
             )
         except (ValueError, PermissionError) as exc:
             raise CertValidationError(
-                f'Invalid immediate issuer common name '
-                f'{issuer_common_name}: {exc}'
+                f'Invalid issuer common name {issuer_common_name}: {exc}'
             ) from exc
         if issuer_entity.id_type != issuer_type:
             raise CertValidationError(
-                f'Immediate issuer type {issuer_entity.id_type} is not '
-                f'expected {issuer_type}'
+                f'Issuer {issuer_common_name} has type '
+                f'{issuer_entity.id_type}, expected {issuer_type}'
             )
         if issuer_type in _CA_ISSUER_TYPES_WITH_SERVICE_ID:
             if expected.service_id is None:
@@ -586,8 +618,8 @@ class CertValidator:
                 )
             if issuer_entity.service_id != expected.service_id:
                 raise CertValidationError(
-                    f'Immediate issuer service ID '
-                    f'{issuer_entity.service_id} does not match expected '
+                    f'Issuer {issuer_common_name} has service ID '
+                    f'{issuer_entity.service_id}, expected '
                     f'{expected.service_id}'
                 )
 
@@ -621,18 +653,54 @@ class CertValidator:
                 raise CertValidationError(
                     f'Certificate is the pinned root CA, not {profile.value}'
                 )
-            # Links verified while building the path are not verified
-            # a second time by _verify_path_links
-            verified: set[tuple[bytes, bytes, bool]] = set()
-            path = self._build_path(cert, chain, profile, verified)
-            self._verify_link(self.root, self.root, child_is_hybrid=True)
-            self._verify_path_links(path, profile, verified)
             if expected is None:
                 raise CertValidationError(
                     f'Expected identity is required for profile '
                     f'{profile.value}'
                 )
+            # Links verified while building paths are not verified again
+            verified: set[tuple[bytes, bytes, bool]] = set()
+            errors: list[CertValidationError] = []
+            self._verify_link(self.root, self.root, child_is_hybrid=True)
+            # The error of the last complete path tried says more than
+            # that of a link that did not verify
+            path_errors: list[CertValidationError] = []
+            for candidate_path in self._candidate_paths(
+                cert, chain, profile, verified, errors
+            ):
+                try:
+                    self._verify_path_links(
+                        candidate_path, profile, verified
+                    )
+                    self._check_path(
+                        candidate_path, profile, expected, now
+                    )
+                except CertValidationError as exc:
+                    path_errors.append(exc)
+                    if len(path_errors) >= MAX_CANDIDATE_PATHS:
+                        break
+                    continue
+                self.last_path = candidate_path
+                return self._earliest_not_after(candidate_path, profile)
+            if path_errors:
+                raise path_errors[-1]
+            if errors:
+                raise errors[-1]
+            raise CertValidationError(
+                'Certificate path does not end at the pinned root CA'
+            )
 
+        self._check_path(path, profile, expected, now)
+        self.last_path = path
+        return self._earliest_not_after(path, profile)
+
+    def _check_path(
+        self,
+        path: list[x509.Certificate],
+        profile: CertProfile,
+        expected: ExpectedIdentity | None,
+        now: datetime,
+    ) -> None:
         intermediates: int = len(path) - 2
         if intermediates > MAX_INTERMEDIATES:
             raise CertValidationError(
@@ -673,6 +741,9 @@ class CertValidator:
             assert expected is not None
             self._check_expected_identity(path[0], path, expected)
 
+    def _earliest_not_after(
+        self, path: list[x509.Certificate], profile: CertProfile
+    ) -> datetime:
         not_after: list[datetime] = [
             path_cert.not_valid_after_utc for path_cert in path
         ]
@@ -683,38 +754,60 @@ class CertValidator:
         )
         return earliest
 
-    def _build_path(
+    def _candidate_paths(
         self,
         cert: x509.Certificate,
         chain: list[x509.Certificate],
         profile: CertProfile,
         verified: set[tuple[bytes, bytes, bool]],
-    ) -> list[x509.Certificate]:
-        path: list[x509.Certificate] = [cert]
-        path_ders: set[bytes] = {cert.public_bytes(_DER)}
-        candidates: list[x509.Certificate] = list(chain) + [self.root]
-        current: x509.Certificate = cert
+        errors: list[CertValidationError],
+    ) -> Iterator[list[x509.Certificate]]:
+        '''
+        Yields, depth first, the paths from the certificate to the pinned
+        root whose every link verifies. The caller applies the remaining
+        checks to each path and takes the first that passes, so a chain
+        that also holds, for example, an expired copy of a renewed CA with
+        the same key still validates through the current copy.
+        '''
 
-        while current.public_bytes(_DER) != self.root.public_bytes(_DER):
+        root_der: bytes = self.root.public_bytes(_DER)
+        candidates: list[x509.Certificate] = list(chain) + [self.root]
+
+        def extend(
+            path: list[x509.Certificate], path_ders: set[bytes]
+        ) -> Iterator[list[x509.Certificate]]:
+            current: x509.Certificate = path[-1]
+            if current.public_bytes(_DER) == root_der:
+                yield list(path)
+                return
+            # leaf + intermediates + root
+            if len(path) > MAX_INTERMEDIATES + 1:
+                errors.append(CertValidationError(
+                    f'Path has more than {MAX_INTERMEDIATES} '
+                    'intermediate CAs'
+                ))
+                return
             child_is_hybrid: bool = not (
                 profile == CertProfile.TLS_LEAF and len(path) == 1
             )
-            issuer, is_root = self._find_issuer(
+            issuers: list[x509.Certificate] = self._issuer_candidates(
                 current, candidates, child_is_hybrid, path_ders,
-                verified
+                verified, errors
             )
-            path.append(issuer)
-            path_ders.add(issuer.public_bytes(_DER))
-            current = issuer
-            if is_root:
-                break
+            if not issuers:
+                errors.append(CertValidationError(
+                    'No valid issuer found for certificate: '
+                    f'{current.subject.rfc4514_string()}'
+                ))
+            for issuer in issuers:
+                issuer_der: bytes = issuer.public_bytes(_DER)
+                path.append(issuer)
+                path_ders.add(issuer_der)
+                yield from extend(path, path_ders)
+                path.pop()
+                path_ders.discard(issuer_der)
 
-        if path[-1].public_bytes(_DER) != \
-                self.root.public_bytes(_DER):
-            raise CertValidationError(
-                'Certificate path does not end at the pinned root CA'
-            )
-        return path
+        yield from extend([cert], {cert.public_bytes(_DER)})
 
     def _verify_path_links(
         self,
