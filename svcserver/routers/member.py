@@ -122,6 +122,24 @@ async def post_member(request: Request, csr: CertSigningRequestModel,
                 detail='A TLS cert of a member must be used with this API'
             )
 
+        if csr_entity_id.id != auth.member_id:
+            raise HTTPException(
+                status_code=403,
+                detail=(
+                    'The member_id in the CSR does not match the member_id '
+                    'in the TLS client cert'
+                )
+            )
+
+        if csr_entity_id.service_id != auth.service_id:
+            raise HTTPException(
+                status_code=403,
+                detail=(
+                    'The service_id in the CSR does not match the service_id '
+                    'in the TLS client cert'
+                )
+            )
+
         _LOGGER.debug(f'Signing csr for existing member {csr_entity_id.id}')
     else:
         # TODO: security: consider tracking member UUIDs to avoid
