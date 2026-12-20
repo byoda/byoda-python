@@ -20,12 +20,12 @@ from typing_extensions import Annotated
 from opentelemetry.trace import get_tracer
 from opentelemetry.sdk.trace import Tracer
 
-from pydantic import Base64Str
 from pydantic import Field
 from pydantic import FieldValidationInfo
 from pydantic.functional_validators import AfterValidator
 from pydantic.functional_validators import BeforeValidator
 from pydantic import BaseModel as PydanticBaseModel
+from pydantic import model_validator
 
 from byoda.datatypes import IdType
 from byoda.datatypes import Currency
@@ -116,10 +116,30 @@ def check_relations(v: str) -> FieldValidationInfo:
     return v
 
 
-def check_signature_format_version(v: int) -> FieldValidationInfo:
-    if v is not None and v not in (1, 2):
+def check_signature_format_version(v: int | None) -> int | None:
+    if v is not None and v != 3:
         raise ValueError('Unsupported signature format version')
     return v
+
+
+def check_origin_signature_fields(
+    origin_signature: str | None,
+    origin_pq_signature: str | None,
+    signature_format_version: int | None,
+) -> None:
+    values: tuple[object | None, ...] = (
+        origin_signature,
+        origin_pq_signature,
+        signature_format_version,
+    )
+    present: list[bool] = [value is not None for value in values]
+    if any(present) and not all(present):
+        raise ValueError(
+            'origin_signature, origin_pq_signature and '
+            'signature_format_version must all be present or all absent'
+        )
+    if all(present) and signature_format_version != 3:
+        raise ValueError('Unsupported signature format version')
 
 
 class QueryModel(BaseModel):
@@ -181,9 +201,16 @@ class QueryModel(BaseModel):
         default=None, description='origin member id of a recursive query'
     )
 
-    origin_signature: Base64Str | None = Field(
+    origin_signature: str | None = Field(
         default=None, description=(
             'signature of a recursive query, '
+            'signed by the originater of the query'
+        )
+    )
+
+    origin_pq_signature: str | None = Field(
+        default=None, description=(
+            'post-quantum signature of a recursive query, '
             'signed by the originater of the query'
         )
     )
@@ -193,6 +220,15 @@ class QueryModel(BaseModel):
             check_signature_format_version
         )
     ] = Field(default=None, description='signature format version')
+
+    @model_validator(mode='after')
+    def check_origin_signatures(self) -> 'QueryModel':
+        check_origin_signature_fields(
+            self.origin_signature,
+            self.origin_pq_signature,
+            self.signature_format_version,
+        )
+        return self
 
 
 class ProxyQueryModel(BaseModel):
@@ -351,6 +387,32 @@ class UpdatesModel(BaseModel):
             'Name of the "non-cache-only" class from which the data originates'
         )
     )
+    origin_signature: str | None = Field(
+        default=None, description=(
+            'signature of a recursive query, '
+            'signed by the originater of the query'
+        )
+    )
+    origin_pq_signature: str | None = Field(
+        default=None, description=(
+            'post-quantum signature of a recursive query, '
+            'signed by the originater of the query'
+        )
+    )
+    signature_format_version: Annotated[
+        int | None, AfterValidator(
+            check_signature_format_version
+        )
+    ] = Field(default=None, description='signature format version')
+
+    @model_validator(mode='after')
+    def check_origin_signatures(self) -> 'UpdatesModel':
+        check_origin_signature_fields(
+            self.origin_signature,
+            self.origin_pq_signature,
+            self.signature_format_version,
+        )
+        return self
 
 
 class UpdatesResponseModel(BaseModel):
@@ -391,8 +453,9 @@ class Claim(PydanticBaseModel):
     requester_id: UUID
     requester_type: IdType
     signature: str
+    pq_signature: str
     signature_timestamp: datetime
-    signature_format_version: float
+    signature_format_version: int
     signature_url: str
     renewal_url: str
     confirmation_url: str

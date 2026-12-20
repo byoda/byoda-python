@@ -38,6 +38,8 @@ _LOGGER = None
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    config.load_root_ca_pin_overrides()
+
     with open('config.yml') as file_desc:
         app_config = yaml.load(file_desc, Loader=yaml.SafeLoader)
 

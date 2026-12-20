@@ -64,7 +64,8 @@ DEFAULT_TEST_DIRECTORY: str = '/tmp/byoda'
 _LOGGER: Logger | None = None
 
 
-async def prep_network(test_dir: str, network_name: str = DEFAULT_NETWORK
+async def prep_network(test_dir: str, network_name: str = DEFAULT_NETWORK,
+                       password: str = None
                        ) -> dict[str, str]:
     '''
     This is a helper function to load the network, which enables
@@ -87,10 +88,10 @@ async def prep_network(test_dir: str, network_name: str = DEFAULT_NETWORK
     os.environ['ACCOUNT_ID'] = str(uuid4())         # Not used
     os.environ['ACCOUNT_USERNAME'] = 'dummy'        # Not used
     os.environ['ACCOUNT_SECRET'] = 'dummy'          # Not used
-    os.environ['PRIVATE_KEY_SECRET'] = 'dummmy'     # Not used
+    os.environ['PRIVATE_KEY_SECRET'] = password or 'dummmy'  # Not used
     os.environ['BOOTSTRAP'] = 'dummy'               # Not used
 
-    return await setup_network(delete_tmp_dir=True)
+    return await setup_network(delete_tmp_dir=False, renew=True)
 
 
 async def main(argv) -> None:
@@ -102,8 +103,15 @@ async def main(argv) -> None:
     parser.add_argument('--app-id', '-a', type=str, default=uuid4())
     parser.add_argument('--type', '-t', type=str, default='app')
     parser.add_argument('--fqdn', '-f', type=str)
-    parser.add_argument('--password', '-p', type=str)
+    parser.add_argument(
+        '--password', '-p', type=str, required=True,
+        help='password for the key bundle, which holds post-quantum keys'
+    )
     parser.add_argument('--out-dir', '-o', type=str, default='/tmp')
+    parser.add_argument(
+        '--no-submit', default=False, action='store_true',
+        help='write the CSR and key files without submitting them'
+    )
     parser.add_argument(
         '--debug', default=False, action='store_true'
     )
@@ -131,20 +139,22 @@ async def main(argv) -> None:
     if args.type == 'app' and not args.fqdn:
         raise ValueError('The FQDN must be specified for an App (Data) secret')
 
-    await prep_network(None, args.network)
+    await prep_network(None, args.network, args.password)
 
     secret = AppSecret(args.app_id, args.service_id, config.server.network)
     csr_filepath: str = f'{args.out_dir}/app-{args.fqdn}.csr'
     key_filepath: str = f'{args.out_dir}/app-{args.fqdn}.key'
     await create_csr(
-        secret, csr_filepath, key_filepath, args.fqdn, args.password
+        secret, csr_filepath, key_filepath, args.fqdn, args.password,
+        no_submit=args.no_submit
     )
 
     secret = AppDataSecret(args.app_id, args.service_id, config.server.network)
     csr_filepath = f'{args.out_dir}/app-data-{args.fqdn}.csr'
     key_filepath = f'{args.out_dir}/app-data-{args.fqdn}.key'
     await create_csr(
-        secret, csr_filepath, key_filepath, args.fqdn, args.password
+        secret, csr_filepath, key_filepath, args.fqdn, args.password,
+        no_submit=args.no_submit
     )
     _LOGGER.debug(
         'Signing of CSR succeeded, now available for retrival '
@@ -155,7 +165,8 @@ async def main(argv) -> None:
 
 
 async def create_csr(secret: Secret, csr_filepath: str, key_filepath: str,
-                     fqdn: str, password: str) -> None:
+                     fqdn: str, password: str,
+                     no_submit: bool = False) -> None:
     if os.path.exists(csr_filepath):
         raise FileExistsError(f'CSR file {csr_filepath} already exists')
 
@@ -171,6 +182,9 @@ async def create_csr(secret: Secret, csr_filepath: str, key_filepath: str,
     _LOGGER.debug(f'Saving private key to {key_filepath}')
     with open(key_filepath, 'w') as file_desc:
         file_desc.write(private_key_pem)
+
+    if no_submit:
+        return
 
     resp: HttpResponse = await RestApiClient.call(
         secret.paths.get(Paths.SERVICEAPP_API),

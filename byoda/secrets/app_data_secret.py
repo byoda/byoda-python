@@ -9,12 +9,12 @@ Cert manipulation signing data by an app
 
 from uuid import UUID
 from copy import copy
+from typing import ClassVar
 from typing import TypeVar
 from typing import override
 from logging import Logger
 from logging import getLogger
 
-from cryptography.x509 import Certificate
 from cryptography.x509 import CertificateSigningRequest
 
 from byoda.util.paths import Paths
@@ -25,6 +25,9 @@ from byoda.servers.server import Server
 
 from byoda import config
 
+from .cert_validator import CertProfile
+from .cert_validator import CertValidationError
+from .cert_validator import ExpectedIdentity
 from .data_secret import DataSecret
 
 _LOGGER: Logger = getLogger(__name__)
@@ -34,6 +37,16 @@ Network = TypeVar('Network')
 
 class AppDataSecret(DataSecret):
     __slots__: list[str] = ['app_id', 'service_id', 'network', 'fqdn', 'paths']
+    profile: ClassVar[CertProfile] = CertProfile.DATA_LEAF
+
+    @override
+    def expected_identity(self) -> ExpectedIdentity:
+        return ExpectedIdentity(
+            id_type=IdType.APP_DATA,
+            network=self._network_name(),
+            entity_id=self.app_id,
+            service_id=self.service_id,
+        )
 
     @override
     def __init__(self, app_id: UUID, service_id: int,
@@ -150,7 +163,14 @@ class AppDataSecret(DataSecret):
             Paths.APP_DATACERT_DOWNLOAD, app_id=self.app_id
         )
 
-        return await super().download(url, fingerprint=fingerprint)
+        cert_data: str | None = await super().download(
+            url, fingerprint=fingerprint
+        )
+        if cert_data is not None and not self.validated:
+            self.from_string(cert_data)
+            self.validate_cached()
+
+        return cert_data
 
     async def download_cert(self, fingerprint: str | None = None) -> None:
         '''
@@ -167,24 +187,49 @@ class AppDataSecret(DataSecret):
             'app_id': self.app_id,
             'id_type': self.id_type,
         }
-        cert_cache: dict[str, dict[IdType, Certificate]] = config.data_certs
-        if (fingerprint in cert_cache
-                and self.id_type in cert_cache[fingerprint]):
-            self.cert = cert_cache[fingerprint][self.id_type]
-            _LOGGER.debug('Got data cert from cache', extra=log_data)
-            return
+        expected: ExpectedIdentity = ExpectedIdentity(
+            id_type=IdType.APP_DATA,
+            network=self.network,
+            entity_id=self.app_id,
+            service_id=self.service_id,
+        )
+        profile: CertProfile = CertProfile.DATA_LEAF
+        fingerprint_bytes: bytes | None = None
+        if fingerprint:
+            try:
+                fingerprint_bytes = bytes.fromhex(fingerprint)
+            except ValueError:
+                fingerprint_bytes = None
+
+        if fingerprint_bytes is not None:
+            cached = config.validated_certs.get(
+                fingerprint_bytes, profile, expected
+            )
+            if cached is not None:
+                self.cert, self.cert_chain = cached
+                self.validated = True
+                _LOGGER.debug('Got data cert from cache', extra=log_data)
+                return
 
         url: str = self.paths.get(
             Paths.APP_DATACERT_DOWNLOAD, app_id=self.app_id
         )
         log_data['url'] = url
+        # Check the fingerprint before the certificate is validated and
+        # cached, so a certificate other than the one asked for is never
+        # cached
         cert_data: str | None = await super().download(
-            url, fingerprint=fingerprint
+            url, fingerprint=fingerprint, validate=False
         )
+        if cert_data is None:
+            return
         self.from_string(cert_data)
-
-        if fingerprint not in cert_cache:
-            cert_cache[fingerprint] = {}
-
-        _LOGGER.debug('Adding data cert to cache', extra=log_data)
-        cert_cache[fingerprint][self.id_type] = self.cert
+        if fingerprint_bytes is not None \
+                and self.fingerprint() != fingerprint_bytes:
+            self.validated = False
+            raise CertValidationError(
+                f'Downloaded app data cert for app {self.app_id} does not '
+                f'have the requested fingerprint {fingerprint}'
+            )
+        self.validate_cached(expected=expected)
+        _LOGGER.debug('Added data cert to cache', extra=log_data)

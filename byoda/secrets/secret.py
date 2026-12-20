@@ -12,6 +12,7 @@ import tempfile
 import subprocess
 
 from uuid import UUID
+from typing import ClassVar
 from typing import TypeVar
 from logging import Logger
 from logging import getLogger
@@ -42,21 +43,31 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.hazmat.primitives.asymmetric.ec import \
     EllipticCurvePrivateKey
+from cryptography.hazmat.primitives.asymmetric.mldsa import \
+    MLDSA65PrivateKey
+from cryptography.hazmat.primitives.asymmetric.mldsa import \
+    MLDSA65PublicKey
+from cryptography.hazmat.primitives.asymmetric.mlkem import \
+    MLKEM768PrivateKey
 
 # For certchain validation
-from cryptography.x509.verification import ServerVerifier
-from cryptography.x509 import DNSName, load_pem_x509_certificates
-from cryptography.x509.verification import PolicyBuilder, Store
-
 from byoda.storage.filestorage import FileStorage, FileMode
 
+from byoda.datatypes import CloudType
 from byoda.datatypes import IdType
 
 from byoda.datatypes import EntityId
 
 from byoda.util.paths import Paths
 
+from . import altsig
+from .cert_validator import CertProfile
+from .cert_validator import CertValidationError
+from .cert_validator import CertValidator
+from .cert_validator import ExpectedIdentity
 from .certchain import CertChain
+from .key_bundle import KeyBundle
+from .key_bundle import KeyBundleError
 
 _LOGGER: Logger = getLogger(__name__)
 
@@ -64,6 +75,10 @@ CSR = x509.CertificateSigningRequest
 
 CaSecret = TypeVar('CaSecret')
 Server = TypeVar('Server')
+
+
+class UnvalidatedSecretError(ValueError):
+    pass
 
 
 class Secret:
@@ -85,8 +100,18 @@ class Secret:
         'password', 'common_name', 'service_id', 'id_type', 'sans',
         'storage_driver', 'cert_chain', 'is_root_cert', 'ca',
         'max_path_length', 'accepted_csrs', 'key_usage_constraints',
-        'extended_key_usage'
+        'extended_key_usage', 'mldsa_private_key', 'mlkem_private_key',
+        'validated', 'fingerprint_memo'
     ]
+
+    # Does this type of secret have an ML-DSA key in its certificate?
+    HYBRID: ClassVar[bool] = False
+
+    # Does this type of secret have an ML-KEM key for encryption?
+    KEM: ClassVar[bool] = False
+
+    # The validation profile for this type of secret
+    profile: ClassVar[CertProfile]
 
     # How long before the expiration of the cert we want to renew it
     # and how long before the expiration renewal is needed
@@ -129,10 +154,16 @@ class Secret:
         '''
 
         self.private_key: EllipticCurvePrivateKey | RSAPrivateKey | None = None
+        self.mldsa_private_key: MLDSA65PrivateKey | None = None
+        self.mlkem_private_key: MLKEM768PrivateKey | None = None
         self.private_key_file: str = key_file
 
         self.cert: Certificate | None = None
         self.cert_file: str = cert_file
+
+        # Only Secret.validate (Task 6) sets this to True
+        self.validated: bool = False
+        self.fingerprint_memo: tuple[object, bytes] | None = None
 
         # Some derived classes already set self.paths before
         # calling super().__init__() so we don't want to overwrite
@@ -175,10 +206,48 @@ class Secret:
 
     def generate_private_key(self) -> EllipticCurvePrivateKey:
         '''
-        Generates and returns an Elliptic Curve private key
+        Generates and returns an Elliptic Curve private key, and also
+        generates the ML-DSA key when HYBRID and the ML-KEM key when KEM
         '''
 
-        return ec.generate_private_key(ec.SECP256R1())
+        ec_key: EllipticCurvePrivateKey = ec.generate_private_key(
+            ec.SECP256R1()
+        )
+        if self.HYBRID:
+            self.mldsa_private_key = MLDSA65PrivateKey.generate()
+        else:
+            self.mldsa_private_key = None
+        if self.KEM:
+            self.mlkem_private_key = MLKEM768PrivateKey.generate()
+        else:
+            self.mlkem_private_key = None
+
+        return ec_key
+
+    def mldsa_public_key(self) -> MLDSA65PublicKey:
+        '''
+        Returns the ML-DSA public key from the private key if loaded,
+        otherwise from the certificate's subjectAltPublicKeyInfo
+        '''
+
+        if self.mldsa_private_key is not None:
+            return self.mldsa_private_key.public_key()
+        if not self.cert:
+            raise ValueError(
+                'No ML-DSA private key or certificate available'
+            )
+        return altsig.alt_public_key(self.cert)
+
+    def _secret_name(self) -> str:
+        '''
+        Name used in error messages about this secret's key file
+        '''
+
+        if self.common_name:
+            return str(self.common_name)
+        if self.private_key_file:
+            return str(self.private_key_file)
+        return type(self).__name__
 
     async def create(self, common_name: str, issuing_ca: CaSecret = None,
                      expire: int = None,
@@ -268,6 +337,10 @@ class Secret:
             )
 
         self.is_root_cert = True
+        subject_key_identifier: x509.SubjectKeyIdentifier = \
+            x509.SubjectKeyIdentifier.from_public_key(
+                self.private_key.public_key()
+            )
         cert_builder: x509.CertificateBuilder = x509.CertificateBuilder(
         ).subject_name(
             subject
@@ -291,8 +364,10 @@ class Secret:
                 ca=ca, path_length=pathlen
             ), critical=True,
         ).add_extension(
-            x509.SubjectKeyIdentifier.from_public_key(
-                self.private_key.public_key()
+            subject_key_identifier, critical=False
+        ).add_extension(
+            x509.AuthorityKeyIdentifier.from_issuer_subject_key_identifier(
+                subject_key_identifier
             ), critical=False
         ).add_extension(
             x509.KeyUsage(
@@ -307,7 +382,20 @@ class Secret:
             cert_builder = cert_builder.add_extension(
                 x509.ExtendedKeyUsage(self.extended_key_usage), critical=False
             )
-        self.cert = cert_builder.sign(self.private_key, hashes.SHA256())
+        if self.HYBRID:
+            if self.mldsa_private_key is None:
+                raise ValueError(
+                    'Cannot create a hybrid self-signed certificate '
+                    'without an ML-DSA private key'
+                )
+            self.cert = altsig.sign_hybrid_certificate(
+                cert_builder, self.mldsa_private_key.public_key(),
+                self.private_key, self.mldsa_private_key
+            )
+        else:
+            self.cert = cert_builder.sign(
+                self.private_key, hashes.SHA256()
+            )
 
     async def create_csr(self, common_name: str, sans: str | list[str] = [],
                          renew: bool = False) -> CSR:
@@ -380,6 +468,17 @@ class Secret:
                 ),
                 critical=True,
             )
+
+        if self.HYBRID:
+            if self.mldsa_private_key is None:
+                raise ValueError(
+                    'Cannot create a hybrid CSR without an ML-DSA '
+                    'private key'
+                )
+            csr: x509.CertificateSigningRequest = altsig.sign_hybrid_csr(
+                csr_builder, self.private_key, self.mldsa_private_key
+            )
+            return csr
 
         algo: SHA256 | None = hashes.SHA256()
         if isinstance(self.private_key, Ed25519PrivateKey):
@@ -459,39 +558,178 @@ class Secret:
 
         self.cert = cert_chain.signed_cert
         self.cert_chain = cert_chain.cert_chain
+        self.validated = False
 
-    def validate(self, root_ca: CaSecret, with_openssl: bool = True
-                 ) -> None:
+    def _load_pinned_root(self) -> CaSecret:
         '''
-        Validate that the cert and its certchain are anchored to the root cert.
-        This function does not check certificate recovation or OCSP. It
-        requires the openssl utilities to be installed on the system it is run
+        Loads the pinned root CA certificate for this secret's network
 
-        :param Secret root_ca: the self-signed root CA to validate against
-        :param with_openssl: [deprecated] also use the openssl binary to
-        validate the cert
-        :returns: (none)
-        :raises: ValueError if the certchain is invalid
+        :raises: CertValidationError if no network or root CA is available
         '''
 
-        self.validate_python_cryptography(root_ca)
+        from byoda import config
+        from .networkrootca_secret import NetworkRootCaSecret
 
-        if with_openssl:
-            self.validate_with_openssl(root_ca)
+        network = getattr(self, 'network', None)
+        server = getattr(config, 'server', None)
+        server_network = getattr(server, 'network', None)
+        if network is None:
+            network = server_network
+        if network is None:
+            raise CertValidationError(
+                f'Secret {self._secret_name()} has no network to load the '
+                f'pinned root CA'
+            )
 
-    def validate_python_cryptography(self, root_ca: CaSecret) -> None:
-        store = Store(load_pem_x509_certificates(root_ca.cert_as_pem()))
-        builder: PolicyBuilder = PolicyBuilder().store(store)
-        verifier: ServerVerifier = builder.build_server_verifier(
-            DNSName(self.common_name)
+        if isinstance(network, str):
+            network_name: str = network
+        else:
+            network_name = str(network.name)
+
+        paths = getattr(self, 'paths', None)
+        if paths is None and not isinstance(network, str):
+            paths = getattr(network, 'paths', None)
+        if paths is None and server_network is not None:
+            paths = getattr(server_network, 'paths', None)
+
+        if paths is not None and getattr(paths, 'network', None) == \
+                network_name:
+            root_ca: NetworkRootCaSecret = NetworkRootCaSecret(paths=paths)
+            storage = root_ca.storage_driver
+            dirpath: str
+            filename: str
+            dirpath, filename = storage.get_full_path(
+                root_ca.cert_file, create_dir=False
+            )
+            filepath: str = os.path.join(dirpath, filename)
+            try:
+                with open(filepath) as file_desc:
+                    root_ca.from_string(file_desc.read())
+                return root_ca
+            except FileNotFoundError:
+                pass
+
+        server_root = getattr(server_network, 'root_ca', None)
+        if (server_root is not None
+                and getattr(server_root, 'cert', None) is not None
+                and getattr(server_root, 'network', None) == network_name):
+            server_root.check_pin()
+            return server_root
+
+        raise CertValidationError(
+            f'Could not load the pinned root CA for network {network_name}'
         )
 
-        try:
-            verifier.verify(self.cert, self.cert_chain)
-        except x509.verification.VerificationError:
-            # it throws an error on missing ExtendedKeyUsage even when it is
-            # present still, it is good to check this manually once in a while
-            pass
+    def _network_name(self) -> str:
+        '''
+        Returns the name of the network this secret was constructed for
+        '''
+
+        network = getattr(self, 'network', None)
+        if isinstance(network, str):
+            return network
+        if network is not None:
+            name: str | None = getattr(network, 'name', None)
+            if name is not None:
+                return str(name)
+        raise CertValidationError(
+            f'Secret {self._secret_name()} has no network'
+        )
+
+    def expected_identity(self) -> ExpectedIdentity:
+        '''
+        Returns the identity this secret was constructed for, never built
+        from the certificate
+        '''
+
+        raise NotImplementedError
+
+    def validate(self, profile: CertProfile,
+                 expected: ExpectedIdentity | None,
+                 root_ca: CaSecret | None = None) -> datetime:
+        '''
+        Validate that the cert and its certchain are anchored to the root cert
+        using the given validation profile and expected identity. This does
+        not check certificate revocation or OCSP.
+
+        :param profile: the validation profile for the certificate
+        :param expected: the expected identity of the certificate
+        :param root_ca: the self-signed root CA to validate against. If None,
+        the pinned root CA of the secret's network is loaded
+        :returns: the earliest not_after on the validated path
+        :raises: CertValidationError if the certchain is invalid
+        '''
+
+        from .networkrootca_secret import NetworkRootCaSecret
+
+        self.validated = False
+        if root_ca is None:
+            root_ca = self._load_pinned_root()
+        if not isinstance(root_ca, NetworkRootCaSecret) \
+                or not root_ca.validated:
+            raise CertValidationError(
+                'The root CA must be a network root CA that passed the pin '
+                'check'
+            )
+        not_after: datetime = self.validate_python_cryptography(
+            profile, expected, root_ca
+        )
+        self.validated = True
+        return not_after
+
+    def validate_cached(
+        self, expected: ExpectedIdentity | None = None
+    ) -> None:
+        '''
+        Validates the certificate using the validated-certificate cache.
+        On a cache hit the secret is marked validated without validating
+        the certificate path again.
+        '''
+
+        from byoda import config
+
+        expected_identity: ExpectedIdentity = \
+            expected or self.expected_identity()
+        fingerprint: bytes = self.fingerprint()
+        cached: tuple[x509.Certificate, list[x509.Certificate]] | None = \
+            config.validated_certs.get(
+                fingerprint, self.profile, expected_identity
+            )
+        if cached is not None:
+            self.validated = True
+            return
+
+        not_after: datetime = self.validate(
+            self.profile, expected_identity
+        )
+        cert: x509.Certificate = self.cert
+        config.validated_certs.put(
+            fingerprint, self.profile, expected_identity, cert,
+            list(self.cert_chain or []), not_after,
+        )
+
+    def validate_python_cryptography(
+        self,
+        profile: CertProfile,
+        expected: ExpectedIdentity | None,
+        root_ca: CaSecret,
+    ) -> datetime:
+        if not self.cert:
+            raise CertValidationError(
+                f'Secret {self._secret_name()} has no certificate'
+            )
+        validator: CertValidator = CertValidator(root_ca.cert)
+        not_after: datetime = validator.validate(
+            self.cert, list(self.cert_chain or []), profile, expected
+        )
+        # Keep only the intermediates of the validated path, so certificates
+        # a peer added to the chain are neither used nor cached
+        path: list[x509.Certificate] | None = getattr(
+            validator, 'last_path', None
+        )
+        if path and profile != CertProfile.ROOT_CA:
+            self.cert_chain = list(path[1:-1])
+        return not_after
 
     def validate_with_openssl(self, root_ca: CaSecret) -> None:
         tmpdir: tempfile.TemporaryDirectory = tempfile.TemporaryDirectory()
@@ -642,6 +880,8 @@ class Secret:
                 break
 
         self.private_key = None
+        self.mldsa_private_key = None
+        self.mlkem_private_key = None
         if with_private_key:
             try:
                 await self.load_private_key(password, storage_driver)
@@ -655,12 +895,14 @@ class Secret:
                                storage_driver: FileStorage | None = None
                                ) -> None:
         '''
-        Load the private key from the file
+        Load the private keys from the key file, requiring every key
+        that this type of secret has and checking them against the
+        certificate if it is loaded
 
         :param password: password to decrypt the private_key
         :returns: (none)
         :raises: FileNotFoundError if the file with the private key does not
-        exist
+        exist, KeyBundleError if a key is missing, extra or mismatched
         '''
 
         if not storage_driver:
@@ -679,13 +921,70 @@ class Secret:
         _LOGGER.debug(
             f'Reading private key from {self.private_key_file}'
         )
-        data: str = await storage_driver.read(
+        data: bytes = await storage_driver.read(
             self.private_key_file, file_mode=FileMode.BINARY
         )
 
-        self.private_key = serialization.load_pem_private_key(
-            data, password=str.encode(password)
+        bundle: KeyBundle = KeyBundle.from_pem(
+            data, password, expect_mldsa=self.HYBRID,
+            expect_mlkem=self.KEM, name=self._secret_name(),
         )
+        self.private_key = bundle.ec
+        self.mldsa_private_key = bundle.mldsa
+        self.mlkem_private_key = bundle.mlkem
+
+        if self.cert:
+            self._check_keys_match_cert()
+
+    @staticmethod
+    def _public_key_der(key: object) -> bytes:
+        return key.public_key().public_bytes(
+            serialization.Encoding.DER,
+            serialization.PublicFormat.SubjectPublicKeyInfo,
+        )
+
+    def _check_keys_match_cert(self) -> None:
+        '''
+        Checks that the loaded EC and ML-DSA private keys match the
+        certificate. This checks key consistency only and does not make
+        the secret validated.
+        '''
+
+        name: str = self._secret_name()
+        if self.private_key is not None:
+            private_der: bytes = Secret._public_key_der(self.private_key)
+            public_der: bytes = self.cert.public_key().public_bytes(
+                serialization.Encoding.DER,
+                serialization.PublicFormat.SubjectPublicKeyInfo,
+            )
+            if private_der != public_der:
+                raise KeyBundleError(
+                    f'{name}: EC private key does not match the '
+                    'certificate public key'
+                )
+
+        if self.HYBRID:
+            if self.mldsa_private_key is None:
+                raise KeyBundleError(
+                    f'{name}: key file is missing the ML-DSA-65 private key'
+                )
+            try:
+                cert_key: MLDSA65PublicKey = altsig.alt_public_key(self.cert)
+            except altsig.AltSignatureError as exc:
+                raise KeyBundleError(
+                    f'{name}: certificate does not have a valid '
+                    f'subjectAltPublicKeyInfo ML-DSA-65 key: {exc}'
+                ) from exc
+            private_der = Secret._public_key_der(self.mldsa_private_key)
+            cert_der: bytes = cert_key.public_bytes(
+                serialization.Encoding.DER,
+                serialization.PublicFormat.SubjectPublicKeyInfo,
+            )
+            if private_der != cert_der:
+                raise KeyBundleError(
+                    f'{name}: ML-DSA private key does not match the '
+                    'certificate subjectAltPublicKeyInfo'
+                )
 
     def from_string(self, cert: str, certchain: str = None) -> None:
         '''
@@ -729,6 +1028,7 @@ class Secret:
             )
             for cert_data in certs[1:]
         ]
+        self.validated = False
 
     @staticmethod
     def csr_from_string(csr: str) -> x509.CertificateSigningRequest:
@@ -777,6 +1077,15 @@ class Secret:
         _LOGGER.debug(
             f'Saving cert to {self.cert_file} with fingerprint {fingerprint}'
         )
+
+        # Write the key file before the certificate; a crash between the
+        # two writes is detected by the key match check on load
+        if self.private_key:
+            await self.save_private_key(
+                password=password, overwrite=overwrite,
+                storage_driver=storage_driver
+            )
+
         data: str = self.certchain_as_pem()
 
         await storage_driver.create_directory(self.cert_file)
@@ -791,24 +1100,20 @@ class Secret:
                 fingerprint_filename, data, file_mode=FileMode.BINARY
             )
 
-        if self.private_key:
-            await self.save_private_key(
-                password=password, overwrite=overwrite,
-                storage_driver=storage_driver
-            )
-
     async def save_private_key(self, password: str = 'byoda',
                                overwrite: bool = False,
                                storage_driver: FileStorage = None) -> None:
         '''
-        Save a private key (if we have it) to their respective files
+        Save the private key bundle (if we have it) to its key file in a
+        single write: a temporary file and rename on local storage, one
+        object write on cloud storage
 
         :param password: password to decrypt the private_key
         :param overwrite: should any existing files be overwritten
         :param storage_driver: the storage driver to use
         :returns: (none)
-        :raises: PermissionError if the file for the cert and/or key
-        already exist and overwrite == False
+        :raises: PermissionError if the file for the key already exists
+        and overwrite == False
         '''
         if not storage_driver:
             storage_driver = self.storage_driver
@@ -823,44 +1128,108 @@ class Secret:
         if self.private_key:
             _LOGGER.debug(f'Saving private key to {self.private_key_file}')
             private_key_pem: bytes = self.private_key_as_bytes(password)
-            await storage_driver.write(
-                self.private_key_file, private_key_pem,
-                file_mode=FileMode.BINARY
-            )
-
-    def private_key_as_bytes(self, password: str = None) -> bytes:
-        if password:
-            private_key_pem: bytes = self.private_key.private_bytes(
-                encoding=serialization.Encoding.PEM,
-                format=serialization.PrivateFormat.PKCS8,
-                encryption_algorithm=serialization.BestAvailableEncryption(
-                    str.encode(password)
+            if storage_driver.cloud_type == CloudType.LOCAL:
+                dirpath: str
+                filename: str
+                dirpath, filename = storage_driver.get_full_path(
+                    self.private_key_file
                 )
-            )
-        else:
-            private_key_pem = self.private_key.private_bytes(
+                filepath: str = os.path.join(dirpath, filename)
+                temp_desc: int
+                temp_path: str
+                temp_desc, temp_path = tempfile.mkstemp(
+                    prefix=f'.{filename}.', dir=dirpath
+                )
+                try:
+                    with os.fdopen(temp_desc, 'wb') as file_desc:
+                        file_desc.write(private_key_pem)
+                    # Only the owner may read the private key bundle
+                    os.chmod(temp_path, 0o600)
+                    os.replace(temp_path, filepath)
+                except BaseException:
+                    if os.path.exists(temp_path):
+                        os.unlink(temp_path)
+                    raise
+            else:
+                await storage_driver.write(
+                    self.private_key_file, private_key_pem,
+                    file_mode=FileMode.BINARY
+                )
+
+    def private_key_as_bytes(self, password: str = None,
+                             classical_only: bool = False) -> bytes:
+        '''
+        Returns the private keys: with a password, the encrypted key
+        bundle with all keys of the secret; with classical_only, the
+        unencrypted EC key only (for the TLS key that Angie and the HTTP
+        clients read)
+
+        :raises: ValueError when a secret with ML-DSA or ML-KEM keys would
+        be written without a password, which would silently drop them
+        '''
+
+        if classical_only:
+            return self.private_key.private_bytes(
                 encoding=serialization.Encoding.PEM,
                 format=serialization.PrivateFormat.PKCS8,
                 encryption_algorithm=serialization.NoEncryption()
             )
 
-        return private_key_pem
+        if not password and (self.mldsa_private_key is not None
+                             or self.mlkem_private_key is not None):
+            raise ValueError(
+                f'A password is required to write the key bundle of '
+                f'{self._secret_name()}: it has post-quantum keys'
+            )
 
-    def private_key_as_pem(self, password: str = None) -> str:
+        if password:
+            return KeyBundle(
+                ec=self.private_key,
+                mldsa=self.mldsa_private_key,
+                mlkem=self.mlkem_private_key,
+            ).to_pem(password)
+
+        return self.private_key.private_bytes(
+            encoding=serialization.Encoding.PEM,
+            format=serialization.PrivateFormat.PKCS8,
+            encryption_algorithm=serialization.NoEncryption()
+        )
+
+    def private_key_as_pem(self, password: str = None,
+                           classical_only: bool = False) -> str:
         '''
-        Returns the private key in PEM format
+        Returns the private key in PEM format, see private_key_as_bytes
         '''
 
-        private_key_bytes: bytes = self.private_key_as_bytes(password)
+        private_key_bytes: bytes = self.private_key_as_bytes(
+            password, classical_only=classical_only
+        )
         return private_key_bytes.decode('utf-8')
 
-    def certchain_as_pem(self) -> str:
+    def certchain_as_pem(
+        self, exclude_root: x509.Certificate | None = None
+    ) -> str:
         '''
+        :param exclude_root: optional root certificate to leave out of the
+        returned chain
         :returns: the certchain as a str
         '''
 
-        data = bytes()
+        root_der: bytes | None = None
+        if exclude_root is not None:
+            root_der = exclude_root.public_bytes(serialization.Encoding.DER)
+        certs: list[x509.Certificate] = []
         for cert in [self.cert] + self.cert_chain:
+            if root_der is not None:
+                cert_der: bytes = cert.public_bytes(
+                    serialization.Encoding.DER
+                )
+                if cert_der == root_der:
+                    continue
+            certs.append(cert)
+
+        data = bytes()
+        for cert in certs:
             cert_info: str = (
                 f'# Issuer {cert.issuer}\n'
                 f'# Subject {cert.subject}\n'
@@ -889,7 +1258,17 @@ class Secret:
         if not self.cert:
             raise ValueError('No certificate available')
 
-        return self.cert.fingerprint(hashes.SHA256())
+        # The fingerprint is computed once per certificate: the cache lookup
+        # and signature verification of a secret need it for the same cert
+        memo: tuple[object, bytes] | None = getattr(
+            self, 'fingerprint_memo', None
+        )
+        if memo is not None and memo[0] is self.cert:
+            return memo[1]
+
+        fingerprint: bytes = self.cert.fingerprint(hashes.SHA256())
+        self.fingerprint_memo = (self.cert, fingerprint)
+        return fingerprint
 
     def save_tmp_private_key(self, filepath: str) -> str:
         '''
@@ -905,9 +1284,14 @@ class Secret:
         _LOGGER.debug('Saving private key to %s', filepath)
 
         os.makedirs(os.path.dirname(filepath), exist_ok=True)
-        private_key_pem: str = self.private_key_as_pem()
-        with open(filepath, 'w') as file_desc:
-            file_desc.write(private_key_pem)
+        private_key_pem: str = self.private_key_as_pem(classical_only=True)
+        # The key is not encrypted, so only the owner may read it
+        file_desc: int = os.open(
+            filepath, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600
+        )
+        with os.fdopen(file_desc, 'w') as file:
+            os.fchmod(file.fileno(), 0o600)
+            file.write(private_key_pem)
 
         return filepath
 

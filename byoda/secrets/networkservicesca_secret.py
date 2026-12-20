@@ -63,6 +63,23 @@ class NetworkServicesCaSecret(CaSecret):
         self.accepted_csrs = self._ACCEPTED_CSRS
 
     @override
+    @staticmethod
+    def create_commonname(network: str) -> str:
+        '''
+        Returns the common name for the network services CA
+        '''
+
+        if not isinstance(network, str):
+            raise TypeError(
+                f'Network parameter must be a string, not a {type(network)}'
+            )
+
+        return (
+            f'{IdType.SERVICES_CA.value}.{IdType.SERVICES_CA.value}.'
+            f'{network}'
+        )
+
+    @override
     async def create_csr(self, renew: bool = False) -> CSR:
         '''
         Creates an EC P-256 private key and X.509 CertificateSigningRequest
@@ -74,8 +91,8 @@ class NetworkServicesCaSecret(CaSecret):
                             private key or cert
         '''
 
-        common_name: str = (
-            f'{self.id_type.value}.{self.id_type.value}.{self.network}'
+        common_name: str = NetworkServicesCaSecret.create_commonname(
+            self.network
         )
 
         return await super().create_csr(common_name, renew=renew)

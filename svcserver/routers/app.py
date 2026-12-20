@@ -124,18 +124,21 @@ async def post_app(request: Request, csr: CertSigningRequestModel,
                 )
             )
 
-        if csr_entity_id.id_type != IdType.APP:
-            raise HTTPException(
-                status_code=403,
-                detail='A TLS cert of an app must be used with this API'
-            )
-
         if csr_entity_id.id != auth.app_id:
             raise HTTPException(
                 status_code=403,
                 detail=(
                     'The app_id in the CSR does not match the app_id in the '
                     'TLS client cert'
+                )
+            )
+
+        if csr_entity_id.service_id != auth.service_id:
+            raise HTTPException(
+                status_code=403,
+                detail=(
+                    'The service_id in the CSR does not match the service_id '
+                    'in the TLS client cert'
                 )
             )
         _LOGGER.debug(f'CSR for existing app {csr_entity_id.id}')

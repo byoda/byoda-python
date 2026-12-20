@@ -433,7 +433,12 @@ class SqliteStorage(Sql):
         await backup_conn.close()
         await local_conn.close()
 
-        data_secret.encrypt_file(backup_file, protected_local_backup_file)
+        context: str = (
+            f'sqlite-backup:{os.path.basename(local_file)}'
+        )
+        data_secret.encrypt_file(
+            backup_file, protected_local_backup_file, context
+        )
 
         with open(protected_local_backup_file, 'rb') as file_desc:
             cloud_file += PROTECTED_FILE_EXTENSION
@@ -509,7 +514,12 @@ class SqliteStorage(Sql):
         # Create a backup locally as it will prevent the unmodified
         # database from being backed up to the cloud
         backup_file: str = local_file + BACKUP_FILE_EXTENSION
-        account_data_secret.decrypt_file(protected_file, backup_file)
+        context: str = (
+            f'sqlite-backup:{os.path.basename(local_file)}'
+        )
+        account_data_secret.decrypt_file(
+            protected_file, backup_file, context
+        )
 
         # Only now create the database file so it will not be
         # newer than the backup file

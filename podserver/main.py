@@ -56,6 +56,7 @@ DIR_API_BASE_URL = 'https://dir.{network}/api'
 
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncGenerator:
+    config.load_root_ca_pin_overrides()
 
     # HACK: Deletes files from tmp directory. Possible race condition
     # with other process so we do it right at the start

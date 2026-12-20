@@ -8,6 +8,7 @@ Cert manipulation for data of an account
 
 from uuid import UUID
 from copy import copy
+from typing import ClassVar
 from typing import Self
 from typing import override
 from typing import TypeVar
@@ -22,6 +23,8 @@ from byoda.datatypes import IdType
 
 from byoda import config
 
+from .cert_validator import CertProfile
+from .cert_validator import ExpectedIdentity
 from .data_secret import DataSecret
 from .data_secret import Secret
 _LOGGER: Logger = getLogger(__name__)
@@ -32,6 +35,16 @@ Account = TypeVar('Account')
 
 class MemberDataSecret(DataSecret):
     __slots__: list[str] = ['member_id', 'network', 'service_id']
+    profile: ClassVar[CertProfile] = CertProfile.DATA_LEAF
+
+    @override
+    def expected_identity(self) -> ExpectedIdentity:
+        return ExpectedIdentity(
+            id_type=IdType.MEMBER_DATA,
+            network=self._network_name(),
+            entity_id=self.member_id,
+            service_id=self.service_id,
+        )
 
     @override
     def __init__(self, member_id: UUID, service_id: int,
@@ -96,7 +109,7 @@ class MemberDataSecret(DataSecret):
 
         '''
 
-        common_name: str = MemberDataSecret.create_common_name(
+        common_name: str = MemberDataSecret.create_commonname(
             self.member_id, self.service_id, self.network
         )
         await super().create(
@@ -116,7 +129,7 @@ class MemberDataSecret(DataSecret):
                                 a private key or cert
         '''
 
-        common_name: str = MemberDataSecret.create_common_name(
+        common_name: str = MemberDataSecret.create_commonname(
             self.member_id, self.service_id, self.network
         )
 
@@ -124,8 +137,8 @@ class MemberDataSecret(DataSecret):
 
     @override
     @staticmethod
-    def create_common_name(member_id: UUID, service_id: int,
-                           network: Network | str) -> str:
+    def create_commonname(member_id: UUID, service_id: int,
+                          network: Network | str) -> str:
         '''
         Creates a common name for a member-data secret
         :param member_id: identifier for the member
@@ -157,6 +170,13 @@ class MemberDataSecret(DataSecret):
 
         service_id = int(service_id)
         member_data_secret = MemberDataSecret(member_id, service_id)
+        # The identity the caller asked for, never the one in the cert
+        expected: ExpectedIdentity = ExpectedIdentity(
+            id_type=IdType.MEMBER_DATA,
+            network=str(network),
+            entity_id=member_data_secret.member_id,
+            service_id=member_data_secret.service_id,
+        )
 
         try:
             url: str = Paths.resolve(
@@ -164,7 +184,8 @@ class MemberDataSecret(DataSecret):
                 service_id=service_id, member_id=member_id
             )
             cert_data: str | None = await DataSecret.download(
-                member_data_secret, url, network_name=network
+                member_data_secret, url, network_name=network,
+                expected=expected
             )
             _LOGGER.debug(
                 f'Downloaded member data secret of {len(cert_data or "")} '
@@ -176,7 +197,9 @@ class MemberDataSecret(DataSecret):
                 Paths.SERVICE_MEMBER_DATACERT_DOWNLOAD, network=network,
                 service_id=service_id, member_id=member_id
             )
-            cert_data = await DataSecret.download(member_data_secret, url)
+            cert_data = await DataSecret.download(
+                member_data_secret, url, expected=expected
+            )
             _LOGGER.debug(
                 'Falling back to downloading member data secret of '
                 f'{len(cert_data or "")} bytes from service server {url}'
@@ -187,8 +210,13 @@ class MemberDataSecret(DataSecret):
             f'service {service_id} in network {network}'
         )
 
-        member_data_secret.from_string(cert_data)
+        if not cert_data:
+            raise RuntimeError(
+                f'No member data certificate received for member '
+                f'{member_id} of service {service_id}'
+            )
 
+        # DataSecret.download has parsed and validated the certificate
         return member_data_secret
 
     def from_string(self, cert: str, certchain: str = None) -> None:

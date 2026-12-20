@@ -7,7 +7,6 @@ pods
 :license    : GPLv3
 '''
 
-import base64
 import orjson
 
 from uuid import UUID
@@ -36,7 +35,6 @@ from byoda.datatypes import DATA_API_URL
 
 from byoda.datamodel.dataclass import SchemaDataItem
 from byoda.datamodel.filter_expression import validate_filter_structure
-from byoda.datamodel.filter_expression import LOGICAL_OPERATORS
 
 from byoda.models.data_api_models import QueryModel
 from byoda.models.data_api_models import QueryResponseModel
@@ -44,6 +42,8 @@ from byoda.models.data_api_models import AppendModel
 
 from byoda.secrets.member_secret import MemberSecret
 from byoda.secrets.member_data_secret import MemberDataSecret
+from byoda.secrets.hybrid_signature import HybridSignature
+from byoda.secrets.hybrid_signature import SignaturePurpose
 
 from byoda import config
 
@@ -429,7 +429,9 @@ class DataProxy:
     async def verify_signature(service_id: int, relations: list[str] | None,
                                filters: dict[str, str] | None,
                                timestamp: datetime,
-                               origin_member_id: UUID, origin_signature: str,
+                               origin_member_id: UUID,
+                               origin_signature: str,
+                               origin_pq_signature: str,
                                signature_format_version: int | None) -> None:
         '''
         Verifies the signature of the recursive request
@@ -440,6 +442,7 @@ class DataProxy:
         :param timestamp: the timestamp of the request
         :param origin_member_id: the member ID of the pod that sent the request
         :param origin_signature: the signature of the request
+        :param origin_pq_signature: the post-quantum signature of the request
         :param signature_format_version: the format version of the signature
         :returns: (none)
         :raises: byoda.secrets.secret.InvalidSignature if the verification of
@@ -448,16 +451,16 @@ class DataProxy:
 
         network: Network = config.server.network
 
-        # Requests signed before format negotiation omitted this field.
-        signature_format_version = (
-            1 if signature_format_version is None else signature_format_version
-        )
-        if signature_format_version not in (1, 2):
-            raise NotImplementedError(
+        if signature_format_version != 3:
+            raise ValueError(
                 f'Signature format {signature_format_version} not supported'
             )
+        if not origin_signature or not origin_pq_signature:
+            raise ValueError(
+                'Both origin_signature and origin_pq_signature are required'
+            )
 
-        plaintext: str = DataProxy._create_plaintext(
+        plaintext: bytes = DataProxy._create_plaintext(
             service_id,
             relations,
             filters,
@@ -469,49 +472,34 @@ class DataProxy:
             origin_member_id, service_id, network.name
         )
 
-        origin_signature_decoded: bytes = base64.b64decode(origin_signature)
+        signature: HybridSignature = HybridSignature.from_b64(
+            origin_signature, origin_pq_signature
+        )
 
-        secret.verify_message_signature(plaintext, origin_signature_decoded)
+        secret.verify_message_signature(
+            plaintext, signature, SignaturePurpose.DATA_PROXY_REQUEST
+        )
 
     @staticmethod
     def _create_plaintext(service_id: int, relations: list[str] | None,
                           filters: dict[str, str] | None, timestamp: datetime,
                           origin_member_id: UUID | str,
-                          signature_format_version: int = 1) -> str:
+                          signature_format_version: int) -> bytes:
 
         validate_filter_structure(filters)
-        if signature_format_version == 2:
-            envelope = {
-                'signature_format_version': 2,
-                'service_id': service_id,
-                'relations': relations,
-                'timestamp': timestamp,
-                'origin_member_id': origin_member_id,
-                'filters': filters,
-            }
-            return orjson.dumps(envelope, option=orjson.OPT_SORT_KEYS).decode()
-        if signature_format_version != 1:
-            raise ValueError('Unsupported signature format version')
-        if filters and next(iter(filters)) in LOGICAL_OPERATORS:
-            raise ValueError('Nested filters require signature format 2')
-
-        plaintext: str = f'{service_id}'
-
-        if relations:
-            plaintext += f'{" ".join(relations)}{timestamp.isoformat()}'
-
-        plaintext += f'{origin_member_id}'
-
-        if filters:
-            plaintext += ',{'
-            for key in sorted(filters.keys()):
-                plaintext += f'{key}:'
-                for oper, value in sorted(filters[key].items()):
-                    plaintext += '{' + f'{oper}:"{value}"' + '},'
-
-                plaintext += plaintext.rstrip(',') + '}'
-
-        return plaintext
+        if signature_format_version != 3:
+            raise ValueError(
+                f'Signature format {signature_format_version} not supported'
+            )
+        envelope: dict[str, object] = {
+            'signature_format_version': 3,
+            'service_id': service_id,
+            'relations': relations,
+            'timestamp': timestamp,
+            'origin_member_id': origin_member_id,
+            'filters': filters,
+        }
+        return orjson.dumps(envelope, option=orjson.OPT_SORT_KEYS)
 
     @TRACER.start_as_current_span('DataProxy.create_signature')
     def create_signature(self, service_id: int, relations: list[str] | None,
@@ -519,17 +507,17 @@ class DataProxy:
                          timestamp: datetime, origin_member_id: UUID | str,
                          member_data_secret: MemberDataSecret = None,
                          log_data: dict[str, any] = {},
-                         signature_format_version: int = 1) -> str:
+                         *, signature_format_version: int
+                         ) -> HybridSignature:
         '''
         Creates a signature for a recurisve request. This function returns
-        the signature as a base64 encoded string so it can be included in
-        a Data query
+        the hybrid signature which can be included in a Data query
         '''
 
         _LOGGER.debug(
             'Creating signaturefor recursive request', extra=log_data
         )
-        plaintext: str = DataProxy._create_plaintext(
+        plaintext: bytes = DataProxy._create_plaintext(
             service_id,
             relations,
             filters,
@@ -541,7 +529,8 @@ class DataProxy:
         if not member_data_secret:
             member_data_secret: MemberDataSecret = self.member.data_secret
 
-        signature: bytes = member_data_secret.sign_message(plaintext)
-        signature_encoded: str = base64.b64encode(signature).decode('utf-8')
+        signature: HybridSignature = member_data_secret.sign_message(
+            plaintext, SignaturePurpose.DATA_PROXY_REQUEST
+        )
 
-        return signature_encoded
+        return signature

@@ -82,9 +82,9 @@ async def main(argv) -> None:
     network.paths = Paths(
         root_directory=root_dir, network=network.name
     )
-    config.server = await ServiceServer.setup(
-        network, app_config
-    )
+    # Signing a contract does not use the member database, so avoid
+    # connecting to Redis (and requiring it to be available)
+    config.server = ServiceServer(network, app_config)
 
     await config.server.set_document_store(
         DocumentStoreType.OBJECT_STORE, cloud_type=CloudType('LOCAL'),
@@ -262,6 +262,7 @@ async def create_network_signature(service: Service, args, password: str
         'Added network signature '
         f'{service.schema.json_schema["signatures"]["network"]}'
     )
+    return True
 
 
 if __name__ == '__main__':

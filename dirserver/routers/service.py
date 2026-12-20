@@ -52,6 +52,8 @@ from byoda.datastore.dnsdb import DnsDb
 from byoda.storage.filestorage import FileStorage
 
 from byoda.secrets.secret import Secret
+from byoda.secrets.cert_validator import CertValidationError
+from byoda.secrets.cert_validator import ExpectedIdentity
 from byoda.secrets.serviceca_secret import ServiceCaSecret
 from byoda.secrets.service_data_secret import ServiceDataSecret
 from byoda.secrets.networkservicesca_secret import NetworkServicesCaSecret
@@ -289,7 +291,12 @@ async def post_service(request: Request, csr: CertSigningRequestModel,
             service_id=entity_id.service_id
         )
 
-    data_cert = network.data_secret.cert_as_pem()
+    root_cert: x509.Certificate | None = getattr(
+        getattr(network, 'root_ca', None), 'cert', None
+    )
+    data_cert: str = network.data_secret.certchain_as_pem(
+        exclude_root=root_cert
+    )
 
     return {
         'signed_cert': signed_cert,
@@ -336,12 +343,27 @@ async def put_service(request: Request, service_id: int,
         if service is None:
             raise ValueError(f'Unkown service id: {service_id}')
 
-    if not service.data_secret:
-        service.data_secret = ServiceDataSecret(service_id, network)
+    data_secret: ServiceDataSecret = ServiceDataSecret(service_id, network)
+    if service.data_secret:
+        data_secret.cert_file = service.data_secret.cert_file
+        data_secret.private_key_file = service.data_secret.private_key_file
+        data_secret.storage_driver = service.data_secret.storage_driver
+    try:
+        data_secret.from_string(certchain.certchain)
+        expected: ExpectedIdentity = ExpectedIdentity(
+            id_type=IdType.SERVICE_DATA,
+            network=network.name,
+            service_id=service_id,
+        )
+        data_secret.validate_cached(expected=expected)
+    except CertValidationError as exc:
+        raise HTTPException(
+            status_code=403,
+            detail=f'Invalid service data certificate: {exc}',
+        ) from exc
 
-    service.data_secret.from_string(certchain.certchain)
-
-    await service.data_secret.save(overwrite=True)
+    service.data_secret = data_secret
+    await data_secret.save(overwrite=True)
 
     _LOGGER.debug(
         f'Updating registration for service id {service_id} with remote'
@@ -449,6 +471,7 @@ async def patch_service(request: Request, schema: SchemaModel, service_id: int,
                             service_id, network
                         )
                         await service.data_secret.load(with_private_key=False)
+                        service.data_secret.validate_cached()
 
                     service_contract.verify_signature(
                         service.data_secret, SignatureType.SERVICE

@@ -72,6 +72,10 @@ _LOGGER: Logger = getLogger(__name__)
 BACKUP_FILE: str = 'backup.dump'
 PROTECTED_FILE_EXTENSION: str = '.prot'
 
+# pg_dump and pg_restore always use the 'byoda' database, so the
+# encryption context of a backup does not depend on the connection string
+BACKUP_ENCRYPTION_CONTEXT: str = 'postgres-backup:byoda'
+
 
 class PostgresStorage(Sql):
     @override
@@ -367,7 +371,10 @@ class PostgresStorage(Sql):
             )
             _LOGGER.debug(f'Created backup file: {local_filepath}')
 
-            data_secret.encrypt_file(local_filepath, protected_local_filepath)
+            data_secret.encrypt_file(
+                local_filepath, protected_local_filepath,
+                BACKUP_ENCRYPTION_CONTEXT
+            )
             _LOGGER.debug(
                 f'Encrypted the backup file: {protected_local_filepath}'
             )
@@ -410,7 +417,7 @@ class PostgresStorage(Sql):
         log_data['protected_cloud_filepath'] = protected_cloud_filepath
         _LOGGER.info(f'Restoring DB from cloud', extra=log_data)
         local_filepath: str = \
-            self.paths.get(Paths.ACCOUNT_DATA_DIR) + '/{BACKUP_FILE}'
+            self.paths.get(Paths.ACCOUNT_DATA_DIR) + f'/{BACKUP_FILE}'
         log_data['local_filepath'] = local_filepath
         protected_local_filepath: str = \
             f'{local_filepath}.{PROTECTED_FILE_EXTENSION}'
@@ -423,7 +430,10 @@ class PostgresStorage(Sql):
 
             data_secret: DataSecret = server.account.data_secret
 
-            data_secret.decrypt_file(protected_local_filepath, local_filepath)
+            data_secret.decrypt_file(
+                protected_local_filepath, local_filepath,
+                BACKUP_ENCRYPTION_CONTEXT
+            )
             _LOGGER.debug('Decrypted the backup file', extra=log_data)
 
             subprocess.run(

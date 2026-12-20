@@ -10,6 +10,8 @@ provides global variables
 
 from typing import TypeVar
 
+import os
+
 from cryptography import x509
 from cryptography.hazmat.primitives.asymmetric.rsa import RSAPrivateKey
 
@@ -23,7 +25,7 @@ from opentelemetry.metrics import Meter
 from prometheus_client import Counter
 from prometheus_client import Gauge
 
-from byoda.datatypes import IdType
+from byoda.secrets.validated_cert_cache import ValidatedCertCache
 
 from byoda.storage.message_queue import Queue
 
@@ -136,6 +138,47 @@ service_secret: Secret | None = None
 # Assymetric secret for BYOTube.lite 3rd-party / App JWTs
 jwt_asym_secrets: list[tuple[x509.Certificate, RSAPrivateKey]] = []
 
-# Data certs used to verify claim signatures. The fingerprint of the
-# cert is used as the key in this dict.
-data_certs: dict[str, dict[IdType, x509.Certificate]] = {}
+# Cache of validated certificates keyed by fingerprint, profile and
+# expected identity
+validated_certs: ValidatedCertCache = ValidatedCertCache()
+
+# Root CA fingerprints overridden at startup for test networks. Each value
+# is a lower-case hex SHA-384 fingerprint of a DER-encoded root CA cert.
+root_ca_fingerprint_overrides: dict[str, str] = {}
+
+
+def load_root_ca_pin_overrides(
+        value: str | None = None) -> dict[str, str]:
+    '''
+    Parses BYODA_ROOT_CA_PINS, a comma-separated list of
+    <network>=<hex> entries, into root_ca_fingerprint_overrides
+    '''
+
+    if value is None:
+        value = os.environ.get('BYODA_ROOT_CA_PINS', '')
+    if not value or not value.strip():
+        return root_ca_fingerprint_overrides
+
+    overrides: dict[str, str] = {}
+    for entry in value.split(','):
+        entry = entry.strip()
+        if not entry:
+            continue
+        network: str
+        separator: str
+        fingerprint: str
+        network, separator, fingerprint = entry.partition('=')
+        network = network.strip()
+        fingerprint = fingerprint.strip().lower()
+        if not separator or not network or not fingerprint:
+            raise ValueError(
+                f'Invalid BYODA_ROOT_CA_PINS entry: {entry!r}'
+            )
+        overrides[network] = fingerprint
+
+    root_ca_fingerprint_overrides.clear()
+    root_ca_fingerprint_overrides.update(overrides)
+    return root_ca_fingerprint_overrides
+
+
+load_root_ca_pin_overrides()

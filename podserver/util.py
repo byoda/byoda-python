@@ -56,6 +56,8 @@ def get_environment_vars() -> dict:
       - host_ip: str
     '''
 
+    config.load_root_ca_pin_overrides()
+
     data: dict[str, str | bool | int] = {
         'cloud': CloudType(os.environ.get('CLOUD', 'LOCAL')),
         'private_bucket': os.environ.get('PRIVATE_BUCKET'),

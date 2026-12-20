@@ -49,6 +49,7 @@ class ClaimResponseModel(BaseModel):
     status: ClaimStatus
     request_id: UUID
     signature: Optional[str] | None = None
+    pq_signature: Optional[str] | None = None
     signature_timestamp: Optional[datetime] | None = None
     requester_id: UUID
     requester_type: IdType

@@ -66,7 +66,9 @@ def mock_environment_vars(test_dir: str, hash_password: bool = True,
     os.environ['RESTRICTED_BUCKET'] = 'byoda'
     os.environ['PUBLIC_BUCKET'] = 'byoda'
     os.environ['CLOUD'] = 'LOCAL'
-    os.environ['NETWORK'] = 'byoda.net'
+    # byoda.net has a compiled-in root CA pin, so tests create their own
+    # network under a test name
+    os.environ['NETWORK'] = 'test.net'
     os.environ['ACCOUNT_ID'] = str(get_test_uuid())
 
     os.environ['ACCOUNT_SECRET'] = password
@@ -90,7 +92,8 @@ def mock_environment_vars(test_dir: str, hash_password: bool = True,
     os.environ['DB_CONNECTION'] = postgres_connection_string()
 
 
-async def setup_network(delete_tmp_dir: bool = True) -> dict[str, str]:
+async def setup_network(delete_tmp_dir: bool = True,
+                        renew: bool = False) -> dict[str, str]:
     '''
     Sets up the network for test clients
     '''
@@ -128,11 +131,9 @@ async def setup_network(delete_tmp_dir: bool = True) -> dict[str, str]:
     )
 
     network = Network(data, data)
-    os.makedirs(f'{data["root_dir"]}/network-byoda.net', exist_ok=True)
-    ca_file: str = 'network-byoda.net-root-ca-cert.pem'
-    shutil.copyfile(
-        f'tests/collateral/{ca_file}',
-        f'{data['root_dir']}/network-byoda.net/{ca_file}'
+    await Network.create(
+        network.name, data['root_dir'], data['private_key_password'],
+        renew=renew
     )
     await network.load_network_secrets()
 
@@ -207,6 +208,8 @@ async def setup_account(
         await account.data_secret.load(
             with_private_key=True, password=data['private_key_password']
         )
+    account.tls_secret.validate_cached()
+    account.data_secret.validate_cached()
     account.data_secret.create_shared_key()
     await account.register()
 

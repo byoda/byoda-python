@@ -77,4 +77,8 @@ awk -F'\n' '
 
 echo
 
+# This script checks only the ECDSA certificate path. OpenSSL does not know
+# the alternative-key extensions (2.5.29.72, .73 and .74), so a successful
+# result here is never the only validation: BYODA's CertValidator must also
+# check the ML-DSA path.
 openssl verify -CAfile ${ROOT_PEM} -untrusted "${CHAIN_PEM}" "${CHAIN_PEM}"

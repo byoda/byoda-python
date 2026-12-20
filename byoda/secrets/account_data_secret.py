@@ -8,6 +8,7 @@ Cert manipulation for data of an account
 
 from uuid import UUID
 from copy import copy
+from typing import ClassVar
 from typing import TypeVar
 from typing import override
 from logging import Logger
@@ -19,6 +20,8 @@ from byoda.util.paths import Paths
 
 from byoda.datatypes import IdType
 
+from .cert_validator import CertProfile
+from .cert_validator import ExpectedIdentity
 from .data_secret import DataSecret
 
 _LOGGER: Logger = getLogger(__name__)
@@ -32,6 +35,15 @@ class AccountDataSecret(DataSecret):
     '''
 
     __slots__: list[str] = ['account_id', 'account', 'network']
+    profile: ClassVar[CertProfile] = CertProfile.DATA_LEAF
+
+    @override
+    def expected_identity(self) -> ExpectedIdentity:
+        return ExpectedIdentity(
+            id_type=IdType.ACCOUNT_DATA,
+            network=self._network_name(),
+            entity_id=self.account_id,
+        )
 
     @override
     def __init__(self, account: str = 'pod', account_id: UUID = None,
@@ -62,6 +74,23 @@ class AccountDataSecret(DataSecret):
         self.id_type = IdType.ACCOUNT_DATA
 
     @override
+    @staticmethod
+    def create_commonname(account_id: UUID, network: str) -> str:
+        '''
+        Returns the FQDN to use in the common name for the secret
+        '''
+
+        if not isinstance(account_id, UUID):
+            account_id = UUID(account_id)
+
+        if not isinstance(network, str):
+            raise TypeError(
+                f'Network parameter must be a string, not a {type(network)}'
+            )
+
+        return f'{account_id}.{IdType.ACCOUNT_DATA.value}.{network}'
+
+    @override
     async def create_csr(self, account_id: UUID = None, renew: bool = False
                          ) -> CertificateSigningRequest:
         '''
@@ -81,8 +110,8 @@ class AccountDataSecret(DataSecret):
         if not self.network:
             raise ValueError('Network not defined')
 
-        common_name: str = (
-            f'{self.account_id}.{self.id_type.value}.{self.network.name}'
+        common_name: str = AccountDataSecret.create_commonname(
+            self.account_id, self.network.name
         )
 
         return await super().create_csr(common_name, renew=renew)

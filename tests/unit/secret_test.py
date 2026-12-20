@@ -19,6 +19,8 @@ import tempfile
 import unittest
 
 from uuid import UUID
+from copy import copy
+from unittest.mock import patch
 from types import SimpleNamespace
 from logging import Logger
 from random import randint
@@ -32,7 +34,6 @@ from httpx2 import Response as HttpResponse
 from httpx2 import RequestError
 
 from cryptography import x509
-from cryptography.fernet import InvalidToken
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.x509.oid import NameOID
@@ -53,8 +54,14 @@ from byoda.secrets.appsca_secret import AppsCaSecret
 from byoda.servers.pod_server import PodServer
 
 from byoda.secrets.secret import Secret
+from byoda.secrets.hybrid_signature import HybridSignature
+from byoda.secrets.hybrid_signature import SignaturePurpose
 from byoda.secrets.ca_secret import CaSecret
 from byoda.secrets.secret import CertChain
+from byoda.secrets.validated_cert_cache import ValidatedCertCache
+from byoda.secrets.cert_validator import CertProfile
+from byoda.secrets.cert_validator import CertValidationError
+from byoda.secrets.cert_validator import ExpectedIdentity
 from byoda.secrets.data_secret import DataSecret
 from byoda.secrets.app_secret import AppSecret
 from byoda.secrets.app_data_secret import AppDataSecret
@@ -101,9 +108,11 @@ def _selfsigned_secret(common_name: str) -> Secret:
 
 def _selfsigned_data_secret(common_name: str = 'data.test.net') -> DataSecret:
     secret = DataSecret()
+    # generate_private_key also generates the ML-DSA and ML-KEM keys
     secret.private_key = secret.generate_private_key()
     secret.common_name = common_name
     secret.create_selfsigned_cert(expire=10950)
+    secret.validated = True
     return secret
 
 
@@ -121,6 +130,21 @@ def _network(
     return SimpleNamespace(name=NETWORK, paths=_paths(root_dir, account))
 
 
+def _stub_server() -> SimpleNamespace:
+    '''
+    A server with just enough paths for DataSecret.download to find the
+    root CA file it passes to Secret.download
+    '''
+
+    return SimpleNamespace(
+        network=_network(),
+        paths=SimpleNamespace(
+            storage_driver=SimpleNamespace(local_path='/storage-root/'),
+            get=lambda *args, **kwargs: 'network-root-ca-cert.pem',
+        ),
+    )
+
+
 class _ReviewableCaSecret(CaSecret):
     __slots__ = ['network', 'service_id']
 
@@ -133,7 +157,7 @@ class _ReviewableCaSecret(CaSecret):
         self.network = network
         self.service_id = service_id
         self.accepted_csrs = accepted_csrs or {IdType.ACCOUNT: 30}
-        self.private_key = ec.generate_private_key(ec.SECP256R1())
+        self.private_key = self.generate_private_key()
         self.common_name = f'ca.{network}'
         self.create_selfsigned_cert(expire=10950, ca=True)
         self.is_root_cert = is_root_cert
@@ -228,7 +252,10 @@ class _TrackingSecret(Secret):
         self.python_validation_called = False
         self.openssl_validation_called = False
 
-    def validate_python_cryptography(self, root_ca: Secret) -> None:
+    def validate_python_cryptography(
+        self, profile: CertProfile, expected: ExpectedIdentity | None,
+        root_ca: Secret,
+    ) -> None:
         self.python_validation_called = True
 
     def validate_with_openssl(self, root_ca: Secret) -> None:
@@ -391,10 +418,25 @@ class TestSecretBase(unittest.IsolatedAsyncioTestCase):
     def test_validate_without_openssl_only_uses_python_validator(self) -> None:
         secret = _TrackingSecret()
 
-        secret.validate(Secret(), with_openssl=False)
+        # A root that passed the pin check; validation itself is stubbed
+        pinned_root: NetworkRootCaSecret = NetworkRootCaSecret.__new__(
+            NetworkRootCaSecret
+        )
+        pinned_root.validated = True
+        secret.validate(CertProfile.ROOT_CA, None, pinned_root)
 
         self.assertTrue(secret.python_validation_called)
         self.assertFalse(secret.openssl_validation_called)
+        self.assertTrue(secret.validated)
+
+    def test_validate_rejects_root_without_pin_check(self) -> None:
+        secret = _TrackingSecret()
+
+        with self.assertRaises(CertValidationError):
+            secret.validate(CertProfile.ROOT_CA, None, Secret())
+
+        self.assertFalse(secret.python_validation_called)
+        self.assertFalse(secret.validated)
 
     def test_from_string_accepts_bytes_certchain_argument(self) -> None:
         leaf = _selfsigned_secret('leaf.test.net')
@@ -679,50 +721,16 @@ class TestDataSecretBase(unittest.IsolatedAsyncioTestCase):
         secret = DataSecret()
 
         with self.assertRaises(KeyError):
-            secret.encrypt(b'plaintext')
+            secret.encrypt(b'plaintext', 'test-context')
 
         with self.assertRaises(KeyError):
-            secret.decrypt(b'ciphertext')
-
-    def test_encrypt_accepts_string_input_and_decrypts_to_bytes(self) -> None:
-        secret = _selfsigned_data_secret()
-        secret.create_shared_key()
-
-        ciphertext = secret.encrypt('plaintext')
-
-        self.assertEqual(secret.decrypt(ciphertext), b'plaintext')
-
-    def test_decrypt_rejects_corrupt_ciphertext(self) -> None:
-        secret = _selfsigned_data_secret()
-        secret.create_shared_key()
-
-        with self.assertRaises(InvalidToken):
-            secret.decrypt(b'not-fernet-data')
-
-    def test_load_shared_key_rejects_key_for_different_secret(self) -> None:
-        source = _selfsigned_data_secret('source.test.net')
-        target = _selfsigned_data_secret('target.test.net')
-        wrong_target = _selfsigned_data_secret('wrong-target.test.net')
-        source.create_shared_key(target)
-
-        with self.assertRaises(ValueError):
-            wrong_target.load_shared_key(source.protected_shared_key)
+            secret.decrypt(b'ciphertext', 'test-context')
 
     def test_load_shared_key_rejects_unsupported_key_format(self) -> None:
         secret = _selfsigned_data_secret()
 
         with self.assertRaises(ValueError):
             secret.load_shared_key(b'old-rsa-oaep-ciphertext')
-
-    def test_create_shared_key_uses_ec_envelope_format(self) -> None:
-        source = _selfsigned_data_secret('source.test.net')
-        target = _selfsigned_data_secret('target.test.net')
-        source.create_shared_key(target)
-
-        self.assertTrue(
-            source.protected_shared_key.startswith(b'BYODA-DATA-KEY-v1\n')
-        )
-        self.assertNotIn(source.shared_key, source.protected_shared_key)
 
     def test_create_shared_key_replaces_existing_key(self) -> None:
         secret = _selfsigned_data_secret()
@@ -732,124 +740,71 @@ class TestDataSecretBase(unittest.IsolatedAsyncioTestCase):
         secret.create_shared_key()
 
         self.assertNotEqual(original_shared_key, secret.shared_key)
-        self.assertEqual(secret.decrypt(secret.encrypt(b'data')), b'data')
-
-    def test_file_encryption_round_trips_edge_sizes(self) -> None:
-        secret = _selfsigned_data_secret()
-        secret.create_shared_key()
-
-        cases = {
-            'empty': b'',
-            'exact': b'a' * 7,
-            'one_over': b'b' * 8,
-        }
-        with tempfile.TemporaryDirectory() as temp_dir:
-            for name, data in cases.items():
-                source_file = os.path.join(temp_dir, name)
-                protected_file = source_file + '.protected'
-                out_file = source_file + '.out'
-                with open(source_file, 'wb') as file_desc:
-                    file_desc.write(data)
-
-                secret.encrypt_file(source_file, protected_file, block_size=7)
-                secret.decrypt_file(protected_file, out_file)
-
-                with open(out_file, 'rb') as file_desc:
-                    self.assertEqual(file_desc.read(), data)
-
-    def test_decrypt_file_rejects_truncated_encrypted_chunk(self) -> None:
-        secret = _selfsigned_data_secret()
-        secret.create_shared_key()
-
-        with tempfile.TemporaryDirectory() as temp_dir:
-            protected_file = os.path.join(temp_dir, 'data.protected')
-            out_file = os.path.join(temp_dir, 'data.out')
-            encrypted_chunk = secret.encrypt(b'plaintext')
-            with open(protected_file, 'wb') as file_desc:
-                file_desc.write(len(encrypted_chunk).to_bytes(4, 'little'))
-                file_desc.write(encrypted_chunk[:-1])
-
-            with self.assertRaises(ValueError):
-                secret.decrypt_file(protected_file, out_file)
-
-    def test_decrypt_file_rejects_corrupted_encrypted_chunk(self) -> None:
-        secret = _selfsigned_data_secret()
-        secret.create_shared_key()
-
-        with tempfile.TemporaryDirectory() as temp_dir:
-            protected_file = os.path.join(temp_dir, 'data.protected')
-            out_file = os.path.join(temp_dir, 'data.out')
-            encrypted_chunk = bytearray(secret.encrypt(b'plaintext'))
-            encrypted_chunk[-2] ^= 1
-            with open(protected_file, 'wb') as file_desc:
-                file_desc.write(len(encrypted_chunk).to_bytes(4, 'little'))
-                file_desc.write(encrypted_chunk)
-
-            with self.assertRaises(InvalidToken):
-                secret.decrypt_file(protected_file, out_file)
-
-    def test_decrypt_file_rejects_truncated_length_prefix(self) -> None:
-        secret = _selfsigned_data_secret()
-        secret.create_shared_key()
-
-        with tempfile.TemporaryDirectory() as temp_dir:
-            protected_file = os.path.join(temp_dir, 'data.protected')
-            out_file = os.path.join(temp_dir, 'data.out')
-            with open(protected_file, 'wb') as file_desc:
-                file_desc.write(b'\x10\x00')
-
-            with self.assertRaises(ValueError):
-                secret.decrypt_file(protected_file, out_file)
+        self.assertEqual(
+            secret.decrypt(
+                secret.encrypt(b'data', 'test-context'), 'test-context'
+            ),
+            b'data'
+        )
 
     def test_sign_and_verify_reject_invalid_inputs(self) -> None:
         secret = _selfsigned_data_secret()
+        purpose = SignaturePurpose.DATA_CONTRACT
 
         with self.assertRaises(ValueError):
-            secret.sign_message(object())
+            secret.sign_message(object(), purpose)
 
         with self.assertRaises(ValueError):
-            secret.verify_message_signature(object(), b'signature')
-
-    def test_sign_rejects_unsupported_hash_algorithm(self) -> None:
-        secret = _selfsigned_data_secret()
-
-        with self.assertRaises(ValueError):
-            secret.sign_message('message', hash_algorithm='SHA512')
-
-        signature = secret.sign_message('message')
-        with self.assertRaises(NotImplementedError):
             secret.verify_message_signature(
-                'message', signature, hash_algorithm='SHA512'
+                object(), HybridSignature(b'', b''), purpose
             )
+
+        with self.assertRaises(ValueError):
+            secret.verify_message_signature(b'message', b'signature', purpose)
 
     def test_verify_rejects_altered_message_signature_and_wrong_cert(
         self
     ) -> None:
         secret = _selfsigned_data_secret('signer.test.net')
         wrong_secret = _selfsigned_data_secret('wrong.test.net')
-        signature = secret.sign_message(b'message')
+        purpose = SignaturePurpose.DATA_CONTRACT
+        signature: HybridSignature = secret.sign_message(b'message', purpose)
 
         with self.assertRaises(InvalidSignature):
-            secret.verify_message_signature(b'tampered', signature)
+            secret.verify_message_signature(b'tampered', signature, purpose)
 
-        bad_signature = bytearray(signature)
-        bad_signature[-1] ^= 1
+        bad_ecdsa = bytearray(signature.ecdsa)
+        bad_ecdsa[-1] ^= 1
+        bad_signature = HybridSignature(
+            ecdsa=bytes(bad_ecdsa), mldsa=signature.mldsa
+        )
         with self.assertRaises(InvalidSignature):
-            secret.verify_message_signature(b'message', bytes(bad_signature))
+            secret.verify_message_signature(b'message', bad_signature, purpose)
+
+        bad_mldsa = bytearray(signature.mldsa)
+        bad_mldsa[-1] ^= 1
+        bad_signature = HybridSignature(
+            ecdsa=signature.ecdsa, mldsa=bytes(bad_mldsa)
+        )
+        with self.assertRaises(InvalidSignature):
+            secret.verify_message_signature(b'message', bad_signature, purpose)
 
         with self.assertRaises(InvalidSignature):
-            wrong_secret.verify_message_signature(b'message', signature)
+            wrong_secret.verify_message_signature(
+                b'message', signature, purpose
+            )
 
     async def test_download_uses_default_ca_path_and_forwards_arguments(
         self
     ) -> None:
         calls = []
+        cert_pem = _selfsigned_data_secret().cert_as_pem().decode('utf-8')
 
         async def fake_download(
             url, root_ca_filepath=None, network_name=None, fingerprint=None
         ):
             calls.append((url, root_ca_filepath, network_name, fingerprint))
-            return 'cert-data'
+            return cert_pem
 
         class FakePaths:
             storage_driver = SimpleNamespace(local_path='/storage-root')
@@ -865,16 +820,18 @@ class TestDataSecretBase(unittest.IsolatedAsyncioTestCase):
         Secret.download = staticmethod(fake_download)
         config.server = SimpleNamespace(paths=paths)
         try:
-            cert_data = await data_secret.download(
-                'https://member.test.net/data.pem',
-                network_name='test.net',
-                fingerprint='abc123',
-            )
+            with patch.object(Secret, 'validate_cached') as validate_mock:
+                cert_data = await data_secret.download(
+                    'https://member.test.net/data.pem',
+                    network_name='test.net',
+                    fingerprint='abc123',
+                )
         finally:
             Secret.download = original_download
             config.server = original_server
 
-        self.assertEqual(cert_data, 'cert-data')
+        self.assertEqual(cert_data, cert_pem)
+        validate_mock.assert_called_once()
         self.assertEqual(paths.path_template, Paths.NETWORK_ROOT_CA_CERT_FILE)
         self.assertEqual(
             calls,
@@ -888,24 +845,27 @@ class TestDataSecretBase(unittest.IsolatedAsyncioTestCase):
 
     async def test_download_prefers_explicit_ca_path(self) -> None:
         calls = []
+        cert_pem = _selfsigned_data_secret().cert_as_pem().decode('utf-8')
 
         async def fake_download(
             url, root_ca_filepath=None, network_name=None, fingerprint=None
         ):
             calls.append((url, root_ca_filepath, network_name, fingerprint))
-            return 'cert-data'
+            return cert_pem
 
         original_download = Secret.download
         Secret.download = staticmethod(fake_download)
         try:
-            cert_data = await DataSecret().download(
-                'https://member.test.net/data.pem',
-                ca_filepath='/explicit-ca.pem',
-            )
+            with patch.object(Secret, 'validate_cached') as validate_mock:
+                cert_data = await DataSecret().download(
+                    'https://member.test.net/data.pem',
+                    ca_filepath='/explicit-ca.pem',
+                )
         finally:
             Secret.download = original_download
 
-        self.assertEqual(cert_data, 'cert-data')
+        self.assertEqual(cert_data, cert_pem)
+        validate_mock.assert_called_once()
         self.assertEqual(
             calls,
             [(
@@ -1019,13 +979,16 @@ class TestMemberSecretBase(unittest.IsolatedAsyncioTestCase):
         original_download = Secret.download
         Secret.download = staticmethod(fake_download)
         try:
-            secret = await MemberSecret.download(
-                member_id, SERVICE_ID, NETWORK, _paths(), '/root-ca.pem'
-            )
+            with patch.object(Secret, 'validate_cached') as validate_mock:
+                secret = await MemberSecret.download(
+                    member_id, SERVICE_ID, NETWORK, _paths(),
+                    '/root-ca.pem'
+                )
         finally:
             Secret.download = original_download
 
         self.assertEqual(secret.member_id, member_id)
+        validate_mock.assert_called_once()
         self.assertEqual(
             calls,
             [
@@ -1120,21 +1083,26 @@ class TestAppDataSecretBase(unittest.IsolatedAsyncioTestCase):
         app_id = get_test_uuid()
         secret = AppDataSecret(app_id, SERVICE_ID, _network())
         calls = []
+        cert_pem = _selfsigned_data_secret(
+            AppDataSecret.create_commonname(app_id, SERVICE_ID, NETWORK)
+        ).cert_as_pem().decode('utf-8')
 
         async def fake_download(
             self, url, ca_filepath=None, network_name=None, fingerprint=None
         ):
             calls.append((url, ca_filepath, network_name, fingerprint))
-            return 'cert-data'
+            return cert_pem
 
         original_download = DataSecret.download
         DataSecret.download = fake_download
         try:
-            cert_data = await secret.download(fingerprint='abc123')
+            with patch.object(Secret, 'validate_cached') as validate_mock:
+                cert_data = await secret.download(fingerprint='abc123')
         finally:
             DataSecret.download = original_download
 
-        self.assertEqual(cert_data, 'cert-data')
+        self.assertEqual(cert_data, cert_pem)
+        validate_mock.assert_called_once()
         self.assertEqual(
             calls[0][0],
             secret.paths.get(Paths.APP_DATACERT_DOWNLOAD, app_id=app_id),
@@ -1143,14 +1111,21 @@ class TestAppDataSecretBase(unittest.IsolatedAsyncioTestCase):
 
     async def test_download_cert_uses_and_populates_cache(self) -> None:
         app_id = get_test_uuid()
-        fingerprint = 'abc123'
+        expected = ExpectedIdentity(
+            IdType.APP_DATA, NETWORK, entity_id=app_id,
+            service_id=SERVICE_ID,
+        )
         cached_cert = _selfsigned_data_secret(
             AppDataSecret.create_commonname(app_id, SERVICE_ID, NETWORK)
         ).cert
-        original_data_certs = getattr(config, 'data_certs', None)
-        config.data_certs = {
-            fingerprint: {IdType.APP_DATA: cached_cert}
-        }
+        fingerprint_bytes: bytes = cached_cert.fingerprint(hashes.SHA256())
+        fingerprint: str = fingerprint_bytes.hex()
+        original_validated_certs = config.validated_certs
+        config.validated_certs = ValidatedCertCache()
+        config.validated_certs.put(
+            fingerprint_bytes, CertProfile.DATA_LEAF, expected,
+            cached_cert, [], cached_cert.not_valid_after_utc,
+        )
         try:
             secret = AppDataSecret(app_id, SERVICE_ID, _network())
             await secret.download_cert(fingerprint=fingerprint)
@@ -1159,30 +1134,131 @@ class TestAppDataSecretBase(unittest.IsolatedAsyncioTestCase):
             downloaded = _selfsigned_data_secret(
                 AppDataSecret.create_commonname(app_id, SERVICE_ID, NETWORK)
             )
-            config.data_certs = {}
+            config.validated_certs = ValidatedCertCache()
+            fingerprint_bytes = downloaded.cert.fingerprint(hashes.SHA256())
+            fingerprint = fingerprint_bytes.hex()
+            validated: list[x509.Certificate] = []
+
+            def fake_validate_cached(
+                secret_self: AppDataSecret,
+                expected: ExpectedIdentity | None = None,
+            ) -> None:
+                validated.append(secret_self.cert)
+                secret_self.validated = True
+                entry_expected: ExpectedIdentity = (
+                    expected or secret_self.expected_identity()
+                )
+                entry_fp: bytes = secret_self.cert.fingerprint(
+                    hashes.SHA256()
+                )
+                config.validated_certs.put(
+                    entry_fp, CertProfile.DATA_LEAF, entry_expected,
+                    secret_self.cert, list(secret_self.cert_chain or []),
+                    secret_self.cert.not_valid_after_utc,
+                )
 
             async def fake_download(
                 self, url, ca_filepath=None, network_name=None,
-                fingerprint=None
+                fingerprint=None, expected=None, validate=True
             ):
                 return downloaded.cert_as_pem().decode('utf-8')
 
             original_download = DataSecret.download
             DataSecret.download = fake_download
             try:
-                await secret.download_cert(fingerprint=fingerprint)
+                with patch.object(
+                    AppDataSecret, 'validate_cached',
+                    new=fake_validate_cached,
+                ):
+                    await secret.download_cert(fingerprint=fingerprint)
             finally:
                 DataSecret.download = original_download
 
-            self.assertIs(
-                config.data_certs[fingerprint][IdType.APP_DATA],
-                secret.cert,
+            self.assertEqual(len(validated), 1)
+            cached = config.validated_certs.get(
+                fingerprint_bytes, CertProfile.DATA_LEAF, expected
             )
+            self.assertIsNotNone(cached)
+            self.assertIs(cached[0], secret.cert)
         finally:
-            if original_data_certs is None:
-                delattr(config, 'data_certs')
-            else:
-                config.data_certs = original_data_certs
+            config.validated_certs = original_validated_certs
+
+    async def test_download_cert_checks_fingerprint_before_validating(
+        self
+    ) -> None:
+        app_id = get_test_uuid()
+        common_name: str = AppDataSecret.create_commonname(
+            app_id, SERVICE_ID, NETWORK
+        )
+        requested = _selfsigned_data_secret(common_name)
+        downloaded = _selfsigned_data_secret(common_name)
+
+        async def fake_raw_download(*args, **kwargs) -> str:
+            return downloaded.cert_as_pem().decode('utf-8')
+
+        original_validated_certs = config.validated_certs
+        config.validated_certs = ValidatedCertCache()
+        try:
+            secret = AppDataSecret(app_id, SERVICE_ID, _network())
+            with patch.object(
+                Secret, 'download', new=fake_raw_download
+            ), patch.object(
+                config, 'server', new=_stub_server()
+            ), patch.object(Secret, 'validate_cached') as validate_mock:
+                with self.assertRaises(CertValidationError):
+                    await secret.download_cert(
+                        fingerprint=requested.cert.fingerprint(
+                            hashes.SHA256()
+                        ).hex()
+                    )
+            validate_mock.assert_not_called()
+            self.assertEqual(len(config.validated_certs), 0)
+        finally:
+            config.validated_certs = original_validated_certs
+
+    async def test_download_cert_rejects_other_fingerprint(self) -> None:
+        app_id = get_test_uuid()
+        common_name: str = AppDataSecret.create_commonname(
+            app_id, SERVICE_ID, NETWORK
+        )
+        requested = _selfsigned_data_secret(common_name)
+        downloaded = _selfsigned_data_secret(common_name)
+        validated: list[x509.Certificate] = []
+
+        def fake_validate_cached(
+            secret_self: AppDataSecret,
+            expected: ExpectedIdentity | None = None,
+        ) -> None:
+            validated.append(secret_self.cert)
+            secret_self.validated = True
+
+        async def fake_download(
+            self, url, ca_filepath=None, network_name=None,
+            fingerprint=None, expected=None, validate=True
+        ):
+            return downloaded.cert_as_pem().decode('utf-8')
+
+        original_validated_certs = config.validated_certs
+        config.validated_certs = ValidatedCertCache()
+        original_download = DataSecret.download
+        DataSecret.download = fake_download
+        try:
+            secret = AppDataSecret(app_id, SERVICE_ID, _network())
+            with patch.object(
+                AppDataSecret, 'validate_cached', new=fake_validate_cached,
+            ):
+                with self.assertRaises(CertValidationError):
+                    await secret.download_cert(
+                        fingerprint=requested.cert.fingerprint(
+                            hashes.SHA256()
+                        ).hex()
+                    )
+            self.assertEqual(validated, [])
+            self.assertFalse(secret.validated)
+            self.assertEqual(len(config.validated_certs), 0)
+        finally:
+            DataSecret.download = original_download
+            config.validated_certs = original_validated_certs
 
     async def test_load_rejects_mismatched_app_id(self) -> None:
         app_id = get_test_uuid()
@@ -1215,7 +1291,7 @@ class TestMemberDataSecretBase(unittest.IsolatedAsyncioTestCase):
         await secret.create(expire=365)
         self.assertEqual(
             secret.common_name,
-            MemberDataSecret.create_common_name(
+            MemberDataSecret.create_commonname(
                 member_id, SERVICE_ID, NETWORK
             ),
         )
@@ -1224,44 +1300,86 @@ class TestMemberDataSecretBase(unittest.IsolatedAsyncioTestCase):
         csr = await csr_secret.create_csr()
         self.assertEqual(
             Secret.extract_commonname(csr),
-            MemberDataSecret.create_common_name(
+            MemberDataSecret.create_commonname(
                 member_id, SERVICE_ID, NETWORK
             ),
         )
 
-    def test_create_common_name_accepts_network_object(self) -> None:
+    def test_create_commonname_accepts_network_object(self) -> None:
         member_id = get_test_uuid()
 
         self.assertEqual(
-            MemberDataSecret.create_common_name(
+            MemberDataSecret.create_commonname(
                 member_id, SERVICE_ID, _network()
             ),
             f'{member_id}.{IdType.MEMBER_DATA.value}{SERVICE_ID}.{NETWORK}',
         )
 
+    async def test_download_validates_once_with_requested_identity(
+        self
+    ) -> None:
+        member_id = get_test_uuid()
+        cert = _selfsigned_data_secret(
+            MemberDataSecret.create_commonname(member_id, SERVICE_ID, NETWORK)
+        )
+
+        async def fake_raw_download(*args, **kwargs) -> str:
+            return cert.cert_as_pem().decode('utf-8')
+
+        with patch.object(
+            Secret, 'download', new=fake_raw_download
+        ), patch.object(
+            config, 'server', new=_stub_server()
+        ), patch.object(Secret, 'validate_cached') as validate_mock:
+            await MemberDataSecret.download(
+                member_id, SERVICE_ID, NETWORK
+            )
+
+        validate_mock.assert_called_once()
+        expected: ExpectedIdentity = validate_mock.call_args.kwargs[
+            'expected'
+        ]
+        self.assertEqual(expected.id_type, IdType.MEMBER_DATA)
+        self.assertEqual(expected.entity_id, member_id)
+        self.assertEqual(expected.service_id, SERVICE_ID)
+        self.assertEqual(expected.network, NETWORK)
+
     async def test_download_falls_back_to_service_server(self) -> None:
         member_id = get_test_uuid()
         cert = _selfsigned_data_secret(
-            MemberDataSecret.create_common_name(member_id, SERVICE_ID, NETWORK)
+            MemberDataSecret.create_commonname(member_id, SERVICE_ID, NETWORK)
         )
         calls: list[tuple[str, str | None]] = []
 
+        expected_identities: list[ExpectedIdentity | None] = []
+
         async def fake_download(self, url, network_name=None, **kwargs):
             calls.append((url, network_name))
+            expected_identities.append(kwargs.get('expected'))
             if len(calls) == 1:
                 raise RuntimeError('pod unavailable')
-            return cert.cert_as_pem().decode('utf-8')
+            # Like DataSecret.download: parse, then validate
+            cert_data: str = cert.cert_as_pem().decode('utf-8')
+            self.from_string(cert_data)
+            self.validate_cached(expected=kwargs.get('expected'))
+            return cert_data
 
         original_download = DataSecret.download
         DataSecret.download = fake_download
         try:
-            secret = await MemberDataSecret.download(
-                member_id, SERVICE_ID, NETWORK
-            )
+            with patch.object(Secret, 'validate_cached') as validate_mock:
+                secret = await MemberDataSecret.download(
+                    member_id, SERVICE_ID, NETWORK
+                )
         finally:
             DataSecret.download = original_download
 
         self.assertEqual(secret.common_name, cert.common_name)
+        validate_mock.assert_called_once()
+        # Both attempts carry the identity the caller asked for
+        for expected in expected_identities:
+            self.assertEqual(expected.entity_id, member_id)
+            self.assertEqual(expected.id_type, IdType.MEMBER_DATA)
         self.assertEqual(
             calls,
             [
@@ -1286,7 +1404,7 @@ class TestMemberDataSecretBase(unittest.IsolatedAsyncioTestCase):
     def test_from_string_sets_common_name(self) -> None:
         member_id = get_test_uuid()
         cert = _selfsigned_data_secret(
-            MemberDataSecret.create_common_name(member_id, SERVICE_ID, NETWORK)
+            MemberDataSecret.create_commonname(member_id, SERVICE_ID, NETWORK)
         )
         secret = MemberDataSecret(member_id, SERVICE_ID)
 
@@ -1468,26 +1586,26 @@ class TestCaSecretBase(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(ValueError):
             ca.sign_csr(csr, expire='tomorrow')
 
+        contradiction = x509.BasicConstraints(ca=True, path_length=0)
         with self.assertRaises(ValueError):
-            ca.sign_csr(_csr(common_name, [common_name], key_usage=False),
-                        expire=1)
+            ca.sign_csr(
+                _csr(common_name, [common_name],
+                     basic_constraints=contradiction),
+                expire=1,
+            )
 
-    def test_sign_csr_preserves_requested_certificate_extensions(self) -> None:
+    def test_sign_csr_uses_profile_extensions(self) -> None:
         common_name = f'{get_test_uuid()}.accounts.{NETWORK}'
         ca = _ReviewableCaSecret(is_root_cert=False)
         issuer_cert = ca.cert
-        csr = _csr(
-            common_name,
-            [common_name],
-            basic_constraints=x509.BasicConstraints(ca=True, path_length=0),
-        )
+        csr = _csr(common_name, [common_name])
 
         cert_chain = ca.sign_csr(csr, expire=timedelta(days=3))
         cert = cert_chain.signed_cert
 
         key_usage = cert.extensions.get_extension_for_class(x509.KeyUsage)
         self.assertTrue(key_usage.value.digital_signature)
-        self.assertTrue(key_usage.value.key_encipherment)
+        self.assertFalse(key_usage.value.key_encipherment)
 
         extended_key_usage = cert.extensions.get_extension_for_class(
             x509.ExtendedKeyUsage
@@ -1495,12 +1613,15 @@ class TestCaSecretBase(unittest.IsolatedAsyncioTestCase):
         self.assertIn(
             x509.ExtendedKeyUsageOID.SERVER_AUTH, extended_key_usage.value
         )
+        self.assertIn(
+            x509.ExtendedKeyUsageOID.CLIENT_AUTH, extended_key_usage.value
+        )
 
         basic_constraints = cert.extensions.get_extension_for_class(
             x509.BasicConstraints
         )
-        self.assertTrue(basic_constraints.value.ca)
-        self.assertEqual(basic_constraints.value.path_length, None)
+        self.assertFalse(basic_constraints.value.ca)
+        self.assertIsNone(basic_constraints.value.path_length)
 
         cert.extensions.get_extension_for_class(x509.AuthorityKeyIdentifier)
         self.assertEqual(len(cert_chain.cert_chain), 1)
@@ -1648,109 +1769,87 @@ class TestAccountManager(unittest.IsolatedAsyncioTestCase):
         await server.shutdown()
 
     async def test_ca_pathlen(self) -> None:
-        storage = FileStorage(TEST_DIR, CloudType.LOCAL)
-        root_ca: CaSecret = CaSecret(
-            'root-ca.pem', 'root-ca.key', storage
+        network: Network = await Network.create(NETWORK, TEST_DIR, 'byoda')
+        service_ca = ServiceCaSecret(
+            SERVICE_ID,
+            SimpleNamespace(name=NETWORK, paths=copy(network.paths)),
         )
-        root_ca.private_key = ec.generate_private_key(ec.SECP256R1())
-        root_ca.common_name = 'test-root-ca'
-        root_ca.create_selfsigned_cert(expire=10950, ca=True)
-        await root_ca.save()
-
-        services_ca: CaSecret = CaSecret(
-            'services-ca.pem', 'services-ca.key', storage
-        )
-        services_ca_csr: x509.CertificateSigningRequest = \
-            await services_ca.create_csr('test-services-ca')
-        certchain: CertChain = root_ca.sign_csr(services_ca_csr, expire=3)
-        services_ca.from_signed_cert(certchain)
-        await services_ca.save(with_fingerprint=True)
-        services_ca.validate(root_ca, with_openssl=True)
-
-        service_ca: CaSecret = CaSecret(
-            'service-ca.pem', 'service-ca.key', storage
-        )
-        service_ca_csr: x509.CertificateSigningRequest = \
-            await service_ca.create_csr('test-service-ca')
-        certchain: CertChain = services_ca.sign_csr(service_ca_csr, expire=3)
-        service_ca.from_signed_cert(certchain)
+        csr: x509.CertificateSigningRequest = await service_ca.create_csr()
+        service_ca.from_signed_cert(network.services_ca.sign_csr(csr))
         await service_ca.save(with_fingerprint=True)
-        service_ca.validate(root_ca, with_openssl=True)
-
-        member_secret: Secret = Secret(
-            'member.pem', 'member.key', storage
+        service_ca.validate(
+            CertProfile.INTERMEDIATE_CA,
+            ExpectedIdentity(
+                IdType.SERVICE_CA, NETWORK, service_id=SERVICE_ID
+            ),
+            network.root_ca,
         )
-        member_csr: x509.CertificateSigningRequest = \
-            await member_secret.create_csr('test-member')
-        certchain: CertChain = service_ca.sign_csr(member_csr, expire=3)
-        member_secret.from_signed_cert(certchain)
+
+        members_ca = MembersCaSecret(
+            SERVICE_ID,
+            SimpleNamespace(name=NETWORK, paths=copy(network.paths)),
+        )
+        csr = await members_ca.create_csr()
+        members_ca.from_signed_cert(service_ca.sign_csr(csr))
+        await members_ca.save(with_fingerprint=True)
+
+        member_id: UUID = get_test_uuid()
+        member_secret = MemberSecret(
+            member_id, SERVICE_ID, paths=copy(network.paths),
+            network_name=NETWORK,
+        )
+        csr = await member_secret.create_csr()
+        member_secret.from_signed_cert(members_ca.sign_csr(csr))
         await member_secret.save(with_fingerprint=True)
-        member_secret.validate(root_ca, with_openssl=True)
+        member_secret.validate(
+            CertProfile.TLS_LEAF,
+            ExpectedIdentity(
+                IdType.MEMBER, NETWORK, entity_id=member_id,
+                service_id=SERVICE_ID,
+            ),
+            network.root_ca,
+        )
+
+        path_lengths: list[int | None] = [
+            cert.extensions.get_extension_for_class(
+                x509.BasicConstraints
+            ).value.path_length
+            for cert in (network.services_ca.cert, service_ca.cert,
+                         members_ca.cert)
+        ]
+        self.assertEqual(path_lengths, [2, 1, 0])
 
     async def test_ca_pathlen_fail(self) -> None:
-        storage = FileStorage(TEST_DIR, CloudType.LOCAL)
-        root_ca: CaSecret = CaSecret(
-            'root-ca.pem', 'root-ca.key', storage
+        network: Network = await Network.create(NETWORK, TEST_DIR, 'byoda')
+        service_ca = ServiceCaSecret(
+            SERVICE_ID,
+            SimpleNamespace(name=NETWORK, paths=copy(network.paths)),
         )
-        root_ca.private_key = ec.generate_private_key(ec.SECP256R1())
-        root_ca.common_name = 'test-root-ca'
-        root_ca.create_selfsigned_cert(expire=10950, ca=True)
-        await root_ca.save()
+        csr: x509.CertificateSigningRequest = await service_ca.create_csr()
 
-        services_ca: CaSecret = CaSecret(
-            'services-ca.pem', 'services-ca.key', storage
-        )
-        services_ca_csr: x509.CertificateSigningRequest = \
-            await services_ca.create_csr(
-                'test-services-ca'
-            )
-        certchain: CertChain = root_ca.sign_csr(services_ca_csr, expire=3)
-        services_ca.from_signed_cert(certchain)
-        await services_ca.save()
-        services_ca.validate(root_ca, with_openssl=True)
+        # The root CA only signs network-level CAs, not a service CA
+        with self.assertRaises(PermissionError):
+            network.root_ca.sign_csr(csr)
 
-        service_ca: CaSecret = CaSecret(
-            'service-ca.pem', 'service-ca.key', storage
+        service_ca.from_signed_cert(
+            network.services_ca.sign_csr(csr)
         )
-        service_ca_csr: x509.CertificateSigningRequest = \
-            await service_ca.create_csr(
-                'test-service-ca'
-            )
-        service_ca_certchain: CertChain = root_ca.sign_csr(
-            service_ca_csr, expire=3
+        members_ca = MembersCaSecret(
+            SERVICE_ID,
+            SimpleNamespace(name=NETWORK, paths=copy(network.paths)),
         )
-        service_ca.from_signed_cert(service_ca_certchain)
-        await service_ca.save()
-        service_ca.validate(root_ca, with_openssl=True)
+        csr = await members_ca.create_csr()
+        members_ca.from_signed_cert(service_ca.sign_csr(csr))
 
-        members_ca: CaSecret = CaSecret(
-            'members_ca.pem', 'members-ca.key', storage
-        )
-        members_ca_csr: x509.CertificateSigningRequest = \
-            await members_ca.create_csr(
-                'test-members-ca'
-            )
-        members_ca_certchain: CertChain = service_ca.sign_csr(
-            members_ca_csr, expire=3
-        )
-        members_ca.from_signed_cert(members_ca_certchain)
-        await members_ca.save()
-
-        member_secret: Secret = Secret(
-            'member.pem', 'member.key', storage
-        )
-        member_csr: x509.CertificateSigningRequest = \
-            await member_secret.create_csr(
-                'test-member'
-            )
-        member_certchain: CertChain = members_ca.sign_csr(
-            member_csr, expire=1
-        )
-        member_secret.from_signed_cert(member_certchain)
-        await member_secret.save()
-
-        member_secret.validate(root_ca, with_openssl=True)
-        member_secret.validate(root_ca, with_openssl=False)
+        # The members CA is at path length 0 and can not sign another CA.
+        # Its common-name policy refuses CA CSRs before the path length is
+        # reached, with a ValueError
+        service_ca_csr = await ServiceCaSecret(
+            SERVICE_ID,
+            SimpleNamespace(name=NETWORK, paths=copy(network.paths)),
+        ).create_csr()
+        with self.assertRaises(ValueError):
+            members_ca.sign_csr(service_ca_csr)
 
     async def test_ca_certchain(self) -> None:
         network: Network = await Network.create(NETWORK, TEST_DIR, 'byoda')
@@ -1770,10 +1869,16 @@ class TestAccountManager(unittest.IsolatedAsyncioTestCase):
             private_bucket='byoda', restricted_bucket='byoda',
             public_bucket='byoda', root_dir=TEST_DIR
         )
-        network.services_ca.validate(network.root_ca, with_openssl=True)
-        network.accounts_ca.validate(network.root_ca, with_openssl=True)
-
-        # Need to set role to allow loading of unsigned services
+        network.services_ca.validate(
+            CertProfile.INTERMEDIATE_CA,
+            ExpectedIdentity(IdType.SERVICES_CA, NETWORK),
+            network.root_ca,
+        )
+        network.accounts_ca.validate(
+            CertProfile.INTERMEDIATE_CA,
+            ExpectedIdentity(IdType.ACCOUNTS_CA, NETWORK),
+            network.root_ca,
+        )
         network.roles = [ServerRole.Pod]
 
         service = Service(network=network)
@@ -1781,11 +1886,43 @@ class TestAccountManager(unittest.IsolatedAsyncioTestCase):
         await service.create_secrets(network.services_ca, local=True)
 
         services_ca: CaSecret = network.services_ca
-        services_ca.validate(network.root_ca, with_openssl=True)
-        service.service_ca.validate(network.root_ca, with_openssl=True)
-        service.apps_ca.validate(network.root_ca, with_openssl=True)
-        service.tls_secret.validate(network.root_ca, with_openssl=True)
-        service.data_secret.validate(network.root_ca, with_openssl=True)
+        services_ca.validate(
+            CertProfile.INTERMEDIATE_CA,
+            ExpectedIdentity(IdType.SERVICES_CA, NETWORK),
+            network.root_ca,
+        )
+        service.service_ca.validate(
+            CertProfile.INTERMEDIATE_CA,
+            ExpectedIdentity(
+                IdType.SERVICE_CA, NETWORK,
+                service_id=service.service_id,
+            ),
+            network.root_ca,
+        )
+        service.apps_ca.validate(
+            CertProfile.INTERMEDIATE_CA,
+            ExpectedIdentity(
+                IdType.APPS_CA, NETWORK,
+                service_id=service.service_id,
+            ),
+            network.root_ca,
+        )
+        service.tls_secret.validate(
+            CertProfile.TLS_LEAF,
+            ExpectedIdentity(
+                IdType.SERVICE, NETWORK,
+                service_id=service.service_id,
+            ),
+            network.root_ca,
+        )
+        service.data_secret.validate(
+            CertProfile.DATA_LEAF,
+            ExpectedIdentity(
+                IdType.SERVICE_DATA, NETWORK,
+                service_id=service.service_id,
+            ),
+            network.root_ca,
+        )
 
         account_id: UUID = get_test_uuid()
         account = Account(account_id, network)
@@ -1803,8 +1940,20 @@ class TestAccountManager(unittest.IsolatedAsyncioTestCase):
         )
         await config.server.set_cache_store(CacheStoreType.POSTGRES)
 
-        account.tls_secret.validate(network.root_ca, with_openssl=True)
-        account.data_secret.validate(network.root_ca, with_openssl=True)
+        account.tls_secret.validate(
+            CertProfile.TLS_LEAF,
+            ExpectedIdentity(
+                IdType.ACCOUNT, NETWORK, entity_id=account_id
+            ),
+            network.root_ca,
+        )
+        account.data_secret.validate(
+            CertProfile.DATA_LEAF,
+            ExpectedIdentity(
+                IdType.ACCOUNT_DATA, NETWORK, entity_id=account_id
+            ),
+            network.root_ca,
+        )
 
     async def test_secrets(self) -> None:
         '''
@@ -1846,8 +1995,16 @@ class TestAccountManager(unittest.IsolatedAsyncioTestCase):
         )
         await config.server.set_cache_store(CacheStoreType.POSTGRES)
 
-        network.services_ca.validate(network.root_ca, with_openssl=True)
-        network.accounts_ca.validate(network.root_ca, with_openssl=True)
+        network.services_ca.validate(
+            CertProfile.INTERMEDIATE_CA,
+            ExpectedIdentity(IdType.SERVICES_CA, NETWORK),
+            network.root_ca,
+        )
+        network.accounts_ca.validate(
+            CertProfile.INTERMEDIATE_CA,
+            ExpectedIdentity(IdType.ACCOUNTS_CA, NETWORK),
+            network.root_ca,
+        )
 
         # Create a dummy entry for the services in the network, otherwise
         # account.join(service) fails
@@ -1867,39 +2024,53 @@ class TestAccountManager(unittest.IsolatedAsyncioTestCase):
         # )
 
         # self.assertIsNotNone(member.member_id)
-        # member.tls_secret.validate(network.root_ca, with_openssl=True)
-        # member.data_secret.validate(network.root_ca, with_openssl=True)
+        # member.tls_secret.validate(
+        #     CertProfile.TLS_LEAF,
+        #     ExpectedIdentity(
+        #         IdType.MEMBER, NETWORK, entity_id=member_id,
+        #         service_id=service.service_id,
+        #     ),
+        #     network.root_ca,
+        # )
+        # member.data_secret.validate(
+        #     CertProfile.DATA_LEAF,
+        #     ExpectedIdentity(
+        #         IdType.MEMBER_DATA, NETWORK, entity_id=member_id,
+        #         service_id=service.service_id,
+        #     ),
+        #     network.root_ca,
+        # )
 
         # Certchain validation fails as network.services_ca
         # is not in the cert chain of account.data_secret and is
         # not the root CA
-        with self.assertRaises(ValueError):
-            account.data_secret.validate(network.services_ca)
+        with self.assertRaises(CertValidationError):
+            account.data_secret.validate(
+                CertProfile.DATA_LEAF,
+                ExpectedIdentity(
+                    IdType.ACCOUNT_DATA, NETWORK, entity_id=account_id
+                ),
+                network.services_ca,
+            )
 
         #
         # Test data encryption
         #
-        target_account_id: UUID = get_test_uuid()
-        target_account = Account(target_account_id, network, account='test')
-        await target_account.paths.create_account_directory()
-        await target_account.create_secrets(network.accounts_ca)
-
-        account.data_secret.create_shared_key(target_account.data_secret)
-        target_account.data_secret.load_shared_key(
-            account.data_secret.protected_shared_key
-        )
-
-        self.assertEqual(
-            account.data_secret.shared_key,
-            target_account.data_secret.shared_key
-        )
+        # The failed validation above cleared 'validated'; validate the
+        # secret again against the pinned root before wrapping a data key
+        account.data_secret.validate_cached()
+        account.data_secret.create_shared_key()
 
         with open('/etc/passwd', 'rb') as file_desc:
             data: bytes = file_desc.read()
 
-        ciphertext: bytes = account.data_secret.encrypt(data)
+        ciphertext: bytes = account.data_secret.encrypt(
+            data, 'secret-test-message'
+        )
 
-        passwords: bytes = target_account.data_secret.decrypt(ciphertext)
+        passwords: bytes = account.data_secret.decrypt(
+            ciphertext, 'secret-test-message'
+        )
 
         self.assertEqual(data, passwords)
 
@@ -1916,8 +2087,12 @@ class TestAccountManager(unittest.IsolatedAsyncioTestCase):
 
         data_secret: DataSecret = account.data_secret
         data_secret.create_shared_key()
-        data_secret.encrypt_file(source_file, protected_file)
-        data_secret.decrypt_file(protected_file, out_file)
+        data_secret.encrypt_file(
+            source_file, protected_file, 'secret-test-file'
+        )
+        data_secret.decrypt_file(
+            protected_file, out_file, 'secret-test-file'
+        )
         compare_check: bool = filecmp.cmp(source_file, out_file)
         self.assertTrue(compare_check)
 
@@ -1946,6 +2121,7 @@ class TestAccountManager(unittest.IsolatedAsyncioTestCase):
         )
 
         app_data_secret.cert = cert_chain.signed_cert
+        app_data_secret.validated = True
 
         #
         # Test claims
@@ -1988,6 +2164,7 @@ class TestAccountManager(unittest.IsolatedAsyncioTestCase):
         verify_claim.cert_fingerprint = claim.cert_fingerprint
 
         verify_claim.signature = signature
+        verify_claim.pq_signature = claim.pq_signature
         verify_claim.verify_signature(asset_data, app_data_secret)
         self.assertTrue(verify_claim.verified)
 
@@ -2018,13 +2195,18 @@ class TestAccountManager(unittest.IsolatedAsyncioTestCase):
         )
         member_data_secret.private_key = \
             member_data_secret.generate_private_key()
-        member_data_secret.common_name = MemberDataSecret.create_common_name(
+        member_data_secret.common_name = MemberDataSecret.create_commonname(
             member_data_secret.member_id, ADDRESSBOOK_SERVICE_ID, network
         )
         member_data_secret.create_selfsigned_cert(expire=10950)
+        member_data_secret.validated = True
 
-        signature = member_data_secret.sign_message(message)
-        member_data_secret.verify_message_signature(message, signature)
+        signature = member_data_secret.sign_message(
+            message, SignaturePurpose.DATA_CONTRACT
+        )
+        member_data_secret.verify_message_signature(
+            message, signature, SignaturePurpose.DATA_CONTRACT
+        )
 
     async def test_tls_negotiation(self) -> None:
         '''

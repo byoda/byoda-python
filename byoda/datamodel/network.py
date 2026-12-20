@@ -7,12 +7,14 @@ Class for modeling a social network
 '''
 
 import os
+import hashlib
 
 from logging import Logger
 from logging import getLogger
-from typing import LiteralString
 
 import passgen
+
+from cryptography.hazmat.primitives import serialization
 
 from httpx2 import Response
 
@@ -185,12 +187,21 @@ class Network:
                         'Private key exists but no renew flag was set'
                     )
             else:
+                root_ca = NetworkRootCaSecret(paths=paths, new_root=True)
                 await root_ca.create()
-                root_ca_password: LiteralString = passgen.passgen(length=48)
+                root_ca_password: str = password
+                if not root_ca_password:
+                    root_ca_password = passgen.passgen(length=48)
+                    _LOGGER.info(
+                        'Generated a root CA password because none was '
+                        'supplied'
+                    )
                 await root_ca.save(password=root_ca_password)
-                _LOGGER.info(
-                    f'!!! Saved root CA using password {root_ca_password}'
+                root_der: bytes = root_ca.cert.public_bytes(
+                    serialization.Encoding.DER
                 )
+                config.root_ca_fingerprint_overrides[network_name] = \
+                    hashlib.sha384(root_der).hexdigest()
 
         network_data: dict[str, any] = {
             'network': network_name, 'root_dir': root_dir,
@@ -210,11 +221,13 @@ class Network:
             )
 
         network.accounts_ca = await Network._create_secret(
-            network.name, NetworkAccountsCaSecret, root_ca, paths, password
+            network.name, NetworkAccountsCaSecret, root_ca, paths, password,
+            renew=renew
         )
 
         network.services_ca = await Network._create_secret(
-            network.name, NetworkServicesCaSecret, root_ca, paths, password
+            network.name, NetworkServicesCaSecret, root_ca, paths, password,
+            renew=renew
         )
 
         # Create the services directory to enable the directory server to start
@@ -260,12 +273,14 @@ class Network:
                     f'{secret.private_key_file}'
                 )
             await secret.load(password=password)
+            secret.validate_cached()
             return secret
 
         csr: CSR = await secret.create_csr()
         issuing_ca.review_csr(csr, source=CsrSource.LOCAL)
         certchain = issuing_ca.sign_csr(csr)
         secret.from_signed_cert(certchain)
+        secret.validate_cached()
         await secret.save(password=password, overwrite=True)
 
         return secret
@@ -279,14 +294,17 @@ class Network:
         await self.accounts_ca.load(
             with_private_key=True, password=self.private_key_password
         )
+        self.accounts_ca.validate_cached()
         self.services_ca = NetworkServicesCaSecret(self.paths)
         await self.services_ca.load(
             with_private_key=True, password=self.private_key_password
         )
+        self.services_ca.validate_cached()
         self.data_secret = NetworkDataSecret(self.paths)
         await self.data_secret.load(
             with_private_key=True, password=self.private_key_password
         )
+        self.data_secret.validate_cached()
 
     async def load_network_secrets(self, root_ca: NetworkRootCaSecret = None,
                                    storage_driver: FileStorage = None) -> None:
@@ -314,6 +332,7 @@ class Network:
             await self.data_secret.load(
                 with_private_key=True, password=self.private_key_password
             )
+            self.data_secret.validate_cached()
         elif ServerRole.Test in self.roles:
             # HACK: setting renew to True to avoid exception when secret
             # already exists. As this is for a test case, we don't really care
@@ -349,6 +368,7 @@ class Network:
             if not self.data_secret.cert:
                 try:
                     await self.data_secret.load(with_private_key=False)
+                    self.data_secret.validate_cached()
                 except FileNotFoundError:
                     resp: Response = await ApiClient.call(
                         Paths.NETWORK_DATACERT_DOWNLOAD, network_name=self.name
@@ -359,6 +379,7 @@ class Network:
                             'network'
                         )
                     self.data_secret.from_string(resp.text)
+                    self.data_secret.validate_cached()
 
                 if self.data_secret.cert:
                     try:

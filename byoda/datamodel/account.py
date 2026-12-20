@@ -209,6 +209,7 @@ class Account:
                     f'the renew flag is not set for {type(secret)}'
                 )
             await secret.load(with_private_key=True)
+            secret.validate_cached()
 
         if not issuing_ca:
             if secret_cls != AccountSecret and secret_cls != AccountDataSecret:
@@ -238,6 +239,7 @@ class Account:
             certchain = issuing_ca.sign_csr(csr)
             secret.from_signed_cert(certchain)
 
+        secret.validate_cached()
         await secret.save(password=self.private_key_password, overwrite=renew)
 
         return secret
@@ -286,11 +288,13 @@ class Account:
             self.account, self.account_id, self.network
         )
         await self.tls_secret.load(password=self.private_key_password)
+        self.tls_secret.validate_cached()
 
         self.data_secret = AccountDataSecret(
             self.account, self.account_id, self.network
         )
         await self.data_secret.load(password=self.private_key_password)
+        self.data_secret.validate_cached()
 
         # account shared key is required to encrypt the backups
         await self.load_protected_shared_key()

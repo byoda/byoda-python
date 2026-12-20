@@ -90,6 +90,23 @@ class ServiceCaSecret(CaSecret):
         self.accepted_csrs = self._ACCEPTED_CSRS
 
     @override
+    @staticmethod
+    def create_commonname(service_id: int, network: str) -> str:
+        '''
+        Returns the common name for the service CA
+        '''
+
+        service_id = int(service_id)
+        if not isinstance(network, str):
+            raise TypeError(
+                f'Network parameter must be a string, not a {type(network)}'
+            )
+
+        return (
+            f'service-ca.{IdType.SERVICE_CA.value}{service_id}.{network}'
+        )
+
+    @override
     async def create_csr(self, renew: bool = False
                          ) -> CertificateSigningRequest:
         '''
@@ -103,9 +120,8 @@ class ServiceCaSecret(CaSecret):
         or cert
         '''
 
-        commonname: str = (
-            f'service-ca.{self.id_type.value}{self.service_id}.'
-            f'{self.network}'
+        commonname: str = ServiceCaSecret.create_commonname(
+            self.service_id, self.network
         )
 
         return await super().create_csr(commonname, renew=renew)

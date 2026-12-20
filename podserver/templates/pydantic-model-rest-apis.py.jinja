@@ -129,7 +129,8 @@ async def {{ data_class.name }}_query_{{ data_class.service_id }}_{{ data_class.
             {{ data_class.service_id }}, '{{ data_class.name }}',
             query.query_id, query.fields, query.filter, query.first, query.after,
             query.depth, query.relations, query.remote_member_id, query.timestamp,
-            query.origin_member_id, query.origin_signature, query.signature_format_version,
+            query.origin_member_id, query.origin_signature,
+            query.origin_pq_signature, query.signature_format_version,
             query, host, auth, object_class, EdgeResponse[object_class],
             log_data=log_data
         ) or []

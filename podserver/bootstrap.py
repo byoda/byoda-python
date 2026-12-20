@@ -297,6 +297,7 @@ async def run_bootstrap_tasks(account: Account) -> None:
         await account.tls_secret.load(
             password=account.private_key_password
         )
+        account.tls_secret.validate_cached()
         common_name: str = account.tls_secret.common_name
         if not common_name.startswith(str(account.account_id)):
             error_msg: str = (
@@ -321,6 +322,7 @@ async def run_bootstrap_tasks(account: Account) -> None:
         await account.data_secret.load(
             password=account.private_key_password
         )
+        account.data_secret.validate_cached()
         _LOGGER.debug('Read account data secret')
     except FileNotFoundError:
         try:

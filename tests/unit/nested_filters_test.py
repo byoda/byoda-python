@@ -167,13 +167,15 @@ class TestNestedFilters(unittest.TestCase):
         now = datetime(2026, 10, 14, tzinfo=timezone.utc)
         origin = UUID("00000000-0000-0000-0000-000000000001")
         text = DataProxy._create_plaintext(
-            1, None, expression, now, origin, signature_format_version=2
+            1, None, expression, now, origin, signature_format_version=3
         )
-        self.assertIn('"$not"', text)
-        with self.assertRaises(ValueError):
-            DataProxy._create_plaintext(
-                1, None, expression, now, origin, signature_format_version=1
-            )
+        self.assertIn(b'"$not"', text)
+        for version in (1, 2, None):
+            with self.subTest(version=version), self.assertRaises(ValueError):
+                DataProxy._create_plaintext(
+                    1, None, expression, now, origin,
+                    signature_format_version=version,
+                )
 
     def test_no_implicit_and(self):
         invalid = [
@@ -223,38 +225,46 @@ class TestNestedFilters(unittest.TestCase):
         self.assertEqual(remaining, [ROWS[1], ROWS[2]])
         self.assertEqual(DataFilterSet.filter(None, ROWS, None), ROWS)
 
-    def test_signature_v2_covers_nested_payload(self):
+    def test_signature_v3_covers_nested_payload(self):
         from byoda.datamodel.data_proxy import DataProxy
 
         now = datetime(2026, 10, 14, tzinfo=timezone.utc)
         origin = UUID("00000000-0000-0000-0000-000000000001")
         args = (1, None, EXPRESSION, now, origin)
-        text = DataProxy._create_plaintext(*args, signature_format_version=2)
-        self.assertIn('"$or"', text)
+        text = DataProxy._create_plaintext(*args, signature_format_version=3)
+        self.assertIn(b'"$or"', text)
         changed = DataProxy._create_plaintext(
             1,
             None,
             EXPRESSION,
             now.replace(day=15),
             origin,
-            signature_format_version=2,
+            signature_format_version=3,
         )
         self.assertNotEqual(text, changed)
-        with self.assertRaises(ValueError):
-            DataProxy._create_plaintext(*args, signature_format_version=1)
+        for version in (1, 2, None):
+            with self.subTest(version=version), self.assertRaises(ValueError):
+                DataProxy._create_plaintext(
+                    *args, signature_format_version=version
+                )
 
-    def test_flat_signature_keeps_version_one_default(self):
+    def test_flat_signature_requires_version_three(self):
         from byoda.datamodel.data_proxy import DataProxy
 
         now = datetime(2026, 10, 14, tzinfo=timezone.utc)
         origin = UUID("00000000-0000-0000-0000-000000000001")
         flat = {"creator": {"eq": "alice"}}
+        plaintext = DataProxy._create_plaintext(
+            1, None, flat, now, origin, signature_format_version=3
+        )
         self.assertEqual(
-            DataProxy._create_plaintext(1, None, flat, now, origin),
+            plaintext,
             DataProxy._create_plaintext(
-                1, None, flat, now, origin, signature_format_version=1
+                1, None, flat, now, origin, signature_format_version=3
             ),
         )
+        with self.assertRaises(TypeError):
+            DataProxy._create_plaintext(1, None, flat, now, origin)
 
 
 if __name__ == "__main__":

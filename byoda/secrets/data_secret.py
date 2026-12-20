@@ -6,28 +6,19 @@ Cert manipulation
 :license    : GPLv3
 '''
 
-import base64
-import binascii
-import json
 import os
-import struct
+import hashlib
 
-from copy import copy
-from typing import Self
+from typing import ClassVar
 from typing import TypeVar
 from typing import override
 from logging import Logger
 from logging import getLogger
 
 from cryptography import x509
-from cryptography.exceptions import InvalidTag
-from cryptography.fernet import Fernet
-from cryptography.hazmat.primitives import hashes
-from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import ec
-from cryptography.hazmat.primitives.asymmetric import utils
-from cryptography.hazmat.primitives.ciphers.aead import AESGCM
-from cryptography.hazmat.primitives.kdf.hkdf import HKDF
+from cryptography.hazmat.primitives.asymmetric.mlkem import \
+    MLKEM768PrivateKey
 
 # Imports that enable code to import from this module
 from cryptography.exceptions import InvalidSignature        # noqa: F401
@@ -39,23 +30,24 @@ from byoda.util.paths import Paths
 from byoda import config
 
 from .secret import Secret
-from .ca_secret import CaSecret
+from .secret import UnvalidatedSecretError
+from .cert_validator import ExpectedIdentity
+from .key_bundle import KeyBundleError
+from .encryption import decrypt_message
+from .encryption import decrypt_stream
+from .encryption import encrypt_message
+from .encryption import encrypt_stream
+from .encryption import envelope_kem_public_key_sha256
+from .encryption import unwrap_data_key
+from .encryption import wrap_data_key
+from .hybrid_signature import HybridSignature
+from .hybrid_signature import SignaturePurpose
+from .hybrid_signature import hybrid_sign
+from .hybrid_signature import hybrid_verify
 
 Server = TypeVar('Server')
 
 _LOGGER: Logger = getLogger(__name__)
-
-_KEY_ENVELOPE_MAGIC: bytes = b'BYODA-DATA-KEY-v1\n'
-_KEY_ENVELOPE_ALGORITHM: str = 'ECDH-P256-HKDF-SHA256-AESGCM'
-_KEY_ENVELOPE_CURVE: str = 'secp256r1'
-_KEY_ENVELOPE_INFO: bytes = b'byoda data secret protected shared key v1'
-_KEY_ENVELOPE_SALT_LENGTH: int = 32
-_KEY_ENVELOPE_NONCE_LENGTH: int = 12
-_KEY_ENVELOPE_KEY_LENGTH: int = 32
-
-# This is not a limit to the data getting signed or verified, but
-# a limit to the amount of data fed to the hasher at each iteration
-_SIGN_MAX_MESSAGE_LENGTH = 1024
 
 
 class DataSecret(Secret):
@@ -69,14 +61,16 @@ class DataSecret(Secret):
     - key                  : instance of
                              cryptography.hazmat.primitives.asymmetric.ec
     - password             : string protecting the private key
-    - shared_key           : unprotected shared secret used by Fernet
-    - protected_shared_key : protected shared secret used by Fernet
-    - fernet               : instance of cryptography.fernet.Fernet
+    - shared_key           : unprotected data key for AES-256-GCM
+    - protected_shared_key : protected data key for AES-256-GCM
     '''
 
     __slots__: list[str] = [
-        'shared_key', 'protected_shared_key', 'fernet'
+        'shared_key', 'protected_shared_key'
     ]
+
+    HYBRID: ClassVar[bool] = True
+    KEM: ClassVar[bool] = True
 
     _KEY_USAGE_CONSTRAINTS: dict[str, bool] = {
                 'digital_signature': True,
@@ -109,7 +103,7 @@ class DataSecret(Secret):
 
         super().__init__(cert_file, key_file, storage_driver)
 
-        # the key to use for Fernet encryption/decryption
+        # the data key used for AES-256-GCM encryption/decryption
         self.shared_key: bytes | None = None
 
         # The shared key encrypted for this secret's certificate
@@ -119,136 +113,135 @@ class DataSecret(Secret):
             DataSecret._KEY_USAGE_CONSTRAINTS
         self.extended_key_usage: list[x509.ObjectIdentifier] = \
             DataSecret._EXTENDED_KEY_USAGE
-        self.fernet = None
 
     def generate_private_key(self) -> ec.EllipticCurvePrivateKey:
-        _LOGGER.debug('Generating EC private key for a data secret')
-        return ec.generate_private_key(ec.SECP256R1())
+        _LOGGER.debug('Generating private keys for a data secret')
+        return super().generate_private_key()
 
-    def encrypt(self, data: bytes, with_logging: bool = True) -> bytes:
+    def encrypt(self, data: bytes, context: str) -> bytes:
         '''
-        Encrypts the provided data with the Fernet algorithm
+        Encrypts the provided data with AES-256-GCM
 
-        :param bytes data : data to be encrypted
-        :param with_logging: write debug logging, for use by encrypt_file()
+        :param data: data to be encrypted
+        :param context: logical name the encrypted data is bound to
         :returns: encrypted data
-        :raises: KeyError if no shared secret was generated or
+        :raises: KeyError if no shared key was generated or
                             loaded for this instance of Secret
         '''
 
         if not self.shared_key:
             raise KeyError('No shared secret available to encrypt')
 
-        if isinstance(data, str):
-            data = str.encode(data)
+        _LOGGER.debug('Encrypting data with %d bytes', len(data))
 
-        if with_logging:
-            _LOGGER.debug('Encrypting data with %d bytes', len(data))
-
-        ciphertext: bytes = self.fernet.encrypt(data)
+        ciphertext: bytes = encrypt_message(
+            self.shared_key, data, context
+        )
         return ciphertext
 
-    def encrypt_file(self, file_in: str, file_out: str,
-                     block_size: int = 1 << 16 - 4) -> None:
+    def encrypt_file(
+        self, file_in: str, file_out: str, context: str
+    ) -> None:
         '''
-        Encrypts a file without Fernet needing to have the whole file in memory
+        Encrypts a file with AES-256-GCM in chunks
+
+        :param file_in: path of the unencrypted input file
+        :param file_out: path of the encrypted output file
+        :param context: logical name the encrypted file is bound to
+        :raises: KeyError if no shared key was generated or
+                            loaded for this instance of Secret
         '''
 
-        # based on https://stackoverflow.com/questions/69312922/how-to-encrypt-large-file-using-python      # noqa: E501
+        if not self.shared_key:
+            raise KeyError('No shared secret available to encrypt')
+
         with open(file_in, 'rb') as fd_in, open(file_out, 'wb') as fd_out:
-            while True:
-                chunk: bytes = fd_in.read(block_size)
-                if len(chunk) == 0:
-                    break
-                encrypted: bytes = self.encrypt(chunk, with_logging=False)
-                fd_out.write(struct.pack('<I', len(encrypted)))
-                fd_out.write(encrypted)
-                if len(chunk) < block_size:
-                    break
+            encrypt_stream(self.shared_key, fd_in, fd_out, context)
 
         _LOGGER.debug(f'Encrypted {file_in} to {file_out}')
 
-    def decrypt(self, ciphertext: bytes, with_logging=True) -> bytes:
+    def decrypt(self, blob: bytes, context: str) -> bytes:
         '''
         Decrypts the ciphertext
 
-        :param ciphertext: data to be encrypted
-        :param with_logging: write debug logging, for use by decrypt_file()
-        :returns: encrypted data
-        :raises: KeyError if no shared secret was generated
+        :param blob: data to be decrypted
+        :param context: logical name the encrypted data is bound to
+        :returns: decrypted data
+        :raises: KeyError if no shared key was generated
                                   or loaded for this instance of Secret
         '''
 
         if not self.shared_key:
             raise KeyError('No shared secret available to decrypt')
 
-        data: bytes = self.fernet.decrypt(ciphertext)
-        if with_logging:
-            _LOGGER.debug('Decrypted data with %d bytes', len(data))
+        data: bytes = decrypt_message(self.shared_key, blob, context)
+        _LOGGER.debug('Decrypted data with %d bytes', len(data))
 
         return data
 
-    def decrypt_file(self, file_in: str, file_out: str) -> None:
+    def decrypt_file(
+        self, file_in: str, file_out: str, context: str
+    ) -> None:
         '''
-        Decrypts a file without Fernet needing to have the whole file in memory
+        Decrypts a file in chunks and renames the temporary output on success
+
+        :param file_in: path of the encrypted input file
+        :param file_out: path of the decrypted output file
+        :param context: logical name the encrypted file is bound to
+        :raises: KeyError if no shared key was generated or
+                                  loaded for this instance of Secret
         '''
 
-        # based on https://stackoverflow.com/questions/69312922/how-to-encrypt-large-file-using-python      # noqa: E501
-        with open(file_in, 'rb') as fd_in, open(file_out, 'wb') as fd_out:
-            while True:
-                size_data: bytes = fd_in.read(4)
-                if len(size_data) == 0:
-                    break
-                if len(size_data) != 4:
-                    raise ValueError(
-                        'Protected file has truncated chunk-size header'
-                    )
+        if not self.shared_key:
+            raise KeyError('No shared secret available to decrypt')
 
-                chunk_size: int = struct.unpack('<I', size_data)[0]
-                chunk: bytes = fd_in.read(chunk_size)
-                if len(chunk) != chunk_size:
-                    raise ValueError('Protected file has truncated chunk')
-
-                decrypted: bytes = self.decrypt(chunk, with_logging=False)
-                fd_out.write(decrypted)
+        tmp_file: str = file_out + '.tmp'
+        try:
+            with open(file_in, 'rb') as fd_in, \
+                    open(tmp_file, 'wb') as fd_out:
+                decrypt_stream(self.shared_key, fd_in, fd_out, context)
+            os.replace(tmp_file, file_out)
+        except BaseException:
+            try:
+                os.remove(tmp_file)
+            except FileNotFoundError:
+                pass
+            raise
 
         _LOGGER.debug(f'Decrypted {file_in} to {file_out}')
 
-    def create_shared_key(self, target_secret=None) -> None:
+    def create_shared_key(self) -> None:
         '''
-        Creates an encrypted shared key
+        Creates a shared data key wrapped with ECDH P-256 and ML-KEM-768
+        for this secret's own keys
 
-        :param Secret target_secret : the target X.509 cert that should be
-                                      able to decrypt the shared key
         :returns: (none)
-        :raises: (none)
+        :raises: UnvalidatedSecretError if the secret has not been validated
         '''
 
-        if not target_secret:
-            target_secret: Self = self
+        if not self.validated:
+            raise UnvalidatedSecretError(
+                f'Secret {self._secret_name()} has not been validated'
+            )
 
         _LOGGER.debug(
             f'Creating a shared key protected with cert '
-            f'{target_secret.common_name}'
+            f'{self.common_name}'
         )
 
         if self.shared_key:
             _LOGGER.debug('Replacing existing shared key')
 
-        self.shared_key = Fernet.generate_key()
-
-        public_key = target_secret.cert.public_key()
+        public_key = self.cert.public_key()
         if not isinstance(public_key, ec.EllipticCurvePublicKey):
             raise TypeError(
                 'Data secret certificates must use EC public keys'
             )
 
+        self.shared_key = os.urandom(32)
         self.protected_shared_key = self._protect_shared_key(
             public_key, self.shared_key
         )
-
-        _LOGGER.debug('Initializing new Fernet instance')
-        self.fernet = Fernet(self.shared_key)
 
     def load_shared_key(self, protected_shared_key: bytes) -> None:
         '''
@@ -256,144 +249,74 @@ class DataSecret(Secret):
 
         :param protected_shared_key : the protected shared key
         :returns: (none)
-        :raises: (none)
+        :raises: KeyBundleError if the loaded ML-KEM key does not match the
+                 envelope, DecryptionError if the envelope is invalid
         '''
 
         _LOGGER.debug(
             f'Decrypting protected shared key with cert {self.common_name}'
         )
 
-        self.protected_shared_key = protected_shared_key
+        name: str = self._secret_name()
+        envelope_hash: bytes = envelope_kem_public_key_sha256(
+            protected_shared_key
+        )
+        if not isinstance(self.mlkem_private_key, MLKEM768PrivateKey):
+            raise KeyBundleError(
+                f'{name}: secret has no ML-KEM-768 private key'
+            )
+
+        own_kem_pub: bytes = \
+            self.mlkem_private_key.public_key().public_bytes_raw()
+        if hashlib.sha256(own_kem_pub).digest() != envelope_hash:
+            raise KeyBundleError(
+                f'{name}: ML-KEM private key does not match the '
+                'protected shared key kem_public_key_sha256'
+            )
+
         self.shared_key = self._unprotect_shared_key(protected_shared_key)
-        _LOGGER.debug(
-            'Initializing new Fernet instance from decrypted shared secret'
-        )
-        self.fernet = Fernet(self.shared_key)
+        self.protected_shared_key = protected_shared_key
 
-    @staticmethod
-    def _b64encode(data: bytes) -> str:
-        return base64.b64encode(data).decode('ascii')
-
-    @staticmethod
-    def _b64decode(envelope: dict[str, str], key: str) -> bytes:
-        value: str | None = envelope.get(key)
-        if not isinstance(value, str):
-            raise ValueError(f'Protected shared key is missing {key}')
-
-        try:
-            return base64.b64decode(value.encode('ascii'), validate=True)
-        except (binascii.Error, ValueError) as exc:
-            raise ValueError(
-                f'Protected shared key has invalid {key}'
-            ) from exc
-
-    @staticmethod
-    def _derive_wrapping_key(
-        private_key: ec.EllipticCurvePrivateKey,
-        public_key: ec.EllipticCurvePublicKey,
-        salt: bytes,
-    ) -> bytes:
-        shared_secret: bytes = private_key.exchange(ec.ECDH(), public_key)
-        return HKDF(
-            algorithm=hashes.SHA256(),
-            length=_KEY_ENVELOPE_KEY_LENGTH,
-            salt=salt,
-            info=_KEY_ENVELOPE_INFO,
-        ).derive(shared_secret)
-
-    @staticmethod
     def _protect_shared_key(
-        public_key: ec.EllipticCurvePublicKey, shared_key: bytes
+        self, public_key: ec.EllipticCurvePublicKey, shared_key: bytes
     ) -> bytes:
-        ephemeral_key: ec.EllipticCurvePrivateKey = ec.generate_private_key(
-            ec.SECP256R1()
+        if not self.validated:
+            raise UnvalidatedSecretError(
+                f'Secret {self._secret_name()} has not been validated'
+            )
+        if not isinstance(public_key, ec.EllipticCurvePublicKey):
+            raise TypeError(
+                'Data secret certificates must use EC public keys'
+            )
+        if not isinstance(self.mlkem_private_key, MLKEM768PrivateKey):
+            raise KeyBundleError(
+                f'{self._secret_name()}: secret has no ML-KEM-768 '
+                'private key'
+            )
+        return wrap_data_key(
+            shared_key, public_key, self.mlkem_private_key.public_key()
         )
-        salt: bytes = os.urandom(_KEY_ENVELOPE_SALT_LENGTH)
-        nonce: bytes = os.urandom(_KEY_ENVELOPE_NONCE_LENGTH)
-        wrapping_key: bytes = DataSecret._derive_wrapping_key(
-            ephemeral_key, public_key, salt
-        )
-        ciphertext: bytes = AESGCM(wrapping_key).encrypt(
-            nonce, shared_key, _KEY_ENVELOPE_MAGIC
-        )
-        ephemeral_public_key: bytes = ephemeral_key.public_key().public_bytes(
-            serialization.Encoding.X962,
-            serialization.PublicFormat.UncompressedPoint,
-        )
-        envelope: dict[str, str] = {
-            'algorithm': _KEY_ENVELOPE_ALGORITHM,
-            'curve': _KEY_ENVELOPE_CURVE,
-            'ephemeral_public_key': DataSecret._b64encode(
-                ephemeral_public_key
-            ),
-            'salt': DataSecret._b64encode(salt),
-            'nonce': DataSecret._b64encode(nonce),
-            'ciphertext': DataSecret._b64encode(ciphertext),
-        }
-        return _KEY_ENVELOPE_MAGIC + json.dumps(
-            envelope, separators=(',', ':'), sort_keys=True
-        ).encode('utf-8')
 
     def _unprotect_shared_key(self, protected_shared_key: bytes) -> bytes:
-        if not isinstance(protected_shared_key, bytes):
-            raise ValueError('Protected shared key must be bytes')
-
-        if not protected_shared_key.startswith(_KEY_ENVELOPE_MAGIC):
-            raise ValueError('Unsupported protected shared key format')
-
         if not isinstance(self.private_key, ec.EllipticCurvePrivateKey):
             raise TypeError('Data secret private key must be an EC key')
-
-        payload: bytes = protected_shared_key[len(_KEY_ENVELOPE_MAGIC):]
-        try:
-            envelope = json.loads(payload.decode('utf-8'))
-        except (json.JSONDecodeError, UnicodeDecodeError) as exc:
-            raise ValueError('Protected shared key has invalid envelope') \
-                from exc
-
-        if not isinstance(envelope, dict):
-            raise ValueError('Protected shared key envelope must be an object')
-
-        if envelope.get('algorithm') != _KEY_ENVELOPE_ALGORITHM:
-            raise ValueError('Unsupported protected shared key algorithm')
-
-        if envelope.get('curve') != _KEY_ENVELOPE_CURVE:
-            raise ValueError('Unsupported protected shared key curve')
-
-        ephemeral_public_key: bytes = DataSecret._b64decode(
-            envelope, 'ephemeral_public_key'
+        if not isinstance(self.mlkem_private_key, MLKEM768PrivateKey):
+            raise KeyBundleError(
+                f'{self._secret_name()}: secret has no ML-KEM-768 '
+                'private key'
+            )
+        return unwrap_data_key(
+            protected_shared_key, self.private_key,
+            self.mlkem_private_key,
         )
-        salt: bytes = DataSecret._b64decode(envelope, 'salt')
-        nonce: bytes = DataSecret._b64decode(envelope, 'nonce')
-        ciphertext: bytes = DataSecret._b64decode(envelope, 'ciphertext')
 
-        if len(salt) != _KEY_ENVELOPE_SALT_LENGTH:
-            raise ValueError('Protected shared key has invalid salt length')
-
-        if len(nonce) != _KEY_ENVELOPE_NONCE_LENGTH:
-            raise ValueError('Protected shared key has invalid nonce length')
-
-        try:
-            public_key = ec.EllipticCurvePublicKey.from_encoded_point(
-                ec.SECP256R1(), ephemeral_public_key
-            )
-            wrapping_key: bytes = DataSecret._derive_wrapping_key(
-                self.private_key, public_key, salt
-            )
-            return AESGCM(wrapping_key).decrypt(
-                nonce, ciphertext, _KEY_ENVELOPE_MAGIC
-            )
-        except (InvalidTag, ValueError) as exc:
-            raise ValueError('Unable to decrypt protected shared key') \
-                from exc
-
-    def sign_message(self, message: str, hash_algorithm: str = 'SHA256'
-                     ) -> bytes:
+    def sign_message(self, message: bytes | str,
+                     purpose: SignaturePurpose) -> HybridSignature:
         '''
-        Sign a message
+        Sign a message with ECDSA P-256 and ML-DSA-65
 
-        :returns: signature for the message
-        :raises: ValueError, NotImplementedError
+        :returns: the hybrid signature for the message
+        :raises: ValueError if the input or secret is invalid
         '''
 
         if isinstance(message, str):
@@ -403,30 +326,33 @@ class DataSecret(Secret):
                 f'Message must be of type string or bytes, not {type(message)}'
             )
 
+        if not isinstance(self.private_key, ec.EllipticCurvePrivateKey):
+            raise ValueError(
+                'Data secret does not have an EC private key to sign with'
+            )
+        if self.mldsa_private_key is None:
+            raise ValueError(
+                'Data secret does not have an ML-DSA private key to sign with'
+            )
+
         fingerprint: str = self.fingerprint().hex()
-
         _LOGGER.debug(
-            f'Creating signature with cert with fingerprint {fingerprint}'
+            f'Creating hybrid signature with cert with fingerprint '
+            f'{fingerprint}'
         )
 
-        if hash_algorithm.lower() not in CaSecret.VALID_SIGNATURE_HASHES:
-            raise ValueError(f'Unsupported hash algorithm: {hash_algorithm}')
-        chosen_hash = hashes.SHA256()
-
-        digest: bytes = DataSecret._get_digest(message, chosen_hash)
-
-        signature: bytes = self.private_key.sign(
-            digest, ec.ECDSA(utils.Prehashed(chosen_hash))
+        return hybrid_sign(
+            self.private_key, self.mldsa_private_key, purpose, message
         )
 
-        return signature
-
-    def verify_message_signature(self, message: str, signature: bytes,
-                                 hash_algorithm: str = 'SHA256') -> None:
+    def verify_message_signature(self, message: bytes | str,
+                                 signature: HybridSignature,
+                                 purpose: SignaturePurpose) -> None:
         '''
-        Verify the signature for a message
+        Verify the hybrid signature for a message
 
-        :raises: InvalidSignature if the signature is invalid, ValueError
+        :raises: UnvalidatedSecretError if the secret has not been validated,
+                 InvalidSignature if the signature is invalid, ValueError
                  if the input is invalid
         '''
 
@@ -437,54 +363,49 @@ class DataSecret(Secret):
                 f'Message must be of type string or bytes, not {type(message)}'
             )
 
-        if hash_algorithm == 'SHA256':
-            chosen_hash = hashes.SHA256()
-        else:
-            raise NotImplementedError(
-                'Only SHA256 is supported as hash algorithm'
+        if not isinstance(signature, HybridSignature):
+            raise ValueError(
+                f'Signature must be a HybridSignature, not {type(signature)}'
+            )
+
+        if not self.validated:
+            raise UnvalidatedSecretError(
+                f'Secret {self._secret_name()} has not been validated'
+            )
+
+        if not self.cert:
+            raise ValueError('Data secret does not have a certificate')
+
+        public_key = self.cert.public_key()
+        if not isinstance(public_key, ec.EllipticCurvePublicKey):
+            raise ValueError(
+                'Data secret certificate does not have an EC public key'
             )
 
         fingerprint: str = self.fingerprint().hex()
         _LOGGER.debug(
-            f'Verifying signature with cert with fingerprint {fingerprint}'
+            f'Verifying hybrid signature with cert with fingerprint '
+            f'{fingerprint}'
         )
 
-        digest: bytes = DataSecret._get_digest(message, chosen_hash)
-
-        self.cert.public_key().verify(
-            signature,
-            digest,
-            ec.ECDSA(utils.Prehashed(chosen_hash))
+        hybrid_verify(
+            public_key, self.mldsa_public_key(), signature, purpose, message
         )
-
-    @staticmethod
-    def _get_digest(message: bytes, chosen_hash: hashes) -> bytes:
-        '''
-        Generates a digest hash for any length of message
-        '''
-
-        hasher = hashes.Hash(chosen_hash)
-        message = copy(message)
-        while message:
-            if len(message) > _SIGN_MAX_MESSAGE_LENGTH:
-                hasher.update(message[:_SIGN_MAX_MESSAGE_LENGTH])
-                message = message[_SIGN_MAX_MESSAGE_LENGTH:]
-            else:
-                hasher.update(message)
-                message = None
-        digest: bytes = hasher.finalize()
-
-        _LOGGER.debug(f'Generated digest: {digest.hex()}')
-
-        return digest
 
     @override
     async def download(self, url: str, ca_filepath: str = None,
                        network_name: str | None = None,
-                       fingerprint: str | None = None) -> str | None:
+                       fingerprint: str | None = None,
+                       expected: ExpectedIdentity | None = None,
+                       validate: bool = True) -> str | None:
         '''
         Downloads the data secret of a remote member
 
+        :param expected: the identity the certificate must have; by default
+        the identity this secret was constructed with
+        :param validate: parse and validate the downloaded certificate.
+        Callers that must check something before the certificate is
+        validated and cached pass False and validate it themselves.
         :returns MemberSecret : the downloaded data secret as a string
         :raises: (none)
         '''
@@ -502,5 +423,8 @@ class DataSecret(Secret):
             url, root_ca_filepath=ca_filepath, network_name=network_name,
             fingerprint=fingerprint
         )
+        if cert_data is not None and validate:
+            self.from_string(cert_data)
+            self.validate_cached(expected=expected)
 
         return cert_data
