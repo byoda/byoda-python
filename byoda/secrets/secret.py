@@ -101,7 +101,7 @@ class Secret:
         'storage_driver', 'cert_chain', 'is_root_cert', 'ca',
         'max_path_length', 'accepted_csrs', 'key_usage_constraints',
         'extended_key_usage', 'mldsa_private_key', 'mlkem_private_key',
-        'validated'
+        'validated', 'fingerprint_memo'
     ]
 
     # Does this type of secret have an ML-DSA key in its certificate?
@@ -163,6 +163,7 @@ class Secret:
 
         # Only Secret.validate (Task 6) sets this to True
         self.validated: bool = False
+        self.fingerprint_memo: tuple[object, bytes] | None = None
 
         # Some derived classes already set self.paths before
         # calling super().__init__() so we don't want to overwrite
@@ -1257,7 +1258,17 @@ class Secret:
         if not self.cert:
             raise ValueError('No certificate available')
 
-        return self.cert.fingerprint(hashes.SHA256())
+        # The fingerprint is computed once per certificate: the cache lookup
+        # and signature verification of a secret need it for the same cert
+        memo: tuple[object, bytes] | None = getattr(
+            self, 'fingerprint_memo', None
+        )
+        if memo is not None and memo[0] is self.cert:
+            return memo[1]
+
+        fingerprint: bytes = self.cert.fingerprint(hashes.SHA256())
+        self.fingerprint_memo = (self.cert, fingerprint)
+        return fingerprint
 
     def save_tmp_private_key(self, filepath: str) -> str:
         '''
@@ -1274,8 +1285,13 @@ class Secret:
 
         os.makedirs(os.path.dirname(filepath), exist_ok=True)
         private_key_pem: str = self.private_key_as_pem(classical_only=True)
-        with open(filepath, 'w') as file_desc:
-            file_desc.write(private_key_pem)
+        # The key is not encrypted, so only the owner may read it
+        file_desc: int = os.open(
+            filepath, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600
+        )
+        with os.fdopen(file_desc, 'w') as file:
+            os.fchmod(file.fileno(), 0o600)
+            file.write(private_key_pem)
 
         return filepath
 

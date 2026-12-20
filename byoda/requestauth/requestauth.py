@@ -585,6 +585,11 @@ class RequestAuth:
             intermediates, root_cert
         )
 
+        # TODO: cache validated TLS client certificates in
+        # config.validated_certs, keyed on the fingerprint of the client
+        # cert and the expected identity, as Secret.validate_cached does for
+        # downloaded certs. Each mTLS request now validates the whole path,
+        # including the ML-DSA signatures, which costs about 1.6 ms of CPU
         try:
             expected: ExpectedIdentity = self._expected_identity(network)
             validator: CertValidator = CertValidator(root_cert)

@@ -13,6 +13,8 @@ import re
 import tempfile
 import unittest
 
+from unittest.mock import MagicMock
+
 from datetime import UTC
 from datetime import datetime
 from datetime import timedelta
@@ -277,6 +279,42 @@ class TestHybridSecret(unittest.IsolatedAsyncioTestCase):
                 os.path.join(tmp_dir, 'data.key')
             ).st_mode & 0o777
             self.assertEqual(mode, 0o600)
+
+    def test_tmp_key_file_is_owner_only(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            secret: DataSecret = self._new_data_secret(tmp_dir)
+            filepath: str = os.path.join(tmp_dir, 'tmp', 'tls.key')
+            secret.save_tmp_private_key(filepath)
+            self.assertEqual(os.stat(filepath).st_mode & 0o777, 0o600)
+
+            # An existing, readable copy is made owner-only as well
+            os.chmod(filepath, 0o644)
+            secret.save_tmp_private_key(filepath)
+            self.assertEqual(os.stat(filepath).st_mode & 0o777, 0o600)
+
+    def test_fingerprint_computed_once_per_cert(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            secret: DataSecret = self._new_data_secret(tmp_dir)
+            cert = _hybrid_cert(
+                secret.common_name, secret.private_key,
+                secret.mldsa_private_key,
+            )
+            wrapped = MagicMock(wraps=cert)
+            secret.cert = wrapped
+            first: bytes = secret.fingerprint()
+            self.assertEqual(secret.fingerprint(), first)
+            self.assertEqual(first, cert.fingerprint(hashes.SHA256()))
+            self.assertEqual(wrapped.fingerprint.call_count, 1)
+
+            # A new certificate gets its own fingerprint
+            other = _hybrid_cert(
+                'other.test.net', secret.private_key,
+                secret.mldsa_private_key,
+            )
+            secret.cert = other
+            self.assertEqual(
+                secret.fingerprint(), other.fingerprint(hashes.SHA256())
+            )
 
     async def test_secret_save_load_matches(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_dir:
