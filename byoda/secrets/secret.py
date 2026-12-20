@@ -12,6 +12,7 @@ import tempfile
 import subprocess
 
 from uuid import UUID
+from typing import ClassVar
 from typing import TypeVar
 from logging import Logger
 from logging import getLogger
@@ -42,6 +43,12 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.hazmat.primitives.asymmetric.ec import \
     EllipticCurvePrivateKey
+from cryptography.hazmat.primitives.asymmetric.mldsa import \
+    MLDSA65PrivateKey
+from cryptography.hazmat.primitives.asymmetric.mldsa import \
+    MLDSA65PublicKey
+from cryptography.hazmat.primitives.asymmetric.mlkem import \
+    MLKEM768PrivateKey
 
 # For certchain validation
 from cryptography.x509.verification import ServerVerifier
@@ -50,13 +57,17 @@ from cryptography.x509.verification import PolicyBuilder, Store
 
 from byoda.storage.filestorage import FileStorage, FileMode
 
+from byoda.datatypes import CloudType
 from byoda.datatypes import IdType
 
 from byoda.datatypes import EntityId
 
 from byoda.util.paths import Paths
 
+from . import altsig
 from .certchain import CertChain
+from .key_bundle import KeyBundle
+from .key_bundle import KeyBundleError
 
 _LOGGER: Logger = getLogger(__name__)
 
@@ -85,8 +96,15 @@ class Secret:
         'password', 'common_name', 'service_id', 'id_type', 'sans',
         'storage_driver', 'cert_chain', 'is_root_cert', 'ca',
         'max_path_length', 'accepted_csrs', 'key_usage_constraints',
-        'extended_key_usage'
+        'extended_key_usage', 'mldsa_private_key', 'mlkem_private_key',
+        'validated'
     ]
+
+    # Does this type of secret have an ML-DSA key in its certificate?
+    HYBRID: ClassVar[bool] = False
+
+    # Does this type of secret have an ML-KEM key for encryption?
+    KEM: ClassVar[bool] = False
 
     # How long before the expiration of the cert we want to renew it
     # and how long before the expiration renewal is needed
@@ -129,10 +147,15 @@ class Secret:
         '''
 
         self.private_key: EllipticCurvePrivateKey | RSAPrivateKey | None = None
+        self.mldsa_private_key: MLDSA65PrivateKey | None = None
+        self.mlkem_private_key: MLKEM768PrivateKey | None = None
         self.private_key_file: str = key_file
 
         self.cert: Certificate | None = None
         self.cert_file: str = cert_file
+
+        # Only Secret.validate (Task 6) sets this to True
+        self.validated: bool = False
 
         # Some derived classes already set self.paths before
         # calling super().__init__() so we don't want to overwrite
@@ -175,10 +198,48 @@ class Secret:
 
     def generate_private_key(self) -> EllipticCurvePrivateKey:
         '''
-        Generates and returns an Elliptic Curve private key
+        Generates and returns an Elliptic Curve private key, and also
+        generates the ML-DSA key when HYBRID and the ML-KEM key when KEM
         '''
 
-        return ec.generate_private_key(ec.SECP256R1())
+        ec_key: EllipticCurvePrivateKey = ec.generate_private_key(
+            ec.SECP256R1()
+        )
+        if self.HYBRID:
+            self.mldsa_private_key = MLDSA65PrivateKey.generate()
+        else:
+            self.mldsa_private_key = None
+        if self.KEM:
+            self.mlkem_private_key = MLKEM768PrivateKey.generate()
+        else:
+            self.mlkem_private_key = None
+
+        return ec_key
+
+    def mldsa_public_key(self) -> MLDSA65PublicKey:
+        '''
+        Returns the ML-DSA public key from the private key if loaded,
+        otherwise from the certificate's subjectAltPublicKeyInfo
+        '''
+
+        if self.mldsa_private_key is not None:
+            return self.mldsa_private_key.public_key()
+        if not self.cert:
+            raise ValueError(
+                'No ML-DSA private key or certificate available'
+            )
+        return altsig.alt_public_key(self.cert)
+
+    def _secret_name(self) -> str:
+        '''
+        Name used in error messages about this secret's key file
+        '''
+
+        if self.common_name:
+            return str(self.common_name)
+        if self.private_key_file:
+            return str(self.private_key_file)
+        return type(self).__name__
 
     async def create(self, common_name: str, issuing_ca: CaSecret = None,
                      expire: int = None,
@@ -642,6 +703,8 @@ class Secret:
                 break
 
         self.private_key = None
+        self.mldsa_private_key = None
+        self.mlkem_private_key = None
         if with_private_key:
             try:
                 await self.load_private_key(password, storage_driver)
@@ -655,12 +718,14 @@ class Secret:
                                storage_driver: FileStorage | None = None
                                ) -> None:
         '''
-        Load the private key from the file
+        Load the private keys from the key file, requiring every key
+        that this type of secret has and checking them against the
+        certificate if it is loaded
 
         :param password: password to decrypt the private_key
         :returns: (none)
         :raises: FileNotFoundError if the file with the private key does not
-        exist
+        exist, KeyBundleError if a key is missing, extra or mismatched
         '''
 
         if not storage_driver:
@@ -679,13 +744,70 @@ class Secret:
         _LOGGER.debug(
             f'Reading private key from {self.private_key_file}'
         )
-        data: str = await storage_driver.read(
+        data: bytes = await storage_driver.read(
             self.private_key_file, file_mode=FileMode.BINARY
         )
 
-        self.private_key = serialization.load_pem_private_key(
-            data, password=str.encode(password)
+        bundle: KeyBundle = KeyBundle.from_pem(
+            data, password, expect_mldsa=self.HYBRID,
+            expect_mlkem=self.KEM, name=self._secret_name(),
         )
+        self.private_key = bundle.ec
+        self.mldsa_private_key = bundle.mldsa
+        self.mlkem_private_key = bundle.mlkem
+
+        if self.cert:
+            self._check_keys_match_cert()
+
+    @staticmethod
+    def _public_key_der(key: object) -> bytes:
+        return key.public_key().public_bytes(
+            serialization.Encoding.DER,
+            serialization.PublicFormat.SubjectPublicKeyInfo,
+        )
+
+    def _check_keys_match_cert(self) -> None:
+        '''
+        Checks that the loaded EC and ML-DSA private keys match the
+        certificate. This checks key consistency only and does not make
+        the secret validated.
+        '''
+
+        name: str = self._secret_name()
+        if self.private_key is not None:
+            private_der: bytes = Secret._public_key_der(self.private_key)
+            public_der: bytes = self.cert.public_key().public_bytes(
+                serialization.Encoding.DER,
+                serialization.PublicFormat.SubjectPublicKeyInfo,
+            )
+            if private_der != public_der:
+                raise KeyBundleError(
+                    f'{name}: EC private key does not match the '
+                    'certificate public key'
+                )
+
+        if self.HYBRID:
+            if self.mldsa_private_key is None:
+                raise KeyBundleError(
+                    f'{name}: key file is missing the ML-DSA-65 private key'
+                )
+            try:
+                cert_key: MLDSA65PublicKey = altsig.alt_public_key(self.cert)
+            except altsig.AltSignatureError as exc:
+                raise KeyBundleError(
+                    f'{name}: certificate does not have a valid '
+                    f'subjectAltPublicKeyInfo ML-DSA-65 key: {exc}'
+                ) from exc
+            private_der = Secret._public_key_der(self.mldsa_private_key)
+            cert_der: bytes = cert_key.public_bytes(
+                serialization.Encoding.DER,
+                serialization.PublicFormat.SubjectPublicKeyInfo,
+            )
+            if private_der != cert_der:
+                raise KeyBundleError(
+                    f'{name}: ML-DSA private key does not match the '
+                    'certificate subjectAltPublicKeyInfo'
+                )
 
     def from_string(self, cert: str, certchain: str = None) -> None:
         '''
@@ -729,6 +851,7 @@ class Secret:
             )
             for cert_data in certs[1:]
         ]
+        self.validated = False
 
     @staticmethod
     def csr_from_string(csr: str) -> x509.CertificateSigningRequest:
@@ -777,6 +900,15 @@ class Secret:
         _LOGGER.debug(
             f'Saving cert to {self.cert_file} with fingerprint {fingerprint}'
         )
+
+        # Write the key file before the certificate; a crash between the
+        # two writes is detected by the key match check on load
+        if self.private_key:
+            await self.save_private_key(
+                password=password, overwrite=overwrite,
+                storage_driver=storage_driver
+            )
+
         data: str = self.certchain_as_pem()
 
         await storage_driver.create_directory(self.cert_file)
@@ -791,24 +923,20 @@ class Secret:
                 fingerprint_filename, data, file_mode=FileMode.BINARY
             )
 
-        if self.private_key:
-            await self.save_private_key(
-                password=password, overwrite=overwrite,
-                storage_driver=storage_driver
-            )
-
     async def save_private_key(self, password: str = 'byoda',
                                overwrite: bool = False,
                                storage_driver: FileStorage = None) -> None:
         '''
-        Save a private key (if we have it) to their respective files
+        Save the private key bundle (if we have it) to its key file in a
+        single write: a temporary file and rename on local storage, one
+        object write on cloud storage
 
         :param password: password to decrypt the private_key
         :param overwrite: should any existing files be overwritten
         :param storage_driver: the storage driver to use
         :returns: (none)
-        :raises: PermissionError if the file for the cert and/or key
-        already exist and overwrite == False
+        :raises: PermissionError if the file for the key already exists
+        and overwrite == False
         '''
         if not storage_driver:
             storage_driver = self.storage_driver
@@ -823,28 +951,46 @@ class Secret:
         if self.private_key:
             _LOGGER.debug(f'Saving private key to {self.private_key_file}')
             private_key_pem: bytes = self.private_key_as_bytes(password)
-            await storage_driver.write(
-                self.private_key_file, private_key_pem,
-                file_mode=FileMode.BINARY
-            )
+            if storage_driver.cloud_type == CloudType.LOCAL:
+                dirpath: str
+                filename: str
+                dirpath, filename = storage_driver.get_full_path(
+                    self.private_key_file
+                )
+                filepath: str = os.path.join(dirpath, filename)
+                temp_desc: int
+                temp_path: str
+                temp_desc, temp_path = tempfile.mkstemp(
+                    prefix=f'.{filename}.', dir=dirpath
+                )
+                try:
+                    with os.fdopen(temp_desc, 'wb') as file_desc:
+                        file_desc.write(private_key_pem)
+                    os.chmod(temp_path, 0o644)
+                    os.replace(temp_path, filepath)
+                except BaseException:
+                    if os.path.exists(temp_path):
+                        os.unlink(temp_path)
+                    raise
+            else:
+                await storage_driver.write(
+                    self.private_key_file, private_key_pem,
+                    file_mode=FileMode.BINARY
+                )
 
     def private_key_as_bytes(self, password: str = None) -> bytes:
         if password:
-            private_key_pem: bytes = self.private_key.private_bytes(
-                encoding=serialization.Encoding.PEM,
-                format=serialization.PrivateFormat.PKCS8,
-                encryption_algorithm=serialization.BestAvailableEncryption(
-                    str.encode(password)
-                )
-            )
-        else:
-            private_key_pem = self.private_key.private_bytes(
-                encoding=serialization.Encoding.PEM,
-                format=serialization.PrivateFormat.PKCS8,
-                encryption_algorithm=serialization.NoEncryption()
-            )
+            return KeyBundle(
+                ec=self.private_key,
+                mldsa=self.mldsa_private_key,
+                mlkem=self.mlkem_private_key,
+            ).to_pem(password)
 
-        return private_key_pem
+        return self.private_key.private_bytes(
+            encoding=serialization.Encoding.PEM,
+            format=serialization.PrivateFormat.PKCS8,
+            encryption_algorithm=serialization.NoEncryption()
+        )
 
     def private_key_as_pem(self, password: str = None) -> str:
         '''

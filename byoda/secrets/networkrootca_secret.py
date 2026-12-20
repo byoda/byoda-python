@@ -12,8 +12,6 @@ from typing import override
 from logging import Logger
 from logging import getLogger
 
-from cryptography.hazmat.primitives import serialization
-
 from byoda.util.paths import Paths
 
 from byoda.datatypes import CsrSource
@@ -205,6 +203,14 @@ class NetworkRootCaSecret(CaSecret):
             )
 
         _LOGGER.debug('Saving cert to %s', self.cert_file)
+
+        # Write the full key bundle before the certificate
+        if self.private_key:
+            await self.save_private_key(
+                password=password, overwrite=overwrite,
+                storage_driver=storage_driver
+            )
+
         data: bytes = self.cert_as_pem()
 
         directory: str = os.path.dirname(self.cert_file)
@@ -213,18 +219,3 @@ class NetworkRootCaSecret(CaSecret):
         await storage_driver.write(
             self.cert_file, data, file_mode=FileMode.BINARY
         )
-
-        if self.private_key:
-            _LOGGER.debug('Saving private key to %s', self.private_key_file)
-            private_key_pem: bytes = self.private_key.private_bytes(
-                encoding=serialization.Encoding.PEM,
-                format=serialization.PrivateFormat.PKCS8,
-                encryption_algorithm=serialization.BestAvailableEncryption(
-                    str.encode(password)
-                )
-            )
-
-            await storage_driver.write(
-                self.private_key_file, private_key_pem,
-                file_mode=FileMode.BINARY
-            )

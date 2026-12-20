@@ -9,6 +9,7 @@ Cert manipulation
 import os
 
 from copy import deepcopy
+from typing import ClassVar
 from typing import override
 from logging import Logger
 import logging
@@ -43,6 +44,8 @@ CSR = x509.CertificateSigningRequest
 
 class CaSecret(Secret):
     __slots__: list[str] = []
+
+    HYBRID: ClassVar[bool] = True
 
     # How long before the expiration of a CA cert we want to renew it
     # and how long before the expiration renewal is needed

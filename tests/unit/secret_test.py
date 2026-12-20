@@ -101,6 +101,7 @@ def _selfsigned_secret(common_name: str) -> Secret:
 
 def _selfsigned_data_secret(common_name: str = 'data.test.net') -> DataSecret:
     secret = DataSecret()
+    # generate_private_key also generates the ML-DSA and ML-KEM keys
     secret.private_key = secret.generate_private_key()
     secret.common_name = common_name
     secret.create_selfsigned_cert(expire=10950)

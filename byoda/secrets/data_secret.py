@@ -13,6 +13,7 @@ import os
 import struct
 
 from copy import copy
+from typing import ClassVar
 from typing import Self
 from typing import TypeVar
 from typing import override
@@ -78,6 +79,9 @@ class DataSecret(Secret):
         'shared_key', 'protected_shared_key', 'fernet'
     ]
 
+    HYBRID: ClassVar[bool] = True
+    KEM: ClassVar[bool] = True
+
     _KEY_USAGE_CONSTRAINTS: dict[str, bool] = {
                 'digital_signature': True,
                 'content_commitment': True,
@@ -122,8 +126,8 @@ class DataSecret(Secret):
         self.fernet = None
 
     def generate_private_key(self) -> ec.EllipticCurvePrivateKey:
-        _LOGGER.debug('Generating EC private key for a data secret')
-        return ec.generate_private_key(ec.SECP256R1())
+        _LOGGER.debug('Generating private keys for a data secret')
+        return super().generate_private_key()
 
     def encrypt(self, data: bytes, with_logging: bool = True) -> bytes:
         '''
