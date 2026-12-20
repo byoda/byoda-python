@@ -47,6 +47,8 @@ _LOGGER: Logger = getLogger(__name__)
 
 CLAIM_FORMAT_VERSION: list[None | dict[str, str | dict[str, str]]] = [
     None,
+    None,
+    None,
     {
         'hash_algorithm': 'SHA256',
         'additional_claim_fields': [
@@ -72,7 +74,7 @@ CLAIM_FIELDS: dict[str, dict[str, UUID | list[str] | IdType | datetime]] = {
     'requester_id': {'type': UUID},
     'requester_type': {'type': IdType},
     'object_fields': {'type': list[str]},
-    'signature': {'type': bytes},
+    'signature': {'type': str},
     'pq_signature': {'type': str},
     'signature_timestamp': {'type': datetime},
     'signature_format_version': {'type': int},
@@ -192,7 +194,7 @@ class Claim:
             self.requester_type = IdType(self.requester_type)
 
         self.signature = model.signature
-        self.pq_signature = getattr(model, 'pq_signature', None)
+        self.pq_signature = model.pq_signature
 
         self.signature_timestamp = model.signature_timestamp
         if isinstance(self.signature_timestamp, str):
@@ -380,9 +382,9 @@ class Claim:
         self.signature_timestamp = datetime.now(tz=UTC)
         self.cert_expiration = secret.cert.not_valid_after_utc
         self.cert_fingerprint = secret.fingerprint().hex()
-        self.signature_format_version = 1
+        self.signature_format_version = 3
 
-        sig_data: bytes = self._get_bytes(data, format_version=1)
+        sig_data: bytes = self._get_bytes(data, format_version=3)
         hybrid_signature: HybridSignature = secret.sign_message(
             sig_data, SignaturePurpose.CLAIM
         )
@@ -397,6 +399,12 @@ class Claim:
         '''
         Verifies the signature
         '''
+
+        if self.signature_format_version != 3:
+            raise ValueError(
+                'Unsupported signature format version: '
+                f'{self.signature_format_version}'
+            )
 
         if not self.signature or not self.pq_signature:
             raise ValueError('Claim has no signature')
@@ -433,44 +441,40 @@ class Claim:
 
         return self.verified
 
-    def _get_bytes(self, data: dict[str, any], format_version: int = 1
+    def _get_bytes(self, data: dict[str, any], format_version: int = 3
                    ) -> bytes:
         '''
-        Creates the data that is subject to a signature
+        Creates the canonical JSON data that is subject to a signature
 
         :param data: the data of the target class covered by the signature
         :returns: the bytes encoding the data covered by the signature
         '''
 
-        if format_version != 1:
+        if format_version != 3:
             raise ValueError(
                 f'Unsupported signature format version: {format_version}'
             )
 
-        sig_data = b''
+        claim_data: dict[str, any] = {}
+        for field in CLAIM_FORMAT_VERSION[3]['additional_claim_fields']:
+            if field in ('signature', 'pq_signature'):
+                continue
+            claim_data[field] = getattr(self, field)
 
-        for field in CLAIM_FORMAT_VERSION[1]['additional_claim_fields']:
-            value: any = getattr(self, field)
-            if isinstance(field, list):
-                value: str = ','.join(value)
-            elif isinstance(field, dict):
-                raise ValueError(
-                    'Dicts are not supported for additional claim fields'
-                )
-
-            sig_data += str(value).encode('utf-8')
-
-        for field in sorted(self.object_fields):
-            value = data.get(field)
+        object_data: dict[str, any] = {}
+        for field in self.object_fields:
+            value: any = data.get(field)
             if value is None:
                 raise ValueError(f'Object data is missing field {field}')
+            object_data[field] = value
 
-            if type(value) in (str, int, float, UUID, datetime):
-                sig_data += str(value).encode('utf-8')
-            else:
-                sig_data += orjson.dumps(value, orjson.OPT_SORT_KEYS)
-
-        return sig_data
+        return orjson.dumps(
+            {
+                'claim': claim_data,
+                'object': object_data,
+            },
+            option=orjson.OPT_SORT_KEYS,
+        )
 
 
 class AppClaim(Claim):
@@ -523,6 +527,7 @@ class ClaimRequest:
     issuer_id: UUID | None = None
     issuer_type: IdType | None = None
     signature: str | None = None
+    pq_signature: str | None = None
     signature_timestamp: datetime | None = None
     cert_fingerprint: str | None = None
     cert_expiration: datetime | None = None
@@ -581,6 +586,7 @@ class ClaimRequest:
             request_timestamp=request_timestamp,
             request_id=data['request_id'],
             signature=data.get('signature'),
+            pq_signature=data.get('pq_signature'),
             signature_timestamp=signature_timestamp,
             issuer_id=data.get('issuer_id'),
             issuer_type=IdType(data.get('issuer_type')),

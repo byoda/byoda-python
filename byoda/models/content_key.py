@@ -76,6 +76,13 @@ class Claim(BaseModel):
             'of the object with uuid object_id of type object_class'
         )
     )
+    pq_signature: str = Field(
+        description=(
+            'base64-encoding ML-DSA-65 signature for the values for the '
+            'object_fields of the object with uuid object_id of type '
+            'object_class'
+        )
+    )
     signature_format_version: int = Field(
         description=(
             'The version of the signature format used. Each version defines '

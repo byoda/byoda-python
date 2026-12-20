@@ -398,8 +398,9 @@ class Claim(PydanticBaseModel):
     requester_id: UUID
     requester_type: IdType
     signature: str
+    pq_signature: str
     signature_timestamp: datetime
-    signature_format_version: float
+    signature_format_version: int
     signature_url: str
     renewal_url: str
     confirmation_url: str

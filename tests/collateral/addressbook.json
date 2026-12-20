@@ -972,7 +972,8 @@
                 "required": [
                     "claim_id", "issuer_id", "issuer_type", "object_type", "keyfield", "keyfield_id",
                     "object_fields", "requester_id", "requester_type",
-                    "signature", "signature_timestamp", "signature_format_version",
+                    "signature", "pq_signature", "signature_timestamp",
+                    "signature_format_version",
                     "signature_url", "renewal_url", "confirmation_url",
                     "cert_fingerprint", "cert_expiration"],
                 "properties": {
@@ -1039,6 +1040,10 @@
                     },
                     "signature": {
                         "description": "base64-encoding signature for the values for the 'object_fields' of the object with uuid 'object_id' of type 'object_class'",
+                        "type": "string"
+                    },
+                    "pq_signature": {
+                        "description": "base64-encoding ML-DSA-65 signature for the values for the 'object_fields' of the object with uuid 'object_id' of type 'object_class'",
                         "type": "string"
                     },
                     "signature_timestamp": {

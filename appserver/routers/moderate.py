@@ -81,6 +81,7 @@ async def post_asset_moderation(request: Request,
         whitelisted = True
 
     claim_signature: str | None = None
+    claim_pq_signature: str | None = None
     if whitelisted:
         data_fields: list[str] = sorted(
             claim_request.claim_data.model_dump().keys()
@@ -100,6 +101,7 @@ async def post_asset_moderation(request: Request,
             claim_request.claim_data.model_dump(), server.app.data_secret
         )
         claim_signature = claim.signature
+        claim_pq_signature = claim.pq_signature
         data['status'] = ClaimStatus.ACCEPTED.value
 
         signed_claim_data: dict = claim.as_dict()
@@ -133,6 +135,7 @@ async def post_asset_moderation(request: Request,
         cert_fingerprint: str | None = None
         cert_expiration: datetime | None = None
         claim_signature: str | None = None
+        claim_pq_signature: str | None = None
         signature_timestamp: datetime | None = None
 
     return {
@@ -145,5 +148,6 @@ async def post_asset_moderation(request: Request,
         'cert_fingerprint': cert_fingerprint,
         'cert_expiration': cert_expiration,
         'signature': claim_signature,
+        'pq_signature': claim_pq_signature,
         'signature_timestamp': signature_timestamp,
     }
