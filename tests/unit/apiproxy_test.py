@@ -171,14 +171,15 @@ class TestAccountManager(unittest.IsolatedAsyncioTestCase):
 
         hybrid_signature: HybridSignature = data_proxy.create_signature(
             BYOTUBE_SERVICE_ID, relations, filters, timestamp,
-            origin_member_id, member_data_secret=data_secret
+            origin_member_id, member_data_secret=data_secret,
+            signature_format_version=3,
         )
         origin_signature: str = hybrid_signature.ecdsa_b64()
         origin_pq_signature: str = hybrid_signature.mldsa_b64()
 
         await data_proxy.verify_signature(
             BYOTUBE_SERVICE_ID, relations, filters, timestamp,
-            origin_member_id, origin_signature, origin_pq_signature, 1
+            origin_member_id, origin_signature, origin_pq_signature, 3
         )
 
 

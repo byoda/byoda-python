@@ -44,7 +44,6 @@ from byoda.datamodel.dataclass import SchemaDataArray
 from byoda.datamodel.dataclass import SchemaDataObject
 from byoda.datamodel.datafilter import DataFilterSet
 from byoda.datamodel.filter_expression import (
-    has_logical_groups,
     validate_counter_filter,
     validate_filter_structure,
     validate_single_filter,
@@ -644,9 +643,7 @@ class MemberData(dict):
             # Our membership submitted the query so let's
             # add needed data and sign the request
             query.origin_member_id = member.member_id
-            query.signature_format_version = (
-                2 if has_logical_groups(query.filter) else 1
-            )
+            query.signature_format_version = 3
 
             signature: HybridSignature = proxy.create_signature(
                 member.service_id, query.relations, query.filter,
