@@ -367,7 +367,11 @@ class PostgresStorage(Sql):
             )
             _LOGGER.debug(f'Created backup file: {local_filepath}')
 
-            data_secret.encrypt_file(local_filepath, protected_local_filepath)
+            database_name: str = self.connection_string.rsplit('/', 1)[-1]
+            context: str = f'postgres-backup:{database_name}'
+            data_secret.encrypt_file(
+                local_filepath, protected_local_filepath, context
+            )
             _LOGGER.debug(
                 f'Encrypted the backup file: {protected_local_filepath}'
             )
@@ -423,7 +427,11 @@ class PostgresStorage(Sql):
 
             data_secret: DataSecret = server.account.data_secret
 
-            data_secret.decrypt_file(protected_local_filepath, local_filepath)
+            database_name: str = connection_string.rsplit('/', 1)[-1]
+            context: str = f'postgres-backup:{database_name}'
+            data_secret.decrypt_file(
+                protected_local_filepath, local_filepath, context
+            )
             _LOGGER.debug('Decrypted the backup file', extra=log_data)
 
             subprocess.run(

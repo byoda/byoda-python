@@ -10,7 +10,6 @@ import base64
 import binascii
 import json
 import os
-import struct
 
 from typing import ClassVar
 from typing import Self
@@ -21,7 +20,6 @@ from logging import getLogger
 
 from cryptography import x509
 from cryptography.exceptions import InvalidTag
-from cryptography.fernet import Fernet
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import ec
@@ -39,6 +37,10 @@ from byoda import config
 
 from .secret import Secret
 from .secret import UnvalidatedSecretError
+from .encryption import decrypt_message
+from .encryption import decrypt_stream
+from .encryption import encrypt_message
+from .encryption import encrypt_stream
 from .hybrid_signature import HybridSignature
 from .hybrid_signature import SignaturePurpose
 from .hybrid_signature import hybrid_sign
@@ -68,13 +70,12 @@ class DataSecret(Secret):
     - key                  : instance of
                              cryptography.hazmat.primitives.asymmetric.ec
     - password             : string protecting the private key
-    - shared_key           : unprotected shared secret used by Fernet
-    - protected_shared_key : protected shared secret used by Fernet
-    - fernet               : instance of cryptography.fernet.Fernet
+    - shared_key           : unprotected data key for AES-256-GCM
+    - protected_shared_key : protected data key for AES-256-GCM
     '''
 
     __slots__: list[str] = [
-        'shared_key', 'protected_shared_key', 'fernet'
+        'shared_key', 'protected_shared_key'
     ]
 
     HYBRID: ClassVar[bool] = True
@@ -111,7 +112,7 @@ class DataSecret(Secret):
 
         super().__init__(cert_file, key_file, storage_driver)
 
-        # the key to use for Fernet encryption/decryption
+        # the data key used for AES-256-GCM encryption/decryption
         self.shared_key: bytes | None = None
 
         # The shared key encrypted for this secret's certificate
@@ -121,98 +122,100 @@ class DataSecret(Secret):
             DataSecret._KEY_USAGE_CONSTRAINTS
         self.extended_key_usage: list[x509.ObjectIdentifier] = \
             DataSecret._EXTENDED_KEY_USAGE
-        self.fernet = None
 
     def generate_private_key(self) -> ec.EllipticCurvePrivateKey:
         _LOGGER.debug('Generating private keys for a data secret')
         return super().generate_private_key()
 
-    def encrypt(self, data: bytes, with_logging: bool = True) -> bytes:
+    def encrypt(self, data: bytes, context: str) -> bytes:
         '''
-        Encrypts the provided data with the Fernet algorithm
+        Encrypts the provided data with AES-256-GCM
 
-        :param bytes data : data to be encrypted
-        :param with_logging: write debug logging, for use by encrypt_file()
+        :param data: data to be encrypted
+        :param context: logical name the encrypted data is bound to
         :returns: encrypted data
-        :raises: KeyError if no shared secret was generated or
+        :raises: KeyError if no shared key was generated or
                             loaded for this instance of Secret
         '''
 
         if not self.shared_key:
             raise KeyError('No shared secret available to encrypt')
 
-        if isinstance(data, str):
-            data = str.encode(data)
+        _LOGGER.debug('Encrypting data with %d bytes', len(data))
 
-        if with_logging:
-            _LOGGER.debug('Encrypting data with %d bytes', len(data))
-
-        ciphertext: bytes = self.fernet.encrypt(data)
+        ciphertext: bytes = encrypt_message(
+            self.shared_key, data, context
+        )
         return ciphertext
 
-    def encrypt_file(self, file_in: str, file_out: str,
-                     block_size: int = 1 << 16 - 4) -> None:
+    def encrypt_file(
+        self, file_in: str, file_out: str, context: str
+    ) -> None:
         '''
-        Encrypts a file without Fernet needing to have the whole file in memory
+        Encrypts a file with AES-256-GCM in chunks
+
+        :param file_in: path of the unencrypted input file
+        :param file_out: path of the encrypted output file
+        :param context: logical name the encrypted file is bound to
+        :raises: KeyError if no shared key was generated or
+                            loaded for this instance of Secret
         '''
 
-        # based on https://stackoverflow.com/questions/69312922/how-to-encrypt-large-file-using-python      # noqa: E501
+        if not self.shared_key:
+            raise KeyError('No shared secret available to encrypt')
+
         with open(file_in, 'rb') as fd_in, open(file_out, 'wb') as fd_out:
-            while True:
-                chunk: bytes = fd_in.read(block_size)
-                if len(chunk) == 0:
-                    break
-                encrypted: bytes = self.encrypt(chunk, with_logging=False)
-                fd_out.write(struct.pack('<I', len(encrypted)))
-                fd_out.write(encrypted)
-                if len(chunk) < block_size:
-                    break
+            encrypt_stream(self.shared_key, fd_in, fd_out, context)
 
         _LOGGER.debug(f'Encrypted {file_in} to {file_out}')
 
-    def decrypt(self, ciphertext: bytes, with_logging=True) -> bytes:
+    def decrypt(self, blob: bytes, context: str) -> bytes:
         '''
         Decrypts the ciphertext
 
-        :param ciphertext: data to be encrypted
-        :param with_logging: write debug logging, for use by decrypt_file()
-        :returns: encrypted data
-        :raises: KeyError if no shared secret was generated
+        :param blob: data to be decrypted
+        :param context: logical name the encrypted data is bound to
+        :returns: decrypted data
+        :raises: KeyError if no shared key was generated
                                   or loaded for this instance of Secret
         '''
 
         if not self.shared_key:
             raise KeyError('No shared secret available to decrypt')
 
-        data: bytes = self.fernet.decrypt(ciphertext)
-        if with_logging:
-            _LOGGER.debug('Decrypted data with %d bytes', len(data))
+        data: bytes = decrypt_message(self.shared_key, blob, context)
+        _LOGGER.debug('Decrypted data with %d bytes', len(data))
 
         return data
 
-    def decrypt_file(self, file_in: str, file_out: str) -> None:
+    def decrypt_file(
+        self, file_in: str, file_out: str, context: str
+    ) -> None:
         '''
-        Decrypts a file without Fernet needing to have the whole file in memory
+        Decrypts a file in chunks and renames the temporary output on success
+
+        :param file_in: path of the encrypted input file
+        :param file_out: path of the decrypted output file
+        :param context: logical name the encrypted file is bound to
+        :raises: KeyError if no shared key was generated or
+                                  loaded for this instance of Secret
         '''
 
-        # based on https://stackoverflow.com/questions/69312922/how-to-encrypt-large-file-using-python      # noqa: E501
-        with open(file_in, 'rb') as fd_in, open(file_out, 'wb') as fd_out:
-            while True:
-                size_data: bytes = fd_in.read(4)
-                if len(size_data) == 0:
-                    break
-                if len(size_data) != 4:
-                    raise ValueError(
-                        'Protected file has truncated chunk-size header'
-                    )
+        if not self.shared_key:
+            raise KeyError('No shared secret available to decrypt')
 
-                chunk_size: int = struct.unpack('<I', size_data)[0]
-                chunk: bytes = fd_in.read(chunk_size)
-                if len(chunk) != chunk_size:
-                    raise ValueError('Protected file has truncated chunk')
-
-                decrypted: bytes = self.decrypt(chunk, with_logging=False)
-                fd_out.write(decrypted)
+        tmp_file: str = file_out + '.tmp'
+        try:
+            with open(file_in, 'rb') as fd_in, \
+                    open(tmp_file, 'wb') as fd_out:
+                decrypt_stream(self.shared_key, fd_in, fd_out, context)
+            os.replace(tmp_file, file_out)
+        except BaseException:
+            try:
+                os.remove(tmp_file)
+            except FileNotFoundError:
+                pass
+            raise
 
         _LOGGER.debug(f'Decrypted {file_in} to {file_out}')
 
@@ -237,7 +240,7 @@ class DataSecret(Secret):
         if self.shared_key:
             _LOGGER.debug('Replacing existing shared key')
 
-        self.shared_key = Fernet.generate_key()
+        self.shared_key = os.urandom(32)
 
         public_key = target_secret.cert.public_key()
         if not isinstance(public_key, ec.EllipticCurvePublicKey):
@@ -248,9 +251,6 @@ class DataSecret(Secret):
         self.protected_shared_key = self._protect_shared_key(
             public_key, self.shared_key
         )
-
-        _LOGGER.debug('Initializing new Fernet instance')
-        self.fernet = Fernet(self.shared_key)
 
     def load_shared_key(self, protected_shared_key: bytes) -> None:
         '''
@@ -267,10 +267,6 @@ class DataSecret(Secret):
 
         self.protected_shared_key = protected_shared_key
         self.shared_key = self._unprotect_shared_key(protected_shared_key)
-        _LOGGER.debug(
-            'Initializing new Fernet instance from decrypted shared secret'
-        )
-        self.fernet = Fernet(self.shared_key)
 
     @staticmethod
     def _b64encode(data: bytes) -> str:

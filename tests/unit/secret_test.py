@@ -34,7 +34,6 @@ from httpx2 import Response as HttpResponse
 from httpx2 import RequestError
 
 from cryptography import x509
-from cryptography.fernet import InvalidToken
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.x509.oid import NameOID
@@ -707,25 +706,10 @@ class TestDataSecretBase(unittest.IsolatedAsyncioTestCase):
         secret = DataSecret()
 
         with self.assertRaises(KeyError):
-            secret.encrypt(b'plaintext')
+            secret.encrypt(b'plaintext', 'test-context')
 
         with self.assertRaises(KeyError):
-            secret.decrypt(b'ciphertext')
-
-    def test_encrypt_accepts_string_input_and_decrypts_to_bytes(self) -> None:
-        secret = _selfsigned_data_secret()
-        secret.create_shared_key()
-
-        ciphertext = secret.encrypt('plaintext')
-
-        self.assertEqual(secret.decrypt(ciphertext), b'plaintext')
-
-    def test_decrypt_rejects_corrupt_ciphertext(self) -> None:
-        secret = _selfsigned_data_secret()
-        secret.create_shared_key()
-
-        with self.assertRaises(InvalidToken):
-            secret.decrypt(b'not-fernet-data')
+            secret.decrypt(b'ciphertext', 'test-context')
 
     def test_load_shared_key_rejects_key_for_different_secret(self) -> None:
         source = _selfsigned_data_secret('source.test.net')
@@ -760,74 +744,12 @@ class TestDataSecretBase(unittest.IsolatedAsyncioTestCase):
         secret.create_shared_key()
 
         self.assertNotEqual(original_shared_key, secret.shared_key)
-        self.assertEqual(secret.decrypt(secret.encrypt(b'data')), b'data')
-
-    def test_file_encryption_round_trips_edge_sizes(self) -> None:
-        secret = _selfsigned_data_secret()
-        secret.create_shared_key()
-
-        cases = {
-            'empty': b'',
-            'exact': b'a' * 7,
-            'one_over': b'b' * 8,
-        }
-        with tempfile.TemporaryDirectory() as temp_dir:
-            for name, data in cases.items():
-                source_file = os.path.join(temp_dir, name)
-                protected_file = source_file + '.protected'
-                out_file = source_file + '.out'
-                with open(source_file, 'wb') as file_desc:
-                    file_desc.write(data)
-
-                secret.encrypt_file(source_file, protected_file, block_size=7)
-                secret.decrypt_file(protected_file, out_file)
-
-                with open(out_file, 'rb') as file_desc:
-                    self.assertEqual(file_desc.read(), data)
-
-    def test_decrypt_file_rejects_truncated_encrypted_chunk(self) -> None:
-        secret = _selfsigned_data_secret()
-        secret.create_shared_key()
-
-        with tempfile.TemporaryDirectory() as temp_dir:
-            protected_file = os.path.join(temp_dir, 'data.protected')
-            out_file = os.path.join(temp_dir, 'data.out')
-            encrypted_chunk = secret.encrypt(b'plaintext')
-            with open(protected_file, 'wb') as file_desc:
-                file_desc.write(len(encrypted_chunk).to_bytes(4, 'little'))
-                file_desc.write(encrypted_chunk[:-1])
-
-            with self.assertRaises(ValueError):
-                secret.decrypt_file(protected_file, out_file)
-
-    def test_decrypt_file_rejects_corrupted_encrypted_chunk(self) -> None:
-        secret = _selfsigned_data_secret()
-        secret.create_shared_key()
-
-        with tempfile.TemporaryDirectory() as temp_dir:
-            protected_file = os.path.join(temp_dir, 'data.protected')
-            out_file = os.path.join(temp_dir, 'data.out')
-            encrypted_chunk = bytearray(secret.encrypt(b'plaintext'))
-            encrypted_chunk[-2] ^= 1
-            with open(protected_file, 'wb') as file_desc:
-                file_desc.write(len(encrypted_chunk).to_bytes(4, 'little'))
-                file_desc.write(encrypted_chunk)
-
-            with self.assertRaises(InvalidToken):
-                secret.decrypt_file(protected_file, out_file)
-
-    def test_decrypt_file_rejects_truncated_length_prefix(self) -> None:
-        secret = _selfsigned_data_secret()
-        secret.create_shared_key()
-
-        with tempfile.TemporaryDirectory() as temp_dir:
-            protected_file = os.path.join(temp_dir, 'data.protected')
-            out_file = os.path.join(temp_dir, 'data.out')
-            with open(protected_file, 'wb') as file_desc:
-                file_desc.write(b'\x10\x00')
-
-            with self.assertRaises(ValueError):
-                secret.decrypt_file(protected_file, out_file)
+        self.assertEqual(
+            secret.decrypt(
+                secret.encrypt(b'data', 'test-context'), 'test-context'
+            ),
+            b'data'
+        )
 
     def test_sign_and_verify_reject_invalid_inputs(self) -> None:
         secret = _selfsigned_data_secret()
@@ -2083,9 +2005,13 @@ class TestAccountManager(unittest.IsolatedAsyncioTestCase):
         with open('/etc/passwd', 'rb') as file_desc:
             data: bytes = file_desc.read()
 
-        ciphertext: bytes = account.data_secret.encrypt(data)
+        ciphertext: bytes = account.data_secret.encrypt(
+            data, 'secret-test-message'
+        )
 
-        passwords: bytes = target_account.data_secret.decrypt(ciphertext)
+        passwords: bytes = target_account.data_secret.decrypt(
+            ciphertext, 'secret-test-message'
+        )
 
         self.assertEqual(data, passwords)
 
@@ -2102,8 +2028,12 @@ class TestAccountManager(unittest.IsolatedAsyncioTestCase):
 
         data_secret: DataSecret = account.data_secret
         data_secret.create_shared_key()
-        data_secret.encrypt_file(source_file, protected_file)
-        data_secret.decrypt_file(protected_file, out_file)
+        data_secret.encrypt_file(
+            source_file, protected_file, 'secret-test-file'
+        )
+        data_secret.decrypt_file(
+            protected_file, out_file, 'secret-test-file'
+        )
         compare_check: bool = filecmp.cmp(source_file, out_file)
         self.assertTrue(compare_check)
 

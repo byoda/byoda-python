@@ -13,22 +13,16 @@ and GCP.
 
 from enum import Enum
 from typing import Self
-from typing import TypeVar
 from logging import Logger
 from logging import getLogger
 
 
 import orjson
 
-from byoda.datamodel.datafilter import DataFilterSet
-
 from byoda.secrets.data_secret import DataSecret
 
 from byoda.datatypes import CloudType
 from byoda.storage.filestorage import FileStorage, FileMode
-from byoda.storage.sqlite import SqliteStorage
-
-Member = TypeVar('Member')
 
 _LOGGER: Logger = getLogger(__name__)
 
@@ -39,7 +33,7 @@ class DocumentStoreType(Enum):
 
 class DocumentStore:
     def __init__(self):
-        self.backend: FileStorage | SqliteStorage | None = None
+        self.backend: FileStorage | None = None
         self.store_type: DocumentStoreType | None = None
 
     @staticmethod
@@ -76,43 +70,35 @@ class DocumentStore:
 
         return storage
 
-    async def read(self, member: Member = None, class_name: str = None,
-                   filepath: str = None, data_secret: DataSecret = None,
-                   filters: DataFilterSet = None) -> dict:
+    async def read(self, filepath: str, data_secret: DataSecret,
+                   context: str) -> dict:
         '''
-        Reads data from the backend storage
+        Reads and decrypts data from the backend storage
         '''
 
-        if (member or class_name or filters) and (filepath or data_secret):
+        if not isinstance(self.backend, FileStorage):
             raise ValueError(
-                'Cannot specify both member, class_name, filters and '
-                'filepath, data_secret'
+                'DocumentStore.read requires a file storage backend'
             )
 
-        # TODO: add methods to FileStorage and SqliteStorage classes so we do
-        # not need to use isinstance() here
-        if isinstance(self.backend, FileStorage):
-            # DocumentStore only stores encrypted data, which is binary
-            data: str = await self.backend.read(
-                filepath, file_mode=FileMode.BINARY
-            )
+        # DocumentStore only stores encrypted data, which is binary
+        data: bytes = await self.backend.read(
+            filepath, file_mode=FileMode.BINARY
+        )
+        data = data_secret.decrypt(data, context)
 
-            if data_secret:
-                data = data_secret.decrypt(data)
-
-            _LOGGER.debug(f'Read {data.decode("utf-8")} from {filepath}')
-            if data:
-                data = orjson.loads(data)
-            else:
-                data = dict()
-        elif isinstance(self.backend, SqliteStorage):
-            data = await self.backend.read(member, class_name, filters)
+        _LOGGER.debug(f'Read {data.decode("utf-8")} from {filepath}')
+        if data:
+            data = orjson.loads(data)
+        else:
+            data = dict()
 
         _LOGGER.debug(f'Read {len(data)} items')
 
         return data
 
-    async def write(self, filepath: str, data: dict, data_secret: DataSecret):
+    async def write(self, filepath: str, data: dict,
+                    data_secret: DataSecret, context: str) -> None:
         '''
         Encrypts the data, serializes it to JSON and writes the data to storage
         '''
@@ -123,7 +109,7 @@ class DocumentStore:
 
         _LOGGER.debug(f'Wrote {len(data)} items')
 
-        encrypted_data = data_secret.encrypt(data)
+        encrypted_data: bytes = data_secret.encrypt(data, context)
 
         await self.backend.write(
             filepath, encrypted_data, file_mode=FileMode.BINARY
