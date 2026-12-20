@@ -11,7 +11,6 @@ import hashlib
 
 from logging import Logger
 from logging import getLogger
-from typing import LiteralString
 
 import passgen
 
@@ -190,11 +189,14 @@ class Network:
             else:
                 root_ca = NetworkRootCaSecret(paths=paths, new_root=True)
                 await root_ca.create()
-                root_ca_password: LiteralString = passgen.passgen(length=48)
+                root_ca_password: str = password
+                if not root_ca_password:
+                    root_ca_password = passgen.passgen(length=48)
+                    _LOGGER.info(
+                        'Generated a root CA password because none was '
+                        'supplied'
+                    )
                 await root_ca.save(password=root_ca_password)
-                _LOGGER.info(
-                    f'!!! Saved root CA using password {root_ca_password}'
-                )
                 root_der: bytes = root_ca.cert.public_bytes(
                     serialization.Encoding.DER
                 )
@@ -219,11 +221,13 @@ class Network:
             )
 
         network.accounts_ca = await Network._create_secret(
-            network.name, NetworkAccountsCaSecret, root_ca, paths, password
+            network.name, NetworkAccountsCaSecret, root_ca, paths, password,
+            renew=renew
         )
 
         network.services_ca = await Network._create_secret(
-            network.name, NetworkServicesCaSecret, root_ca, paths, password
+            network.name, NetworkServicesCaSecret, root_ca, paths, password,
+            renew=renew
         )
 
         # Create the services directory to enable the directory server to start

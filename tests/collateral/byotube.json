@@ -1627,7 +1627,7 @@
     "service_id": 16384,
     "signatures": {},
     "supportemail": "support@byo.tube",
-    "version": 2,
+    "version": 3,
     "website": "https://byo.tube/",
     "cors_origins": [
         "byo.tube",

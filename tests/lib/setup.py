@@ -90,7 +90,8 @@ def mock_environment_vars(test_dir: str, hash_password: bool = True,
     os.environ['DB_CONNECTION'] = postgres_connection_string()
 
 
-async def setup_network(delete_tmp_dir: bool = True) -> dict[str, str]:
+async def setup_network(delete_tmp_dir: bool = True,
+                        renew: bool = False) -> dict[str, str]:
     '''
     Sets up the network for test clients
     '''
@@ -129,7 +130,8 @@ async def setup_network(delete_tmp_dir: bool = True) -> dict[str, str]:
 
     network = Network(data, data)
     await Network.create(
-        network.name, data['root_dir'], data['private_key_password']
+        network.name, data['root_dir'], data['private_key_password'],
+        renew=renew
     )
     await network.load_network_secrets()
 

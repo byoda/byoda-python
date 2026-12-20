@@ -11,7 +11,6 @@ Creates secrets for a service
 import sys
 import os
 import asyncio
-import shutil
 import argparse
 
 from uuid import uuid4
@@ -54,7 +53,11 @@ async def main(argv) -> None:
         '--password', '-p', type=str, default='byoda-secret-password'
     )
     parser.add_argument(
-        '--local', default=True, action='store_false'
+        '--local', default=False, action='store_true',
+        help=(
+            'sign the service CA with the network services CA on this '
+            'host instead of submitting the CSR to the directory server'
+        )
     )
     args: argparse.Namespace = parser.parse_args()
 
@@ -85,10 +88,6 @@ async def main(argv) -> None:
 
     config.load_root_ca_pin_overrides()
 
-    if root_dir.startswith('/tmp') and os.path.exists(root_dir):
-        _LOGGER.debug(f'Wiping temporary root directory: {root_dir}')
-        shutil.rmtree(root_dir)
-
     network_dir: str = f'{root_dir}/network-{args.network}'
     network_cert_filepath: str = (
         network_dir + f'/network-{args.network}-root-ca-cert.pem'
@@ -115,6 +114,8 @@ async def main(argv) -> None:
     )
 
     network: Network = await load_network(args, network_data)
+    if args.local:
+        await network.load_secrets()
 
     service = Service(network=network)
     if args.schema:
@@ -122,7 +123,7 @@ async def main(argv) -> None:
 
     _LOGGER.debug(f'Creating secrets for service ID {service.service_id}')
     await service.create_secrets(
-        network.services_ca, password=args.password
+        network.services_ca, local=args.local, password=args.password
     )
 
 

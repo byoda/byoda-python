@@ -56,7 +56,8 @@ DEFAULT_SERVICE_ID: str = "4294929430"
 DEFAULT_TEST_DIRECTORY: str = '/tmp/byoda'
 
 
-async def prep_network(test_dir: str, network_name: str = DEFAULT_NETWORK
+async def prep_network(test_dir: str, network_name: str = DEFAULT_NETWORK,
+                       password: str = None
                        ) -> dict[str, str]:
     '''
     This is a helper function to load the network, which enables
@@ -78,10 +79,10 @@ async def prep_network(test_dir: str, network_name: str = DEFAULT_NETWORK
     os.environ['PUBLIC_BUCKET'] = 'dummy'           # Not used
     os.environ['ACCOUNT_ID'] = str(uuid4())         # Not used
     os.environ['ACCOUNT_SECRET'] = 'dummy'          # Not used
-    os.environ['PRIVATE_KEY_SECRET'] = 'dummmy'     # Not used
+    os.environ['PRIVATE_KEY_SECRET'] = password or 'dummmy'  # Not used
     os.environ['BOOTSTRAP'] = 'dummy'               # Not used
 
-    return await setup_network(delete_tmp_dir=False)
+    return await setup_network(delete_tmp_dir=False, renew=True)
 
 
 async def main(argv) -> None:
@@ -103,6 +104,9 @@ async def main(argv) -> None:
 
     args = parser.parse_args(argv[1:])
 
+    if not args.password:
+        raise ValueError('Must provide password for private key')
+
     global _LOGGER
     if args.debug:
         _LOGGER = ByodaLogger.getLogger(
@@ -118,7 +122,7 @@ async def main(argv) -> None:
             'Only App (Data) secrets are supported'
         )
 
-    await prep_network(args.root_dir, args.network)
+    await prep_network(args.root_dir, args.network, args.password)
 
     secret = AppsCaSecret(args.service_id, config.server.network)
     await secret.load(with_private_key=True, password=args.password)
