@@ -1,4 +1,6 @@
-FROM ubuntu:24.04
+# Angie's own Ubuntu 26.04 LTS image: OpenSSL 3.5 supports the hybrid
+# X25519MLKEM768 TLS group. Angie publishes no Ubuntu 26.10 packages yet.
+FROM docker.angie.software/angie:1.12.7-ubuntu
 
 LABEL org.opencontainers.image.authors="BYODA <steven@byoda.org>"
 
@@ -20,18 +22,9 @@ RUN mkdir -p \
 RUN set -x \
     && apt-get update \
     && apt-get install --no-install-recommends --no-install-suggests -y \
-        ca-certificates lsb-release curl inotify-tools \
-    && curl -o /etc/apt/trusted.gpg.d/angie-signing.gpg \
-        https://angie.software/keys/angie-signing.gpg \
-    && echo "deb https://download.angie.software/angie/$(. /etc/os-release && echo "$ID/$VERSION_ID $VERSION_CODENAME") main"  > /etc/apt/sources.list.d/angie.list \
-    && apt-get update \
-    && apt-get install --no-install-recommends --no-install-suggests -y \
-        angie angie-module-geoip2 angie-module-njs angie-console-light  \
-    && apt-get remove --auto-remove --purge -y lsb-release \
+        ca-certificates curl inotify-tools openssl \
     && rm -Rf /var/lib/apt/lists \
-        /etc/apt/sources.list.d/angie.list \
-        /etc/apt/trusted.gpg.d/angie-signing.gpg \
-    && rm -f /etc/angie/conf.d/default.conf \
+    && rm -f /etc/angie/conf.d/default.conf /etc/angie/http.d/default.conf \
     && openssl rand 80 >/etc/angie/ssl/sslticket.key
 
 COPY podserver/files/angie/angie-reloader.sh /usr/local/bin/angie-reloader.sh

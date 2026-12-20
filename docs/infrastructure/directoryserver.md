@@ -252,12 +252,16 @@ server {
     ssl_certificate /etc/letsencrypt/live/proxy.<network>/fullchain.pem;
     ssl_certificate_key /etc/letsencrypt/live/proxy.<network>/privkey.pem;
 
+    ssl_protocols TLSv1.3 TLSv1.2;
+    ssl_ecdh_curve X25519MLKEM768:X25519:secp384r1;
+
     ssl_verify_client off;
 
-    proxy_ssl_verify_depth 4;
+    proxy_ssl_verify_depth 3;
     proxy_ssl_server_name on;
     proxy_ssl_verify on;
     proxy_ssl_protocols TLSv1.3 TLSv1.2;
+    proxy_ssl_conf_command Groups X25519MLKEM768;
     proxy_ssl_trusted_certificate /opt/byoda/dirserver/network-<network>/network-<network>-root-ca-cert.pem;
 
     location / {
