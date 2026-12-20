@@ -56,6 +56,9 @@ from byoda.servers.pod_server import PodServer
 from byoda.secrets.secret import Secret
 from byoda.secrets.ca_secret import CaSecret
 from byoda.secrets.secret import CertChain
+from byoda.secrets.cert_validator import CertProfile
+from byoda.secrets.cert_validator import CertValidationError
+from byoda.secrets.cert_validator import ExpectedIdentity
 from byoda.secrets.data_secret import DataSecret
 from byoda.secrets.app_secret import AppSecret
 from byoda.secrets.app_data_secret import AppDataSecret
@@ -230,7 +233,10 @@ class _TrackingSecret(Secret):
         self.python_validation_called = False
         self.openssl_validation_called = False
 
-    def validate_python_cryptography(self, root_ca: Secret) -> None:
+    def validate_python_cryptography(
+        self, profile: CertProfile, expected: ExpectedIdentity | None,
+        root_ca: Secret,
+    ) -> None:
         self.python_validation_called = True
 
     def validate_with_openssl(self, root_ca: Secret) -> None:
@@ -393,10 +399,11 @@ class TestSecretBase(unittest.IsolatedAsyncioTestCase):
     def test_validate_without_openssl_only_uses_python_validator(self) -> None:
         secret = _TrackingSecret()
 
-        secret.validate(Secret(), with_openssl=False)
+        secret.validate(CertProfile.ROOT_CA, None, Secret())
 
         self.assertTrue(secret.python_validation_called)
         self.assertFalse(secret.openssl_validation_called)
+        self.assertTrue(secret.validated)
 
     def test_from_string_accepts_bytes_certchain_argument(self) -> None:
         leaf = _selfsigned_secret('leaf.test.net')
@@ -1217,7 +1224,7 @@ class TestMemberDataSecretBase(unittest.IsolatedAsyncioTestCase):
         await secret.create(expire=365)
         self.assertEqual(
             secret.common_name,
-            MemberDataSecret.create_common_name(
+            MemberDataSecret.create_commonname(
                 member_id, SERVICE_ID, NETWORK
             ),
         )
@@ -1226,16 +1233,16 @@ class TestMemberDataSecretBase(unittest.IsolatedAsyncioTestCase):
         csr = await csr_secret.create_csr()
         self.assertEqual(
             Secret.extract_commonname(csr),
-            MemberDataSecret.create_common_name(
+            MemberDataSecret.create_commonname(
                 member_id, SERVICE_ID, NETWORK
             ),
         )
 
-    def test_create_common_name_accepts_network_object(self) -> None:
+    def test_create_commonname_accepts_network_object(self) -> None:
         member_id = get_test_uuid()
 
         self.assertEqual(
-            MemberDataSecret.create_common_name(
+            MemberDataSecret.create_commonname(
                 member_id, SERVICE_ID, _network()
             ),
             f'{member_id}.{IdType.MEMBER_DATA.value}{SERVICE_ID}.{NETWORK}',
@@ -1244,7 +1251,7 @@ class TestMemberDataSecretBase(unittest.IsolatedAsyncioTestCase):
     async def test_download_falls_back_to_service_server(self) -> None:
         member_id = get_test_uuid()
         cert = _selfsigned_data_secret(
-            MemberDataSecret.create_common_name(member_id, SERVICE_ID, NETWORK)
+            MemberDataSecret.create_commonname(member_id, SERVICE_ID, NETWORK)
         )
         calls: list[tuple[str, str | None]] = []
 
@@ -1288,7 +1295,7 @@ class TestMemberDataSecretBase(unittest.IsolatedAsyncioTestCase):
     def test_from_string_sets_common_name(self) -> None:
         member_id = get_test_uuid()
         cert = _selfsigned_data_secret(
-            MemberDataSecret.create_common_name(member_id, SERVICE_ID, NETWORK)
+            MemberDataSecret.create_commonname(member_id, SERVICE_ID, NETWORK)
         )
         secret = MemberDataSecret(member_id, SERVICE_ID)
 
@@ -1661,7 +1668,13 @@ class TestAccountManager(unittest.IsolatedAsyncioTestCase):
         csr: x509.CertificateSigningRequest = await service_ca.create_csr()
         service_ca.from_signed_cert(network.services_ca.sign_csr(csr))
         await service_ca.save(with_fingerprint=True)
-        service_ca.validate(network.root_ca, with_openssl=True)
+        service_ca.validate(
+            CertProfile.INTERMEDIATE_CA,
+            ExpectedIdentity(
+                IdType.SERVICE_CA, NETWORK, service_id=SERVICE_ID
+            ),
+            network.root_ca,
+        )
 
         members_ca = MembersCaSecret(
             SERVICE_ID,
@@ -1671,14 +1684,22 @@ class TestAccountManager(unittest.IsolatedAsyncioTestCase):
         members_ca.from_signed_cert(service_ca.sign_csr(csr))
         await members_ca.save(with_fingerprint=True)
 
+        member_id: UUID = get_test_uuid()
         member_secret = MemberSecret(
-            get_test_uuid(), SERVICE_ID, paths=copy(network.paths),
+            member_id, SERVICE_ID, paths=copy(network.paths),
             network_name=NETWORK,
         )
         csr = await member_secret.create_csr()
         member_secret.from_signed_cert(members_ca.sign_csr(csr))
         await member_secret.save(with_fingerprint=True)
-        member_secret.validate(network.root_ca, with_openssl=True)
+        member_secret.validate(
+            CertProfile.TLS_LEAF,
+            ExpectedIdentity(
+                IdType.MEMBER, NETWORK, entity_id=member_id,
+                service_id=SERVICE_ID,
+            ),
+            network.root_ca,
+        )
 
         path_lengths: list[int | None] = [
             cert.extensions.get_extension_for_class(
@@ -1739,10 +1760,16 @@ class TestAccountManager(unittest.IsolatedAsyncioTestCase):
             private_bucket='byoda', restricted_bucket='byoda',
             public_bucket='byoda', root_dir=TEST_DIR
         )
-        network.services_ca.validate(network.root_ca, with_openssl=True)
-        network.accounts_ca.validate(network.root_ca, with_openssl=True)
-
-        # Need to set role to allow loading of unsigned services
+        network.services_ca.validate(
+            CertProfile.INTERMEDIATE_CA,
+            ExpectedIdentity(IdType.SERVICES_CA, NETWORK),
+            network.root_ca,
+        )
+        network.accounts_ca.validate(
+            CertProfile.INTERMEDIATE_CA,
+            ExpectedIdentity(IdType.ACCOUNTS_CA, NETWORK),
+            network.root_ca,
+        )
         network.roles = [ServerRole.Pod]
 
         service = Service(network=network)
@@ -1750,11 +1777,43 @@ class TestAccountManager(unittest.IsolatedAsyncioTestCase):
         await service.create_secrets(network.services_ca, local=True)
 
         services_ca: CaSecret = network.services_ca
-        services_ca.validate(network.root_ca, with_openssl=True)
-        service.service_ca.validate(network.root_ca, with_openssl=True)
-        service.apps_ca.validate(network.root_ca, with_openssl=True)
-        service.tls_secret.validate(network.root_ca, with_openssl=True)
-        service.data_secret.validate(network.root_ca, with_openssl=True)
+        services_ca.validate(
+            CertProfile.INTERMEDIATE_CA,
+            ExpectedIdentity(IdType.SERVICES_CA, NETWORK),
+            network.root_ca,
+        )
+        service.service_ca.validate(
+            CertProfile.INTERMEDIATE_CA,
+            ExpectedIdentity(
+                IdType.SERVICE_CA, NETWORK,
+                service_id=service.service_id,
+            ),
+            network.root_ca,
+        )
+        service.apps_ca.validate(
+            CertProfile.INTERMEDIATE_CA,
+            ExpectedIdentity(
+                IdType.APPS_CA, NETWORK,
+                service_id=service.service_id,
+            ),
+            network.root_ca,
+        )
+        service.tls_secret.validate(
+            CertProfile.TLS_LEAF,
+            ExpectedIdentity(
+                IdType.SERVICE, NETWORK,
+                service_id=service.service_id,
+            ),
+            network.root_ca,
+        )
+        service.data_secret.validate(
+            CertProfile.DATA_LEAF,
+            ExpectedIdentity(
+                IdType.SERVICE_DATA, NETWORK,
+                service_id=service.service_id,
+            ),
+            network.root_ca,
+        )
 
         account_id: UUID = get_test_uuid()
         account = Account(account_id, network)
@@ -1772,8 +1831,20 @@ class TestAccountManager(unittest.IsolatedAsyncioTestCase):
         )
         await config.server.set_cache_store(CacheStoreType.POSTGRES)
 
-        account.tls_secret.validate(network.root_ca, with_openssl=True)
-        account.data_secret.validate(network.root_ca, with_openssl=True)
+        account.tls_secret.validate(
+            CertProfile.TLS_LEAF,
+            ExpectedIdentity(
+                IdType.ACCOUNT, NETWORK, entity_id=account_id
+            ),
+            network.root_ca,
+        )
+        account.data_secret.validate(
+            CertProfile.DATA_LEAF,
+            ExpectedIdentity(
+                IdType.ACCOUNT_DATA, NETWORK, entity_id=account_id
+            ),
+            network.root_ca,
+        )
 
     async def test_secrets(self) -> None:
         '''
@@ -1815,8 +1886,16 @@ class TestAccountManager(unittest.IsolatedAsyncioTestCase):
         )
         await config.server.set_cache_store(CacheStoreType.POSTGRES)
 
-        network.services_ca.validate(network.root_ca, with_openssl=True)
-        network.accounts_ca.validate(network.root_ca, with_openssl=True)
+        network.services_ca.validate(
+            CertProfile.INTERMEDIATE_CA,
+            ExpectedIdentity(IdType.SERVICES_CA, NETWORK),
+            network.root_ca,
+        )
+        network.accounts_ca.validate(
+            CertProfile.INTERMEDIATE_CA,
+            ExpectedIdentity(IdType.ACCOUNTS_CA, NETWORK),
+            network.root_ca,
+        )
 
         # Create a dummy entry for the services in the network, otherwise
         # account.join(service) fails
@@ -1836,14 +1915,34 @@ class TestAccountManager(unittest.IsolatedAsyncioTestCase):
         # )
 
         # self.assertIsNotNone(member.member_id)
-        # member.tls_secret.validate(network.root_ca, with_openssl=True)
-        # member.data_secret.validate(network.root_ca, with_openssl=True)
+        # member.tls_secret.validate(
+        #     CertProfile.TLS_LEAF,
+        #     ExpectedIdentity(
+        #         IdType.MEMBER, NETWORK, entity_id=member_id,
+        #         service_id=service.service_id,
+        #     ),
+        #     network.root_ca,
+        # )
+        # member.data_secret.validate(
+        #     CertProfile.DATA_LEAF,
+        #     ExpectedIdentity(
+        #         IdType.MEMBER_DATA, NETWORK, entity_id=member_id,
+        #         service_id=service.service_id,
+        #     ),
+        #     network.root_ca,
+        # )
 
         # Certchain validation fails as network.services_ca
         # is not in the cert chain of account.data_secret and is
         # not the root CA
-        with self.assertRaises(ValueError):
-            account.data_secret.validate(network.services_ca)
+        with self.assertRaises(CertValidationError):
+            account.data_secret.validate(
+                CertProfile.DATA_LEAF,
+                ExpectedIdentity(
+                    IdType.ACCOUNT_DATA, NETWORK, entity_id=account_id
+                ),
+                network.services_ca,
+            )
 
         #
         # Test data encryption
@@ -1987,7 +2086,7 @@ class TestAccountManager(unittest.IsolatedAsyncioTestCase):
         )
         member_data_secret.private_key = \
             member_data_secret.generate_private_key()
-        member_data_secret.common_name = MemberDataSecret.create_common_name(
+        member_data_secret.common_name = MemberDataSecret.create_commonname(
             member_data_secret.member_id, ADDRESSBOOK_SERVICE_ID, network
         )
         member_data_secret.create_selfsigned_cert(expire=10950)

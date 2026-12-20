@@ -51,6 +51,21 @@ class ServiceDataSecret(DataSecret):
         self.accepted_csrs: dict[IdType, int] = ()
 
     @override
+    @staticmethod
+    def create_commonname(service_id: int, network: str) -> str:
+        '''
+        Returns the FQDN to use in the common name for the secret
+        '''
+
+        service_id = int(service_id)
+        if not isinstance(network, str):
+            raise TypeError(
+                f'Network parameter must be a string, not a {type(network)}'
+            )
+
+        return f'data.{IdType.SERVICE_DATA.value}{service_id}.{network}'
+
+    @override
     async def create_csr(self, service_id: int = None, renew: bool = False,
                          ) -> CertificateSigningRequest:
         '''
@@ -67,8 +82,8 @@ class ServiceDataSecret(DataSecret):
         if service_id:
             self.service_id = int(service_id)
 
-        common_name: str = (
-            f'data.{self.id_type.value}{self.service_id}.{self.network}'
+        common_name: str = ServiceDataSecret.create_commonname(
+            self.service_id, self.network
         )
 
         return await super().create_csr(common_name, renew=renew)

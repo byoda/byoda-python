@@ -51,10 +51,6 @@ from cryptography.hazmat.primitives.asymmetric.mlkem import \
     MLKEM768PrivateKey
 
 # For certchain validation
-from cryptography.x509.verification import ServerVerifier
-from cryptography.x509 import DNSName, load_pem_x509_certificates
-from cryptography.x509.verification import PolicyBuilder, Store
-
 from byoda.storage.filestorage import FileStorage, FileMode
 
 from byoda.datatypes import CloudType
@@ -65,6 +61,10 @@ from byoda.datatypes import EntityId
 from byoda.util.paths import Paths
 
 from . import altsig
+from .cert_validator import CertProfile
+from .cert_validator import CertValidationError
+from .cert_validator import CertValidator
+from .cert_validator import ExpectedIdentity
 from .certchain import CertChain
 from .key_bundle import KeyBundle
 from .key_bundle import KeyBundleError
@@ -551,38 +551,39 @@ class Secret:
         self.cert = cert_chain.signed_cert
         self.cert_chain = cert_chain.cert_chain
 
-    def validate(self, root_ca: CaSecret, with_openssl: bool = True
-                 ) -> None:
+    def validate(self, profile: CertProfile,
+                 expected: ExpectedIdentity | None,
+                 root_ca: CaSecret) -> None:
         '''
-        Validate that the cert and its certchain are anchored to the root cert.
-        This function does not check certificate recovation or OCSP. It
-        requires the openssl utilities to be installed on the system it is run
+        Validate that the cert and its certchain are anchored to the root cert
+        using the given validation profile and expected identity. This does
+        not check certificate revocation or OCSP.
 
-        :param Secret root_ca: the self-signed root CA to validate against
-        :param with_openssl: [deprecated] also use the openssl binary to
-        validate the cert
+        :param profile: the validation profile for the certificate
+        :param expected: the expected identity of the certificate
+        :param root_ca: the self-signed root CA to validate against
         :returns: (none)
-        :raises: ValueError if the certchain is invalid
+        :raises: CertValidationError if the certchain is invalid
         '''
 
-        self.validate_python_cryptography(root_ca)
+        self.validated = False
+        self.validate_python_cryptography(profile, expected, root_ca)
+        self.validated = True
 
-        if with_openssl:
-            self.validate_with_openssl(root_ca)
-
-    def validate_python_cryptography(self, root_ca: CaSecret) -> None:
-        store = Store(load_pem_x509_certificates(root_ca.cert_as_pem()))
-        builder: PolicyBuilder = PolicyBuilder().store(store)
-        verifier: ServerVerifier = builder.build_server_verifier(
-            DNSName(self.common_name)
+    def validate_python_cryptography(
+        self,
+        profile: CertProfile,
+        expected: ExpectedIdentity | None,
+        root_ca: CaSecret,
+    ) -> None:
+        if not self.cert:
+            raise CertValidationError(
+                f'Secret {self._secret_name()} has no certificate'
+            )
+        validator: CertValidator = CertValidator(root_ca.cert)
+        validator.validate(
+            self.cert, list(self.cert_chain or []), profile, expected
         )
-
-        try:
-            verifier.verify(self.cert, self.cert_chain)
-        except x509.verification.VerificationError:
-            # it throws an error on missing ExtendedKeyUsage even when it is
-            # present still, it is good to check this manually once in a while
-            pass
 
     def validate_with_openssl(self, root_ca: CaSecret) -> None:
         tmpdir: tempfile.TemporaryDirectory = tempfile.TemporaryDirectory()

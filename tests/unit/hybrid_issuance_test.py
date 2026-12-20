@@ -278,7 +278,7 @@ class TestHybridIssuance(unittest.IsolatedAsyncioTestCase):
             )
 
     async def test_data_csr_without_alt_rejected(self) -> None:
-        common_name: str = MemberDataSecret.create_common_name(
+        common_name: str = MemberDataSecret.create_commonname(
             uuid4(), self.service.service_id, NETWORK
         )
         csr: x509.CertificateSigningRequest = await Secret().create_csr(
@@ -322,7 +322,7 @@ class TestHybridIssuance(unittest.IsolatedAsyncioTestCase):
         secret = MemberDataSecret(member_id, self.service.service_id)
         ec_key: EllipticCurvePrivateKey = secret.generate_private_key()
         mldsa_key: MLDSA65PrivateKey = secret.mldsa_private_key
-        common_name: str = MemberDataSecret.create_common_name(
+        common_name: str = MemberDataSecret.create_commonname(
             member_id, self.service.service_id, NETWORK
         )
         csr: x509.CertificateSigningRequest = _hybrid_csr(
@@ -339,7 +339,7 @@ class TestHybridIssuance(unittest.IsolatedAsyncioTestCase):
         secret = MemberDataSecret(member_id, self.service.service_id)
         ec_key: EllipticCurvePrivateKey = secret.generate_private_key()
         mldsa_key: MLDSA65PrivateKey = secret.mldsa_private_key
-        common_name: str = MemberDataSecret.create_common_name(
+        common_name: str = MemberDataSecret.create_commonname(
             member_id, self.service.service_id, NETWORK
         )
         csr: x509.CertificateSigningRequest = _hybrid_csr(

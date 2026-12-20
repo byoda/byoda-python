@@ -86,6 +86,20 @@ class NetworkRootCaSecret(CaSecret):
         self.accepted_csrs = NetworkRootCaSecret._ACCEPTED_CSRS
 
     @override
+    @staticmethod
+    def create_commonname(network: str) -> str:
+        '''
+        Returns the common name for the network root CA
+        '''
+
+        if not isinstance(network, str):
+            raise TypeError(
+                f'Network parameter must be a string, not a {type(network)}'
+            )
+
+        return f'root-ca.{network}'
+
+    @override
     async def create(self, expire: int = LIFETIME_DAYS) -> None:
         '''
         Creates an EC P-256 private key and X.509 cert
@@ -97,7 +111,9 @@ class NetworkRootCaSecret(CaSecret):
 
         '''
 
-        common_name: str = f'root-ca.{self.network}'
+        common_name: str = NetworkRootCaSecret.create_commonname(
+            self.network
+        )
         await super().create(
             common_name, expire=expire, ca=self.ca,
         )

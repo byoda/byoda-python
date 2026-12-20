@@ -96,7 +96,7 @@ class MemberDataSecret(DataSecret):
 
         '''
 
-        common_name: str = MemberDataSecret.create_common_name(
+        common_name: str = MemberDataSecret.create_commonname(
             self.member_id, self.service_id, self.network
         )
         await super().create(
@@ -116,7 +116,7 @@ class MemberDataSecret(DataSecret):
                                 a private key or cert
         '''
 
-        common_name: str = MemberDataSecret.create_common_name(
+        common_name: str = MemberDataSecret.create_commonname(
             self.member_id, self.service_id, self.network
         )
 
@@ -124,8 +124,8 @@ class MemberDataSecret(DataSecret):
 
     @override
     @staticmethod
-    def create_common_name(member_id: UUID, service_id: int,
-                           network: Network | str) -> str:
+    def create_commonname(member_id: UUID, service_id: int,
+                          network: Network | str) -> str:
         '''
         Creates a common name for a member-data secret
         :param member_id: identifier for the member
