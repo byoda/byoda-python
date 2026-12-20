@@ -9,6 +9,7 @@ Test cases for pinning the network root CA by SHA-384 fingerprint
 '''
 
 import os
+import shutil
 import sys
 import unittest
 import tempfile
@@ -41,6 +42,13 @@ from byoda.storage.filestorage import FileStorage
 from byoda.util.paths import Paths
 
 NETWORK: str = 'test.net'
+
+BYODA_NET_PIN: str = (
+    'e80cad2721d5cdbd90b9f51455a5f543ef4b74ba62c14ddcaa2900acf0e895ba'
+    'a0c7d269543919b8c0f0dbc71836d673'
+)
+BYODA_NET_ROOT_CERT: str = \
+    'tests/collateral/network-byoda.net-root-ca-cert.pem'
 PASSWORD: str = 'byoda-secret-password'
 
 
@@ -266,16 +274,32 @@ class TestRootCaPin(unittest.IsolatedAsyncioTestCase):
                 NetworkRootCaSecret.pinned_fingerprint(NETWORK), pinned
             )
 
-    def test_byoda_net_pin_unset(self) -> None:
-        self.assertEqual(ROOT_CA_FINGERPRINTS.get('byoda.net'), 'UNSET')
+    def test_byoda_net_pin_compiled(self) -> None:
         config.root_ca_fingerprint_overrides.pop('byoda.net', None)
-        with self.assertRaises(RootCaPinError) as context:
-            NetworkRootCaSecret.pinned_fingerprint('byoda.net')
-        message: str = str(context.exception).lower()
-        self.assertIn('byoda.net', message)
-        self.assertIn('unset', message)
+        pin: str = NetworkRootCaSecret.pinned_fingerprint('byoda.net')
+        self.assertEqual(pin, BYODA_NET_PIN)
 
-    async def test_byoda_net_load_rejects_unset_pin(self) -> None:
+    async def test_byoda_net_root_matches_pin(self) -> None:
+        '''
+        The published byoda.net root CA cert passes the compiled-in pin
+        '''
+
+        network: str = 'byoda.net'
+        root_dir: str = self._dir('byoda-published')
+        config.root_ca_fingerprint_overrides.pop(network, None)
+        paths: Paths = _paths(root_dir, network)
+        target: str = os.path.join(
+            root_dir, f'network-{network}',
+            f'network-{network}-root-ca-cert.pem'
+        )
+        os.makedirs(os.path.dirname(target), exist_ok=True)
+        shutil.copy(BYODA_NET_ROOT_CERT, target)
+
+        loaded = NetworkRootCaSecret(paths=paths)
+        await loaded.load(with_private_key=False)
+        self.assertTrue(loaded.validated)
+
+    async def test_byoda_net_load_rejects_other_root(self) -> None:
         network: str = 'byoda.net'
         root_dir: str = self._dir('byoda')
         root = await self._create_root(root_dir, network)
@@ -285,9 +309,7 @@ class TestRootCaPin(unittest.IsolatedAsyncioTestCase):
         loaded = NetworkRootCaSecret(paths=_paths(root_dir, network))
         with self.assertRaises(RootCaPinError) as context:
             await loaded.load(with_private_key=False)
-        message: str = str(context.exception).lower()
-        self.assertIn('byoda.net', message)
-        self.assertIn('unset', message)
+        self.assertIn('byoda.net', str(context.exception).lower())
         self.assertFalse(loaded.validated)
 
     def test_create_network_requires_new_root_flag(self) -> None:

@@ -66,7 +66,9 @@ def mock_environment_vars(test_dir: str, hash_password: bool = True,
     os.environ['RESTRICTED_BUCKET'] = 'byoda'
     os.environ['PUBLIC_BUCKET'] = 'byoda'
     os.environ['CLOUD'] = 'LOCAL'
-    os.environ['NETWORK'] = 'byoda.net'
+    # byoda.net has a compiled-in root CA pin, so tests create their own
+    # network under a test name
+    os.environ['NETWORK'] = 'test.net'
     os.environ['ACCOUNT_ID'] = str(get_test_uuid())
 
     os.environ['ACCOUNT_SECRET'] = password

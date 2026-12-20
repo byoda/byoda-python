@@ -37,7 +37,10 @@ _LOGGER: Logger = getLogger(__name__)
 # SHA-384 fingerprints of the DER-encoded root CA certificate, lower-case
 # hex. A value of 'UNSET' matches no fingerprint.
 ROOT_CA_FINGERPRINTS: dict[str, str] = {
-    'byoda.net': 'UNSET',
+    'byoda.net': (
+        'e80cad2721d5cdbd90b9f51455a5f543ef4b74ba62c14ddcaa2900acf0e895ba'
+        'a0c7d269543919b8c0f0dbc71836d673'
+    ),
 }
 
 
