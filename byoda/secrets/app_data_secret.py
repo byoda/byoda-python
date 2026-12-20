@@ -14,7 +14,6 @@ from typing import override
 from logging import Logger
 from logging import getLogger
 
-from cryptography.x509 import Certificate
 from cryptography.x509 import CertificateSigningRequest
 
 from byoda.util.paths import Paths
@@ -25,6 +24,8 @@ from byoda.servers.server import Server
 
 from byoda import config
 
+from .cert_validator import CertProfile
+from .cert_validator import ExpectedIdentity
 from .data_secret import DataSecret
 
 _LOGGER: Logger = getLogger(__name__)
@@ -167,12 +168,28 @@ class AppDataSecret(DataSecret):
             'app_id': self.app_id,
             'id_type': self.id_type,
         }
-        cert_cache: dict[str, dict[IdType, Certificate]] = config.data_certs
-        if (fingerprint in cert_cache
-                and self.id_type in cert_cache[fingerprint]):
-            self.cert = cert_cache[fingerprint][self.id_type]
-            _LOGGER.debug('Got data cert from cache', extra=log_data)
-            return
+        expected: ExpectedIdentity = ExpectedIdentity(
+            id_type=IdType.APP_DATA,
+            network=self.network,
+            entity_id=self.app_id,
+            service_id=self.service_id,
+        )
+        profile: CertProfile = CertProfile.DATA_LEAF
+        fingerprint_bytes: bytes | None = None
+        if fingerprint:
+            try:
+                fingerprint_bytes = bytes.fromhex(fingerprint)
+            except ValueError:
+                fingerprint_bytes = None
+
+        if fingerprint_bytes is not None:
+            cached = config.validated_certs.get(
+                fingerprint_bytes, profile, expected
+            )
+            if cached is not None:
+                self.cert, self.cert_chain = cached
+                _LOGGER.debug('Got data cert from cache', extra=log_data)
+                return
 
         url: str = self.paths.get(
             Paths.APP_DATACERT_DOWNLOAD, app_id=self.app_id
@@ -183,8 +200,9 @@ class AppDataSecret(DataSecret):
         )
         self.from_string(cert_data)
 
-        if fingerprint not in cert_cache:
-            cert_cache[fingerprint] = {}
-
-        _LOGGER.debug('Adding data cert to cache', extra=log_data)
-        cert_cache[fingerprint][self.id_type] = self.cert
+        if fingerprint_bytes is not None:
+            _LOGGER.debug('Adding data cert to cache', extra=log_data)
+            config.validated_certs.put(
+                fingerprint_bytes, profile, expected, self.cert,
+                list(self.cert_chain), self.cert.not_valid_after_utc,
+            )

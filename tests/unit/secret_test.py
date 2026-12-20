@@ -56,6 +56,7 @@ from byoda.servers.pod_server import PodServer
 from byoda.secrets.secret import Secret
 from byoda.secrets.ca_secret import CaSecret
 from byoda.secrets.secret import CertChain
+from byoda.secrets.validated_cert_cache import ValidatedCertCache
 from byoda.secrets.cert_validator import CertProfile
 from byoda.secrets.cert_validator import CertValidationError
 from byoda.secrets.cert_validator import ExpectedIdentity
@@ -1166,14 +1167,21 @@ class TestAppDataSecretBase(unittest.IsolatedAsyncioTestCase):
 
     async def test_download_cert_uses_and_populates_cache(self) -> None:
         app_id = get_test_uuid()
-        fingerprint = 'abc123'
+        expected = ExpectedIdentity(
+            IdType.APP_DATA, NETWORK, entity_id=app_id,
+            service_id=SERVICE_ID,
+        )
         cached_cert = _selfsigned_data_secret(
             AppDataSecret.create_commonname(app_id, SERVICE_ID, NETWORK)
         ).cert
-        original_data_certs = getattr(config, 'data_certs', None)
-        config.data_certs = {
-            fingerprint: {IdType.APP_DATA: cached_cert}
-        }
+        fingerprint_bytes: bytes = cached_cert.fingerprint(hashes.SHA256())
+        fingerprint: str = fingerprint_bytes.hex()
+        original_validated_certs = config.validated_certs
+        config.validated_certs = ValidatedCertCache()
+        config.validated_certs.put(
+            fingerprint_bytes, CertProfile.DATA_LEAF, expected,
+            cached_cert, [], cached_cert.not_valid_after_utc,
+        )
         try:
             secret = AppDataSecret(app_id, SERVICE_ID, _network())
             await secret.download_cert(fingerprint=fingerprint)
@@ -1182,7 +1190,9 @@ class TestAppDataSecretBase(unittest.IsolatedAsyncioTestCase):
             downloaded = _selfsigned_data_secret(
                 AppDataSecret.create_commonname(app_id, SERVICE_ID, NETWORK)
             )
-            config.data_certs = {}
+            config.validated_certs = ValidatedCertCache()
+            fingerprint_bytes = downloaded.cert.fingerprint(hashes.SHA256())
+            fingerprint = fingerprint_bytes.hex()
 
             async def fake_download(
                 self, url, ca_filepath=None, network_name=None,
@@ -1197,15 +1207,13 @@ class TestAppDataSecretBase(unittest.IsolatedAsyncioTestCase):
             finally:
                 DataSecret.download = original_download
 
-            self.assertIs(
-                config.data_certs[fingerprint][IdType.APP_DATA],
-                secret.cert,
+            cached = config.validated_certs.get(
+                fingerprint_bytes, CertProfile.DATA_LEAF, expected
             )
+            self.assertIsNotNone(cached)
+            self.assertIs(cached[0], secret.cert)
         finally:
-            if original_data_certs is None:
-                delattr(config, 'data_certs')
-            else:
-                config.data_certs = original_data_certs
+            config.validated_certs = original_validated_certs
 
     async def test_load_rejects_mismatched_app_id(self) -> None:
         app_id = get_test_uuid()

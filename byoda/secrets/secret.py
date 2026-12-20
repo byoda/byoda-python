@@ -77,6 +77,10 @@ CaSecret = TypeVar('CaSecret')
 Server = TypeVar('Server')
 
 
+class UnvalidatedSecretError(ValueError):
+    pass
+
+
 class Secret:
     '''
     Interface class for the various types of secrets BYODA uses
@@ -550,6 +554,7 @@ class Secret:
 
         self.cert = cert_chain.signed_cert
         self.cert_chain = cert_chain.cert_chain
+        self.validated = False
 
     def _load_pinned_root(self) -> CaSecret:
         '''

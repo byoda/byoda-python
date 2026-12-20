@@ -25,7 +25,7 @@ from opentelemetry.metrics import Meter
 from prometheus_client import Counter
 from prometheus_client import Gauge
 
-from byoda.datatypes import IdType
+from byoda.secrets.validated_cert_cache import ValidatedCertCache
 
 from byoda.storage.message_queue import Queue
 
@@ -138,9 +138,9 @@ service_secret: Secret | None = None
 # Assymetric secret for BYOTube.lite 3rd-party / App JWTs
 jwt_asym_secrets: list[tuple[x509.Certificate, RSAPrivateKey]] = []
 
-# Data certs used to verify claim signatures. The fingerprint of the
-# cert is used as the key in this dict.
-data_certs: dict[str, dict[IdType, x509.Certificate]] = {}
+# Cache of validated certificates keyed by fingerprint, profile and
+# expected identity
+validated_certs: ValidatedCertCache = ValidatedCertCache()
 
 # Root CA fingerprints overridden at startup for test networks. Each value
 # is a lower-case hex SHA-384 fingerprint of a DER-encoded root CA cert.
