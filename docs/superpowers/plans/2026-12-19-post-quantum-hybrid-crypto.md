@@ -29,7 +29,10 @@ independent test vectors only.
 - Fail closed: any missing post-quantum part or failed check raises; no
   classical-only fallback anywhere.
 - Never infer a validation profile from the extensions a certificate has.
-- Signature format version 3 everywhere; versions none, 1 and 2 rejected.
+- Signature format version 3 everywhere; versions 1 and 2 rejected, and a
+  missing version rejected wherever a signature is present. An unsigned
+  data-proxy query (no `origin_signature`, no `origin_pq_signature`, no
+  version) stays valid.
 - Hybrid certificates: root CA, every intermediate CA, every data
   certificate. TLS leaf certificates are classical.
 - At most 3 intermediate CAs between root and leaf.
@@ -140,13 +143,15 @@ it from the standard and Bouncy Castle before any certificate code exists.
   Bouncy Castle's builders with an alternative `ContentSigner`. Use fixed
   subject names `CN=root-ca.test.net`, `CN=accounts-ca.test.net`,
   `CN=leaf.test.net`. Mode `verify <dir>`: verify ECDSA and alternative
-  signatures of every `*.pem` chain in `<dir>`, exit 0 only if all verify.
+  signatures of every certificate chain in `<dir>` and of every CSR
+  (`*-csr.pem`, both the classical and the alternative signature), exit 0
+  only if all verify.
 - [ ] **Step 4: Write the Dockerfile.** `FROM eclipse-temurin:21-jdk`,
   download pinned `bcprov-jdk18on` and `bcpkix-jdk18on` jars (a version
   with ML-DSA and alternative-signature support), compile `Vectors.java`.
 - [ ] **Step 5: Generate the vectors.**
   Run: `docker build -t byoda-pq-vectors tools/pq-vectors && docker run --rm -v $PWD/tests/collateral/pq:/out byoda-pq-vectors generate /out`
-  Expected: the five files exist; `openssl x509 -in tests/collateral/pq/bc-leaf.pem -noout -text` shows extensions 2.5.29.72, .73 and .74.
+  Expected: the five files exist; `openssl x509 -in tests/collateral/pq/bc-leaf.pem -noout -text` shows extensions 2.5.29.72, .73 and .74; `openssl req -in tests/collateral/pq/bc-leaf-csr.pem -noout -text` shows the three as attributes; and `docker run --rm -v $PWD/tests/collateral/pq:/out byoda-pq-vectors verify /out` exits 0.
 - [ ] **Step 6: Commit**
 
 ```bash
@@ -393,6 +398,9 @@ git commit -m "Add X.509 alternative-signature certificates and CSRs"
     EC key.
   - `test_root_ca_save_keeps_mldsa`: `NetworkRootCaSecret.save` then
     `load(with_private_key=True)` keeps the ML-DSA key.
+  - Update the `_selfsigned_data_secret` helper in
+    `tests/unit/secret_test.py`, which sets only `private_key`, so it
+    generates all three keys.
 - [ ] **Step 2: Run to see them fail**
 
 Run: `uv run python -m unittest tests.unit.key_bundle_test -v`
@@ -473,6 +481,24 @@ in this task; Task 6 adds the rest of the module.
     `test_tls_csr_with_alt_rejected`: each `sign_csr` raises `ValueError`.
   - `test_sign_csr_with_expire_still_reviews`: a TLS CSR with alt
     extensions passed with `expire=30` raises `ValueError`.
+  - `test_data_csr_requesting_ca_rejected`: a member data CSR with
+    `BasicConstraints(ca=True)` raises `ValueError`.
+  - `test_issued_extensions_from_profile`: a member data CSR that asks
+    for serverAuth and clientAuth extended key usage gets a certificate
+    with the data secret class's extended key usage only
+    (`DataSecret`'s list in `data_secret.py`, lines 93 to 103); an
+    intermediate CA CSR without `BasicConstraints` gets `ca=True`.
+  - `test_root_aki`: the root certificate's authority key identifier
+    equals its own subject key identifier.
+  - Migrate existing tests that the new rules break:
+    `cert_lifetimes_test.test_explicit_expire_skips_name_policy` becomes
+    `test_explicit_expire_keeps_name_policy` (the services CA signing a
+    member CSR with `expire=30` raises `PermissionError`); find other
+    tests that rely on `expire` bypassing the name policy with
+    `grep -rn "expire=" tests/unit`. Rewrite `test_ca_pathlen` and
+    `test_ca_pathlen_fail` in `secret_test.py`, which use non-BYODA
+    common names (`test-services-ca`, `test-member`), with the real
+    secret classes.
 - [ ] **Step 2: Run to see them fail**
 
 Run: `uv run python -m unittest tests.unit.hybrid_issuance_test -v`
@@ -481,9 +507,17 @@ Expected: FAIL
 - [ ] **Step 3: Implement.** `create_selfsigned_cert` and `create_csr` use
   the Task 3 functions when `HYBRID`. `sign_csr` uses
   `sign_hybrid_certificate` for CA and data profiles and plain ECDSA for
-  TLS; sets `BasicConstraints(ca=True, path_length=self.max_path_length -
-  1)` for CA certificates; adds `SubjectKeyIdentifier` and
-  `AuthorityKeyIdentifier`. Subclasses set `max_path_length` from the root's
+  TLS. It no longer reads `BasicConstraints`, `KeyUsage` or
+  `ExtendedKeyUsage` from the CSR (today at `ca_secret.py` lines 401 to
+  421 and 453 to 460): `ca` comes from the profile, and key usage and
+  extended key usage come from the class of the secret the common name
+  names (its `key_usage_constraints` and `extended_key_usage`). A CSR whose
+  own `BasicConstraints` contradicts the profile is rejected. It sets
+  `BasicConstraints(ca=True, path_length=self.max_path_length - 1)` for
+  CA certificates and adds `SubjectKeyIdentifier` and
+  `AuthorityKeyIdentifier`. `create_selfsigned_cert` adds an
+  `AuthorityKeyIdentifier` equal to the root's own key identifier.
+  Subclasses set `max_path_length` from the root's
   `_PATHLEN = 3` downward.
 - [ ] **Step 4: Run to see them pass, plus the existing suites**
 
@@ -521,9 +555,16 @@ git commit -m "Issue hybrid CA and data certificates"
     table, for example `IdType.MEMBER_DATA: IdType.MEMBERS_CA`,
     `IdType.SERVICE_CA: IdType.SERVICES_CA`, `IdType.NETWORK_DATA: None`
     (root)
-  - `expected_common_name(expected: ExpectedIdentity) -> str`, using each
-    secret class's static `create_common_name`; add the helper with the
-    same pattern to classes that lack one
+  - `expected_common_name(expected: ExpectedIdentity) -> str`, using the
+    existing static `create_commonname` methods (account, service,
+    network data, app, app data and member secrets). Rename
+    `MemberDataSecret.create_common_name` to `create_commonname`, keeping
+    its arguments. Add `create_commonname` where it is missing, with the
+    same argument order as the existing ones: `AccountDataSecret(account_id:
+    UUID, network: str)`, `ServiceDataSecret(service_id: int, network:
+    str)`, and each CA class (`network: str`, plus `service_id: int` for
+    the service-level CAs), returning the common names those classes
+    build inline today
   - `class CertValidator`: `__init__(self, root: x509.Certificate)`;
     `validate(self, cert: x509.Certificate, chain:
     list[x509.Certificate], profile: CertProfile, expected:
@@ -536,10 +577,12 @@ git commit -m "Issue hybrid CA and data certificates"
 
 - [ ] **Step 1: Write the failing tests, and migrate the old callers.**
   Update the existing `validate(root_ca, with_openssl=...)` calls in
-  `tests/unit/secret_test.py` (lines 394 and 1668 to 1774) to the new
+  `tests/unit/secret_test.py` (lines 394 and 1650 to 1877; line 1877's
+  wrong-root case now expects `CertValidationError`) to the new
   signature with the profile and expected identity of each secret, and
   drop the `with_openssl` argument (the new signature has none;
-  `validate_with_openssl` stays as a separate, ECDSA-only check). Build fixtures with
+  `validate_with_openssl` stays as a separate, ECDSA-only check).
+  Build fixtures with
   Task 5 for two services under one root. Each rejection asserts
   `CertValidationError`:
   - `test_valid_member_data_path` returns the earliest `not_after`.
@@ -551,6 +594,9 @@ git commit -m "Issue hybrid CA and data certificates"
   - `test_pathlen_violated`, `test_too_many_intermediates` (4).
   - `test_tls_leaf_as_data_leaf`, `test_data_leaf_as_tls_leaf`,
     `test_data_leaf_without_extensions`.
+  - `test_valid_tls_leaf`: a member TLS certificate validates under
+    `TLS_LEAF`; its intermediates' ML-DSA signatures are still checked,
+    and the leaf needs none.
   - `test_wrong_common_name`: member B's certificate validated as member
     A.
   - `test_other_service_members_ca`: a certificate with member A's
@@ -617,7 +663,17 @@ git commit -m "Validate hybrid certificate paths with profiles and identities"
     override
   - `NetworkRootCaSecret.check_pin(self) -> None`, called by `load`,
     `from_string` and `save` unless `new_root` is set and the certificate
-    was created in this process
+    was created in this process. After the fingerprint matches it runs
+    `CertValidator` with the `ROOT_CA` profile (both self-signatures,
+    `ca=True`, `keyCertSign`), so a pinned or overridden root that is not
+    hybrid is still rejected. On success it sets `validated = True`.
+  - New `NetworkRootCaSecret` attributes `new_root: bool` and
+    `created_here: bool`, added to its own `__slots__` (today
+    `['network']`) and set in `__init__`
+  - Override for tools: environment variable `BYODA_ROOT_CA_PINS`, a
+    comma-separated list of `<network>=<hex>`, read into
+    `config.root_ca_fingerprint_overrides` at startup by the tools and
+    servers
   - `tools/create_network.py --new-root`, which prints
     `root CA SHA-384 fingerprint: <hex>`
   - `Secret.validate(..., root_ca: CaSecret | None = None)`: when `None`,
@@ -636,13 +692,25 @@ git commit -m "Validate hybrid certificate paths with profiles and identities"
     contains the network name.
   - `test_create_network_requires_new_root_flag`: running the tool without
     `--new-root` against an empty directory exits non-zero.
+  - `test_pinned_classical_root_rejected`: an EC-only root whose
+    fingerprint is set as an override raises `CertValidationError`.
+  - `test_env_override`: `BYODA_ROOT_CA_PINS` with two networks fills
+    `config.root_ca_fingerprint_overrides`.
 - [ ] **Step 2: Run to see them fail**
 
 Run: `uv run python -m unittest tests.unit.root_pin_test -v`
 Expected: FAIL
 
-- [ ] **Step 3: Implement**, then set the override for the test network
-  in `tests/lib/setup.py` from the root it creates.
+- [ ] **Step 3: Implement, then replace the classical test fixtures.**
+  `tests/lib/setup.py` `setup_network` copies the classical
+  `tests/collateral/network-byoda.net-root-ca-cert.pem` today. Make it
+  create a fresh hybrid root and network secrets in the test root
+  directory with the Task 5 code, and set the override from that root.
+  Find every other test that loads a classical certificate fixture with
+  `grep -rln "collateral/.*\.pem\|collateral/local" tests` (for example
+  `tests/collateral/local/azure-pod-*.pem`), regenerate those fixtures as
+  hybrid, or build them in the test, and list each one in the commit
+  message.
 - [ ] **Step 4: Run to see them pass, plus the suites that create
   networks**
 
@@ -728,6 +796,16 @@ git commit -m "Cache validated certificates by identity"
   `byoda/servers/service_server.py` (line 237),
   `byoda/servers/app_server.py` (line 151); the places that load a
   process's own secrets with private keys
+- Modify: further certificate entry points: `Member.register`
+  (`byoda/datamodel/member.py` line 716, parses the CSR endpoint
+  response), `Member.load_service_cacert` (line 804, parses the
+  downloaded service CA chain), `dirserver/routers/service.py` line 451
+  (certificate-only load in `patch_service`),
+  `byoda/secrets/member_secret.py` (`download`, lines 194 to 219),
+  `byoda/secrets/app_data_secret.py` (`download`, line 139); the
+  creation paths `Account.create_secrets` (`account.py` lines 119 to
+  129), `Member`, `Service` and `Network` `_create_secret`,
+  `tests/lib/setup.py` line 210, and the tools
 - Modify: `byoda/secrets/secret.py` (`download`),
   `byoda/secrets/data_secret.py` (`download`),
   `byoda/secrets/member_data_secret.py` (`download`),
@@ -748,9 +826,28 @@ git commit -m "Cache validated certificates by identity"
 **Interfaces:**
 - Consumes: `Secret.validate`, `ExpectedIdentity`, `CertProfile`,
   `config.validated_certs`.
-- Produces: every `download` gains a required `expected:
-  ExpectedIdentity` parameter. Chain-returning endpoints return leaf plus
-  intermediates, without the root, in the existing response fields.
+- Produces:
+  - `Secret.expected_identity(self) -> ExpectedIdentity`, built from the
+    values the secret was constructed with (its IDs and network), never
+    from the certificate
+  - `Secret.profile: ClassVar[CertProfile]` on each secret class
+  - `Secret.validate_cached(self, expected: ExpectedIdentity | None =
+    None) -> None`: looks the certificate up in `config.validated_certs`
+    (key: fingerprint, `self.profile`, `expected or
+    self.expected_identity()`); on a hit sets `validated = True` without
+    path validation; on a miss calls `validate`, then `put`. Every entry
+    point calls this, not `validate` directly.
+  - The `download` methods keep their current signatures (several are
+    static and differ per class). Each validates after parsing, with the
+    identity the caller asked for: `MemberDataSecret.download` and
+    `MemberSecret.download` from their `member_id`, `service_id` and
+    `network` arguments, `AppDataSecret.download` from the identity of
+    the cache entry it fills, `Secret.download` callers from the class
+    they construct. Existing `Secret.download` tests
+    (`secret_test.py` lines 581 to 645, 868, 901, 1022, 1133 and 1258)
+    are updated to validate after download.
+  - Chain-returning endpoints return leaf plus intermediates, without the
+    root, in the existing response fields.
 
 - [ ] **Step 1: Write the failing tests.** For each entry point, a
   `subTest` that feeds a valid hybrid data certificate of another member
@@ -771,7 +868,17 @@ git commit -m "Cache validated certificates by identity"
     `CertValidationError`; fed the right one, leaves the secret
     validated.
   - `test_requestauth_uses_tls_profile`: `_verify_pod_client_certchain`
-    rejects a data certificate presented as a TLS client certificate.
+    rejects a data certificate presented as a TLS client certificate,
+    and accepts a valid member TLS certificate.
+  - `test_cache_hit_skips_path_validation`: a second `validate_cached`
+    for the same identity does not call `CertValidator.validate` (patch
+    it to count calls) and still sets `validated`.
+  - `test_new_secrets_are_validated`: after `Account.create_secrets` and
+    the member and service creation paths, every data secret has
+    `validated == True` and `create_shared_key` succeeds.
+  - `test_register_and_service_cacert_validate`: `Member.register` and
+    `Member.load_service_cacert` fed another identity's certificate
+    raise `CertValidationError`.
 - [ ] **Step 2: Run to see them fail**
 
 Run: `uv run python -m unittest tests.unit.cert_entry_points_test -v`
@@ -779,7 +886,9 @@ Expected: FAIL
 
 - [ ] **Step 3: Implement.** At each entry point, build the
   `ExpectedIdentity` from the values the caller asked for (never from the
-  certificate), call `validate`, then cache. Validate a process's own secrets
+  certificate) and call `validate_cached`. After a secret is created and
+  signed (`from_signed_cert`, `create_selfsigned_cert`), call
+  `validate_cached()` on it. Validate a process's own secrets
   right after loading them, with the identity from the process's
   configuration. Search for further entry points with
   `grep -rn "from_string(\|\.download(\|\.load(" byoda svcserver
@@ -811,8 +920,9 @@ git commit -m "Validate data certificates at every entry point"
 
 **Files:**
 - Modify: `svcserver/routers/member.py` (around line 106),
-  `svcserver/routers/app.py` (around lines 97 to 151),
-  `dirserver/routers/account.py`, `dirserver/routers/service.py`
+  `svcserver/routers/app.py` (around lines 97 to 151). The directory
+  account and service endpoints already check identity and are not
+  changed.
 - Test: `tests/unit/csr_identity_test.py`
 
 **Interfaces:**
@@ -826,8 +936,11 @@ git commit -m "Validate data certificates at every entry point"
   - `test_member_csr_same_identity`: signed.
   - `test_app_data_csr_authenticated`: an authenticated app data renewal
     for the same app ID is signed; for another app ID, 403.
-  - `test_account_csr_other_account` and `test_service_csr_other_service`
-    on the directory endpoints: 403.
+  - Regression tests that already pass, since the directory endpoints
+    compare identities today: `test_account_csr_other_account` (401, as
+    `dirserver/routers/account.py` lines 124 to 134 return) and
+    `test_service_csr_other_service` (403, `dirserver/routers/service.py`
+    lines 229 to 241). The member and app tests above must fail first.
 - [ ] **Step 2: Run to see them fail**
 
 Run: `uv run python -m unittest tests.unit.csr_identity_test -v`
@@ -843,7 +956,7 @@ Expected: PASS
 - [ ] **Step 5: Commit**
 
 ```bash
-git add svcserver dirserver tests/unit/csr_identity_test.py
+git add svcserver tests/unit/csr_identity_test.py
 git commit -m "Check caller identity on CSR endpoints"
 ```
 
@@ -868,9 +981,18 @@ git commit -m "Check caller identity on CSR endpoints"
     signature: HybridSignature, purpose: SignaturePurpose) -> None`,
     raises `UnvalidatedSecretError` when `validated` is false, and
     `InvalidSignature`
-  - `MessageSignature.as_dict() -> dict` with exactly the keys
-    `format_version` (3), `hash_algorithm`, `signature`, `pq_algorithm`
-    (`'ML-DSA-65'`), `pq_signature`; `from_dict` rejects anything else
+  - `MessageSignature`: add `format_version`, `pq_algorithm` and
+    `pq_signature` (Base64 ML-DSA) to `__slots__`;
+    `sign_message(self, message: str) -> HybridSignature` and
+    `verify_message(self, message: str, data_secret: DataSecret | None
+    = None) -> None` use `SignaturePurpose.DATA_CONTRACT`
+  - `MessageSignature.as_dict() -> dict` with today's `timestamp` and
+    `certificate` plus `format_version` (3), `hash_algorithm`,
+    `signature`, `pq_algorithm` (`'ML-DSA-65'`), `pq_signature`.
+    `from_dict` raises `ValueError` when `format_version` is not 3, when
+    `pq_algorithm` is not `'ML-DSA-65'`, or when `signature` or
+    `pq_signature` is missing; unknown extra keys are ignored.
+    `Schema.verify_signature` passes on those errors as `ValueError`.
 
 - [ ] **Step 1: Write the failing tests:**
   - `test_contract_round_trip`: sign a schema with service then network
@@ -879,6 +1001,13 @@ git commit -m "Check caller identity on CSR endpoints"
   - `test_contract_missing_pq_signature`,
     `test_contract_format_version_1`: `ValueError`.
   - `test_unvalidated_secret_cannot_verify`.
+  - `test_extra_keys_ignored`.
+  - Migrate the existing tests to the new signatures:
+    `secret_test.py` lines 813 to 822 (the `hash_algorithm` parameter),
+    `apiproxy_test.py` lines 152 to 173 (`MessageSignature.sign_message`
+    and `sign_message`/`verify_message_signature` with version 1), and
+    the signature dicts in `tests/collateral/dummy-service-schema.json`
+    (regenerate them with the new code).
 - [ ] **Step 2: Run to see them fail**
 
 Run: `uv run python -m unittest tests.unit.message_signature_test -v`
@@ -915,6 +1044,15 @@ git commit -m "Sign data contracts with hybrid signatures"
 - Produces: claims with `signature` (ECDSA, Base64), `pq_signature`
   (ML-DSA, Base64), `signature_format_version` 3; the claim objects in
   both collateral schemas list `pq_signature` as a required string.
+  - `Claim`: add `pq_signature` to `__slots__` and `__init__`;
+    `create_signature` signs with `SignaturePurpose.CLAIM` and stores
+    `signature` and `pq_signature` from the `HybridSignature`;
+    `verify_signature` rebuilds the `HybridSignature` from both.
+  - `CLAIM_FORMAT_VERSION`: add index 3 (indexes 0 to 2 stay `None` or
+    unused; index 1 is removed from use) with the same
+    `additional_claim_fields` as index 1.
+  - `byoda/models/data_api_models.py` `Claim` (lines 383 to 401): add
+    `pq_signature: str`, and make `signature_format_version: int`.
 
 - [ ] **Step 1: Write the failing tests:**
   - `test_v3_bytes_are_canonical_json`: `_get_bytes(data, 3)` equals
@@ -976,8 +1114,15 @@ git commit -m "Sign claims with format version 3 hybrid signatures"
     `encrypt_file(self, file_in: str, file_out: str, context: str) ->
     None`, `decrypt_file(self, file_in: str, file_out: str, context: str)
     -> None` (decrypts to `file_out + '.tmp'` and renames on success)
-  - Contexts used by callers: `sqlite-backup:<database name>`,
-    `postgres-backup:<database name>`, `document:<document name>`
+  - Contexts used by callers: `sqlite-backup:<file name>` (the base name
+    of the database file being backed up, so `account.db` and each member
+    database get their own), `postgres-backup:<database name>`, and
+    `document:<logical name>`
+  - `DocumentStore.read(self, filepath: str, data_secret: DataSecret,
+    context: str)` and `write(self, filepath: str, data: dict,
+    data_secret: DataSecret, context: str)`: the caller passes the
+    logical name; the file path is never the context. They have no
+    callers outside `byoda/datastore/document_store.py` today.
 
 - [ ] **Step 1: Write the failing tests** (formats exactly as in the
   spec's Encryption at rest section):
@@ -1000,6 +1145,12 @@ git commit -m "Sign claims with format version 3 hybrid signatures"
     `Fernet(Fernet.generate_key()).encrypt(b'x')` raises `DecryptionError`
     with "unsupported format" in the message, from both `decrypt` and
     `decrypt_file`.
+  - `test_document_store_context`: a document written with context
+    `document:a` does not read back with `document:b`.
+  - Migrate the encryption tests in `secret_test.py` (lines 678 to 805:
+    Fernet, `block_size` and `InvalidToken`; lines 1887 to 1920: the old
+    `encrypt_file` signature) to the new API with contexts, or remove
+    those covered by `encryption_test.py`.
   - `test_legacy_encrypted_file_rejected` (Review Focus 2): a committed
     fixture `tests/collateral/pq/legacy-fernet-file.bin`, written by
     today's `DataSecret.encrypt_file` (`u32le` length, then a Fernet
@@ -1022,7 +1173,7 @@ Expected: PASS
 - [ ] **Step 5: Commit**
 
 ```bash
-git add byoda tests/unit/encryption_test.py tests/collateral/pq/legacy-fernet-file.bin tests/collateral/pq/README.md
+git add byoda tests/unit/encryption_test.py tests/unit/secret_test.py tests/collateral/pq/legacy-fernet-file.bin tests/collateral/pq/README.md
 git commit -m "Encrypt at rest with AES-256-GCM and per-file keys"
 ```
 
@@ -1035,7 +1186,8 @@ git commit -m "Encrypt at rest with AES-256-GCM and per-file keys"
   `byoda/secrets/data_secret.py` (`create_shared_key`,
   `load_shared_key`, `_protect_shared_key`, `_unprotect_shared_key`;
   remove `_derive_wrapping_key`'s old algorithm), `tests/unit/secret_test.py`
-  (remove the test that wraps for another secret, around lines 702 to 725)
+  (remove the tests that call `create_shared_key(target_secret)`,
+  including the one around lines 702 to 725)
 - Create: `tests/collateral/pq/keywrap-vector.json`
 - Test: `tests/unit/keywrap_test.py`
 
@@ -1051,9 +1203,16 @@ git commit -m "Encrypt at rest with AES-256-GCM and per-file keys"
 - [ ] **Step 1: Write the failing tests:**
   - `test_round_trip`.
   - `test_vector`: unwrapping the committed vector with its fixed keys
-    gives its data key. Generate the vector once in this task with fixed
-    keys and the encapsulation randomness pinned through a test-only hook.
-    Record the generation method in the JSON.
+    gives its data key. `cryptography` 49 has no way to fix ML-KEM
+    encapsulation randomness, so generate the vector once: fixed keys
+    (ML-KEM from `MLKEM768PrivateKey.from_seed_bytes`, EC from a fixed
+    scalar), one `wrap_data_key` call, and the resulting envelope bytes
+    stored as they are. Record the method in the JSON. The test only
+    unwraps.
+  - `test_load_checks_mlkem_key`: `load(with_private_key=True)` followed
+    by `load_shared_key` with an ML-KEM key that does not match the
+    envelope's `kem_public_key_sha256` raises `KeyBundleError` naming the
+    secret, before any unwrap is attempted.
   - `test_tamper_each_field`: each Base64 field of the envelope with one
     byte flipped raises `DecryptionError`, via `subTest`.
   - `test_old_algorithm_rejected`: an envelope with
@@ -1104,11 +1263,24 @@ git commit -m "Wrap data keys with ECDH P-256 and ML-KEM-768"
 
 **Interfaces:**
 - Consumes: Task 11 `sign_message` and `verify_message_signature` with
-  `SignaturePurpose.DATA_PROXY_REQUEST`; Task 9 `MemberDataSecret.download`
-  with `ExpectedIdentity`.
+  `SignaturePurpose.DATA_PROXY_REQUEST`; Task 9 `MemberDataSecret.download`,
+  which validates against the member it was asked for.
 - Produces: `QueryModel.origin_pq_signature: str | None`,
   `UpdatesModel.origin_pq_signature: str | None`;
   `DataProxy.create_signature(...) -> HybridSignature`; version 3 only.
+  - Validation rule (a model validator on `QueryModel` and
+    `UpdatesModel`): `origin_signature`, `origin_pq_signature` and
+    `signature_format_version` are either all absent (an unsigned query;
+    `QueryModel()` stays valid, as the template's fallback needs) or all
+    present with version 3.
+  - `DataProxy.verify_signature(..., origin_signature: str,
+    origin_pq_signature: str, ...)` and `MemberData.get(...,
+    origin_signature: Base64Str, origin_pq_signature: Base64Str, ...)`,
+    the new parameter right after `origin_signature`.
+  - `_get_data_from_pods_recursively` sets `origin_signature =
+    sig.ecdsa_b64()` and `origin_pq_signature = sig.mldsa_b64()` from the
+    `HybridSignature` (Task 2 names), and the template passes
+    `query.origin_pq_signature` after `query.origin_signature`.
 
 - [ ] **Step 1: Write the failing tests:**
   - `test_v3_plaintext`: equals `orjson.dumps({...},
@@ -1116,8 +1288,11 @@ git commit -m "Wrap data keys with ECDH P-256 and ML-KEM-768"
     plain and nested logical filters.
   - `test_round_trip`: `create_signature` then `verify_signature` with the
     origin member's validated data secret.
-  - `test_versions_rejected`: none, 1 and 2 raise, both in the Pydantic
-    validator and in `verify_signature`.
+  - `test_versions_rejected`: 1 and 2 raise, and a missing version with
+    signatures present raises, both in the Pydantic validator and in
+    `verify_signature`.
+  - `test_unsigned_query_valid`: `QueryModel()` and a query with no
+    signatures and no version are valid.
   - `test_missing_pq_signature_rejected`.
   - `test_memberdata_uses_v3`: `_get_data_from_pods_recursively` builds a
     `QueryModel` with version 3 for both plain and logical filters.
@@ -1165,7 +1340,7 @@ git commit -m "Sign data-proxy requests with format version 3"
   `subprocess` against a temporary directory:
   - `create_network.py --new-root` creates a hybrid root, prints the
     fingerprint line, and a second run without the flag reuses it under
-    the printed pin (passed as an override).
+    the printed pin, passed in `BYODA_ROOT_CA_PINS` (Task 7).
   - `create_service_secrets.py` creates hybrid service CA and data
     secrets that validate under the root.
   - `create_csr.py` writes one key file with one PEM block for a TLS CSR,
@@ -1205,7 +1380,8 @@ commit with the fingerprint printed by `create_network.py --new-root`.
   `svcserver/files/service.conf`, `svcserver/files/api.conf`,
   `docs/files/angie.conf` (remove line 37), `docs/files/angie-service.conf`,
   `docs/files/dirserver-angie-virtualserver.conf`,
-  `docs/infrastructure/directoryserver.md`
+  `docs/files/angie-logging.conf` (the `json_combined` format that
+  `docs/files/angie.conf` includes), `docs/infrastructure/directoryserver.md`
 - Test: `tests/unit/angie_tls_config_test.py`
 
 **Interfaces:**
@@ -1224,7 +1400,11 @@ commit with the fingerprint printed by `create_network.py --new-root`.
     `ssl_ecdh_curve X25519MLKEM768:X25519:secp384r1;`;
   - no `ssl_ecdh_curve` at `http` level; no `secp384r1`-only setting;
   - every `ssl_verify_depth` and `proxy_ssl_verify_depth` is 3;
-  - every `log_format` contains `$ssl_curve`.
+  - every `log_format` contains `$ssl_curve`, including the one in
+    `docs/files/angie-logging.conf`;
+  - every `proxy_pass` to an `https` upstream, in `svcserver/files/api.conf`
+    and the configuration in `docs/infrastructure/directoryserver.md`,
+    has the spec's `proxy_ssl_conf_command Groups` directive.
 - [ ] **Step 2: Run to see it fail**
 
 Run: `uv run python -m unittest tests.unit.angie_tls_config_test -v`

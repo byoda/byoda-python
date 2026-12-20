@@ -501,7 +501,8 @@ On the wire, the two signatures always travel as two separate Base64
 fields. Each format below names them.
 
 **Data contracts.** `message` is the schema string, as today.
-`MessageSignature.as_dict` returns:
+`MessageSignature.as_dict` returns today's `timestamp` and `certificate`
+keys (informational, unchanged) plus:
 
 ```json
 {
@@ -515,7 +516,8 @@ fields. Each format below names them.
 
 `MessageSignature.from_dict` (`byoda/util/message_signature.py`) and
 `Schema.verify_signature` (`byoda/datamodel/schema.py`) reject a dict
-without `format_version` 3 or without either signature.
+without `format_version` 3 or without either signature. Unknown extra keys
+are ignored.
 
 **Claims.** Version 1 concatenates field values without separators
 (`Claim._get_bytes`, `byoda/datamodel/claim.py`, around lines 423 to 460),
