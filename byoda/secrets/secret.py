@@ -1168,13 +1168,30 @@ class Secret:
         private_key_bytes: bytes = self.private_key_as_bytes(password)
         return private_key_bytes.decode('utf-8')
 
-    def certchain_as_pem(self) -> str:
+    def certchain_as_pem(
+        self, exclude_root: x509.Certificate | None = None
+    ) -> str:
         '''
+        :param exclude_root: optional root certificate to leave out of the
+        returned chain
         :returns: the certchain as a str
         '''
 
-        data = bytes()
+        root_der: bytes | None = None
+        if exclude_root is not None:
+            root_der = exclude_root.public_bytes(serialization.Encoding.DER)
+        certs: list[x509.Certificate] = []
         for cert in [self.cert] + self.cert_chain:
+            if root_der is not None:
+                cert_der: bytes = cert.public_bytes(
+                    serialization.Encoding.DER
+                )
+                if cert_der == root_der:
+                    continue
+            certs.append(cert)
+
+        data = bytes()
+        for cert in certs:
             cert_info: str = (
                 f'# Issuer {cert.issuer}\n'
                 f'# Subject {cert.subject}\n'

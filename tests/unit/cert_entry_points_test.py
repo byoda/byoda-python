@@ -16,11 +16,15 @@ import unittest
 from types import SimpleNamespace
 from uuid import UUID
 from uuid import uuid4
+from urllib.parse import quote
 from unittest.mock import AsyncMock
 from unittest.mock import patch
 
+from fastapi import HTTPException
+
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives import serialization
 
 from byoda import config
 from byoda.datamodel.account import Account
@@ -28,12 +32,18 @@ from byoda.datamodel.member import Member
 from byoda.datamodel.network import Network
 from byoda.datamodel.service import Service
 from byoda.datatypes import CloudType
+from byoda.datatypes import IdType
 from byoda.datatypes import ServerRole
+from byoda.datatypes import ServerType
+from byoda.models import CertChainRequestModel
 from byoda.requestauth.jwt import JWT
 from byoda.requestauth.requestauth import RequestAuth
+from byoda.secrets.account_data_secret import AccountDataSecret
 from byoda.secrets.app_data_secret import AppDataSecret
+from byoda.secrets.cert_validator import CertProfile
 from byoda.secrets.cert_validator import CertValidationError
 from byoda.secrets.cert_validator import CertValidator
+from byoda.secrets.cert_validator import ExpectedIdentity
 from byoda.secrets.member_data_secret import MemberDataSecret
 from byoda.secrets.member_secret import MemberSecret
 from byoda.secrets.network_data_secret import NetworkDataSecret
@@ -545,6 +555,270 @@ class TestCertEntryPoints(unittest.IsolatedAsyncioTestCase):
         ):
             await member3.load_service_cacert()
         self.assertTrue(member3.service_ca_certchain.validated)
+
+    async def _issue_member_tls(
+        self, member_id: UUID
+    ) -> MemberSecret:
+        secret: MemberSecret = MemberSecret(
+            member_id, self.service.service_id,
+            paths=self.network.paths, network_name=NETWORK,
+        )
+        csr: x509.CertificateSigningRequest = await secret.create_csr()
+        secret.from_signed_cert(self.service.members_ca.sign_csr(csr))
+        return secret
+
+    def _parse_chain(self, pem: str | bytes) -> list[x509.Certificate]:
+        if isinstance(pem, str):
+            pem = pem.encode('utf-8')
+        return x509.load_pem_x509_certificates(pem)
+
+    def _validate_chain(
+        self, certs: list[x509.Certificate], expected: ExpectedIdentity
+    ) -> None:
+        validator = CertValidator(self.network.root_ca.cert)
+        validator.validate(
+            certs[0], certs[1:], CertProfile.DATA_LEAF, expected
+        )
+
+    async def test_put_member_data_cert_other_member(self) -> None:
+        from dirserver.routers import service as service_router
+        from svcserver.routers import member as member_router
+
+        other: MemberDataSecret = await self._issue_member_data()
+        other_pem: str = other.certchain_as_pem()
+        request = SimpleNamespace(
+            client=SimpleNamespace(host='127.0.0.1')
+        )
+
+        # svcserver PUT member: member A uploads member B's data cert
+        with self.subTest(endpoint='svcserver.put_member'):
+            member_a_id: UUID = uuid4()
+            auth = SimpleNamespace(
+                authenticate=AsyncMock(),
+                member_id=member_a_id,
+                service_id=self.service.service_id,
+                remote_addr='127.0.0.1',
+            )
+            config.server.service = self.service
+            config.server.member_db = SimpleNamespace(
+                add_meta=AsyncMock()
+            )
+            self.service.paths.service_id = self.service.service_id
+            config.validated_certs.clear()
+            with self.assertRaises(HTTPException) as exc:
+                await member_router.put_member(
+                    request, 1,
+                    CertChainRequestModel(certchain=other_pem), auth,
+                )
+            self.assertEqual(exc.exception.status_code, 403)
+            self.assertEqual(len(config.validated_certs), 0)
+            member_paths = self.service.paths
+            member_cert_file: str = member_paths.get(
+                Paths.SERVICE_MEMBER_DATACERT_FILE,
+                member_id=member_a_id,
+            )
+            driver = self.network.paths.storage_driver
+            self.assertFalse(await driver.exists(member_cert_file))
+
+        # dirserver PUT service: service uploads another identity's cert
+        with self.subTest(endpoint='dirserver.put_service'):
+            auth = SimpleNamespace(
+                authenticate=AsyncMock(),
+                service_id=self.service.service_id,
+                remote_addr='127.0.0.1',
+            )
+            self.network.services[self.service.service_id] = self.service
+            config.server.network = self.network
+            config.server.network.dnsdb = SimpleNamespace(
+                create_update=AsyncMock(),
+            )
+            config.validated_certs.clear()
+            original_secret = self.service.data_secret
+            with self.assertRaises(HTTPException) as exc:
+                await service_router.put_service(
+                    request, self.service.service_id,
+                    CertChainRequestModel(certchain=other_pem), auth,
+                )
+            self.assertEqual(exc.exception.status_code, 403)
+            self.assertEqual(len(config.validated_certs), 0)
+            self.assertIs(self.service.data_secret, original_secret)
+            self.assertEqual(
+                self.service.data_secret.certchain_as_pem(),
+                original_secret.certchain_as_pem(),
+            )
+
+    async def test_chain_endpoints_return_intermediates(self) -> None:
+        from dirserver.routers import account as account_router
+        from dirserver.routers import service as service_router
+        from svcserver.routers import member as member_router
+
+        request = SimpleNamespace(
+            client=SimpleNamespace(host='127.0.0.1')
+        )
+        network_expected = ExpectedIdentity(
+            id_type=IdType.NETWORK_DATA, network=NETWORK
+        )
+
+        # dirserver POST service returns network data cert chain
+        with self.subTest(endpoint='dirserver.post_service'):
+            new_service_id: int = 87654321
+            service_ca: ServiceCaSecret = ServiceCaSecret(
+                new_service_id, self.network
+            )
+            csr: x509.CertificateSigningRequest = await service_ca.create_csr()
+            dnsdb = SimpleNamespace(
+                lookup_fqdn=AsyncMock(side_effect=KeyError),
+                create_update=AsyncMock(),
+            )
+            self.network.dnsdb = dnsdb
+            config.server.network = self.network
+            auth = SimpleNamespace(
+                is_authenticated=False, remote_addr='127.0.0.1'
+            )
+            response = await service_router.post_service(
+                request,
+                SimpleNamespace(
+                    csr=csr.public_bytes(
+                        serialization.Encoding.PEM
+                    ).decode('utf-8')
+                ),
+                auth,
+            )
+            data_certs = self._parse_chain(
+                response['network_data_cert_chain']
+            )
+            self.assertEqual(len(data_certs), 1)
+            self._validate_chain(data_certs, network_expected)
+
+        # dirserver POST account returns account data and network data
+        with self.subTest(endpoint='dirserver.post_account'):
+            account_id: UUID = uuid4()
+            account_data = AccountDataSecret(
+                account_id=account_id, network=self.network
+            )
+            csr = await account_data.create_csr()
+            dnsdb = SimpleNamespace(
+                lookup_fqdn=AsyncMock(side_effect=KeyError),
+                create_update=AsyncMock(),
+            )
+            self.network.dnsdb = dnsdb
+            config.server.network = self.network
+            auth = SimpleNamespace(
+                authenticate=AsyncMock(),
+                is_authenticated=False,
+                remote_addr='127.0.0.1',
+            )
+            response = await account_router.post_account(
+                request,
+                SimpleNamespace(
+                    csr=csr.public_bytes(
+                        serialization.Encoding.PEM
+                    ).decode('utf-8')
+                ),
+                auth,
+            )
+            signed = self._parse_chain(
+                response['signed_cert'] + response['cert_chain']
+            )
+            self.assertEqual(len(signed), 2)
+            self._validate_chain(signed, ExpectedIdentity(
+                id_type=IdType.ACCOUNT_DATA, network=NETWORK,
+                entity_id=account_id,
+            ))
+            data_certs = self._parse_chain(
+                response['network_data_cert_chain']
+            )
+            self.assertEqual(len(data_certs), 1)
+            self._validate_chain(data_certs, network_expected)
+
+        # svcserver POST member returns member data and service data
+        with self.subTest(endpoint='svcserver.post_member'):
+            member_id: UUID = uuid4()
+            member_data = MemberDataSecret(
+                member_id, self.service.service_id
+            )
+            csr = await member_data.create_csr()
+            config.server.network = self.network
+            config.server.service = self.service
+            config.server.member_db = SimpleNamespace(
+                add_meta=AsyncMock()
+            )
+            config.server.dns_resolver = SimpleNamespace(
+                resolve=lambda name: []
+            )
+            auth = SimpleNamespace(
+                authenticate=AsyncMock(),
+                is_authenticated=False,
+                remote_addr='127.0.0.1',
+            )
+            response = await member_router.post_member(
+                request,
+                SimpleNamespace(
+                    csr=csr.public_bytes(
+                        serialization.Encoding.PEM
+                    ).decode('utf-8')
+                ),
+                auth,
+            )
+            member_chain = self._parse_chain(
+                response['signed_cert'] + response['cert_chain']
+            )
+            self.assertEqual(len(member_chain), 4)
+            self._validate_chain(member_chain, ExpectedIdentity(
+                id_type=IdType.MEMBER_DATA, network=NETWORK,
+                entity_id=member_id,
+                service_id=self.service.service_id,
+            ))
+            service_data_chain = self._parse_chain(
+                response['service_data_cert_chain']
+            )
+            self.assertEqual(len(service_data_chain), 3)
+            self._validate_chain(service_data_chain, ExpectedIdentity(
+                id_type=IdType.SERVICE_DATA, network=NETWORK,
+                service_id=self.service.service_id,
+            ))
+
+    async def test_requestauth_uses_tls_profile(self) -> None:
+        member_id: UUID = uuid4()
+        member_tls: MemberSecret = await self._issue_member_tls(member_id)
+        member_data: MemberDataSecret = await self._issue_member_data(
+            member_id
+        )
+        intermediates: list[x509.Certificate] = [
+            self.service.members_ca.cert,
+            *self.service.members_ca.cert_chain,
+        ]
+        config.server.server_type = ServerType.POD
+
+        def make_auth(
+            cert: MemberSecret | MemberDataSecret,
+            id_type: IdType,
+        ) -> RequestAuth:
+            auth: RequestAuth = RequestAuth('127.0.0.1', HttpMethod.GET)
+            auth.client_cert = quote(
+                cert.cert_as_pem().decode('utf-8'), safe=''
+            )
+            auth.client_cn = cert.common_name
+            auth.issuing_ca_cn = self.service.members_ca.common_name
+            auth.id_type = id_type
+            auth.id = member_id
+            auth.member_id = member_id
+            auth.service_id = self.service.service_id
+            return auth
+
+        auth_tls: RequestAuth = make_auth(member_tls, IdType.MEMBER)
+        auth_tls._verify_pod_client_certchain(
+            intermediates, 'member'
+        )
+
+        auth_data: RequestAuth = make_auth(
+            member_data, IdType.MEMBER_DATA
+        )
+        with self.assertRaises(HTTPException) as exc:
+            auth_data._verify_pod_client_certchain(
+                intermediates, 'member'
+            )
+        self.assertEqual(exc.exception.status_code, 403)
 
 
 if __name__ == '__main__':

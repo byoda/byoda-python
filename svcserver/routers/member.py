@@ -33,7 +33,10 @@ from byoda.datastore.certstore import CertStore
 from byoda.datastore.memberdb import MemberDb
 
 from byoda.secrets.certchain import CertChain
+from byoda.secrets.cert_validator import CertValidationError
+from byoda.secrets.cert_validator import ExpectedIdentity
 from byoda.secrets.secret import Secret
+from byoda.secrets.member_data_secret import MemberDataSecret
 from byoda.secrets.membersca_secret import MembersCaSecret
 
 from byoda.models import CertChainRequestModel
@@ -159,7 +162,12 @@ async def post_member(request: Request, csr: CertSigningRequestModel,
     signed_cert: str = certchain.cert_as_string()
     cert_chain: str = certchain.cert_chain_as_string()
 
-    service_data_cert_chain: bytes = service.data_secret.cert_as_pem()
+    root_cert: x509.Certificate | None = getattr(
+        getattr(network, 'root_ca', None), 'cert', None
+    )
+    service_data_cert_chain: str = service.data_secret.certchain_as_pem(
+        exclude_root=root_cert
+    )
 
     _LOGGER.info(f'Signed certificate with commonname {common_name}')
 
@@ -204,18 +212,32 @@ async def put_member(request: Request, schema_version: int,
 
     paths: Paths = copy(service.paths)
 
-    member_data_secret = Secret(
-        cert_file=paths.get(
-            Paths.SERVICE_MEMBER_DATACERT_FILE, member_id=auth.member_id
-        ),
-        key_file=paths.get(
-            Paths.MEMBER_DATA_KEY_FILE, service_id=auth.member_id
-        ),
-        storage_driver=network.paths.storage_driver
+    member_data_secret: MemberDataSecret = MemberDataSecret(
+        auth.member_id, service.service_id
     )
+    member_data_secret.cert_file = paths.get(
+        Paths.SERVICE_MEMBER_DATACERT_FILE, member_id=auth.member_id
+    )
+    member_data_secret.private_key_file = paths.get(
+        Paths.MEMBER_DATA_KEY_FILE, service_id=auth.member_id
+    )
+    member_data_secret.storage_driver = network.paths.storage_driver
     # from_string() concats the cert and the certchain together
     # so we can use it here with just providing the certchain parameter
-    member_data_secret.from_string(certchain.certchain)
+    try:
+        member_data_secret.from_string(certchain.certchain)
+        expected: ExpectedIdentity = ExpectedIdentity(
+            id_type=IdType.MEMBER_DATA,
+            network=network.name,
+            entity_id=auth.member_id,
+            service_id=service.service_id,
+        )
+        member_data_secret.validate_cached(expected=expected)
+    except CertValidationError as exc:
+        raise HTTPException(
+            status_code=403,
+            detail=f'Invalid member data certificate: {exc}',
+        ) from exc
 
     await member_data_secret.save(overwrite=True)
 

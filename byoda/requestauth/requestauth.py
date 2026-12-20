@@ -17,9 +17,6 @@ from ipaddress import ip_address as IpAddress
 
 from cryptography import x509
 from cryptography.x509.oid import NameOID
-from cryptography.x509.verification import Store
-from cryptography.x509.verification import PolicyBuilder
-from cryptography.x509.verification import VerificationError
 from cryptography.hazmat.primitives import hashes
 
 from fastapi import HTTPException
@@ -38,7 +35,10 @@ from byoda.datatypes import EntityId
 from byoda.datatypes import ServerType
 
 from byoda.secrets.secret import Secret
+from byoda.secrets.cert_validator import CertProfile
 from byoda.secrets.cert_validator import CertValidationError
+from byoda.secrets.cert_validator import CertValidator
+from byoda.secrets.cert_validator import ExpectedIdentity
 from byoda.secrets.service_secret import ServiceSecret
 from byoda.secrets.membersca_secret import MembersCaSecret
 from byoda.secrets.appsca_secret import AppsCaSecret
@@ -586,18 +586,46 @@ class RequestAuth:
         )
 
         try:
-            verifier = (
-                PolicyBuilder()
-                .store(Store([root_cert]))
-                .max_chain_depth(5)
-                .build_client_verifier()
+            expected: ExpectedIdentity = self._expected_identity(network)
+            validator: CertValidator = CertValidator(root_cert)
+            validator.validate(
+                client_cert, chain, CertProfile.TLS_LEAF, expected
             )
-            verifier.verify(client_cert, chain)
-        except VerificationError as exc:
+        except CertValidationError as exc:
             raise HTTPException(
                 status_code=403,
                 detail=f'Invalid TLS client certificate chain: {exc}'
             ) from exc
+
+    def _expected_identity(self, network: Network) -> ExpectedIdentity:
+        '''
+        Builds the expected identity of the authenticated client from the
+        values parsed from the forwarded authentication headers
+        '''
+
+        id_type: IdType = self.id_type
+        entity_id: UUID | int | None = None
+        service_id: int | None = None
+        if self.service_id is not None:
+            service_id = int(self.service_id)
+
+        if id_type in (IdType.ACCOUNT, IdType.ACCOUNT_DATA):
+            entity_id = self.account_id or self.id
+        elif id_type in (IdType.MEMBER, IdType.MEMBER_DATA):
+            entity_id = self.member_id or self.id
+        elif id_type in (IdType.APP, IdType.APP_DATA):
+            entity_id = self.app_id or self.id
+        elif id_type != IdType.SERVICE:
+            raise CertValidationError(
+                f'Unsupported client certificate identity type: {id_type}'
+            )
+
+        return ExpectedIdentity(
+            id_type=id_type,
+            network=str(network.name),
+            entity_id=entity_id,
+            service_id=service_id,
+        )
 
     def _load_forwarded_client_cert(self) -> x509.Certificate:
         try:

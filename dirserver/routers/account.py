@@ -157,7 +157,12 @@ async def post_account(request: Request, csr: CertSigningRequestModel,
     signed_cert: str = certchain.cert_as_string()
     cert_chain: str = certchain.cert_chain_as_string()
 
-    network_data_cert_chain: bytes = network.data_secret.cert_as_pem()
+    root_cert: x509.Certificate | None = getattr(
+        getattr(network, 'root_ca', None), 'cert', None
+    )
+    network_data_cert_chain: str = network.data_secret.certchain_as_pem(
+        exclude_root=root_cert
+    )
 
     if not dns_exists:
         await dnsdb.create_update(
