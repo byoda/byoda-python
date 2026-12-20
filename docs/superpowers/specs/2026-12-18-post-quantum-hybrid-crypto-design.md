@@ -391,12 +391,14 @@ A certificate validated for one identity is never returned for another.
 
 ### CSRs and issuance
 
-A CSR for a hybrid certificate carries `subjectAltPublicKeyInfo` and
-`altSignatureAlgorithm` in its `extensionRequest` attribute, and an
-`altSignatureValue` made with the subject's ML-DSA key over the
-`CertificationRequestInfo` with `altSignatureValue` removed, encoded as for
-certificates and confirmed against Bouncy Castle with the same test
-vectors. This proves possession of the ML-DSA private key.
+A CSR for a hybrid certificate carries `subjectAltPublicKeyInfo`,
+`altSignatureAlgorithm` and `altSignatureValue` as three separate CSR
+attributes (not inside `extensionRequest`), each with the extension's OID
+as the attribute type, as Bouncy Castle's
+`PKCS10CertificationRequestBuilder` encodes them. `altSignatureValue` is
+made with the subject's ML-DSA key over the `CertificationRequestInfo`
+with the `altSignatureValue` attribute removed, and is confirmed against
+Bouncy Castle with the same test vectors. This proves possession of the ML-DSA private key.
 
 The CA selects the expected profile from the entity type in the CSR's
 common name, which `review_commonname` already parses (for example a

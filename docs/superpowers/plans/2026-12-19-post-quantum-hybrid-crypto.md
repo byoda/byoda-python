@@ -52,17 +52,23 @@ independent test vectors only.
    expect a clear error naming the secret and the missing key, not a
    traceback or a silent classical-only secret. Test in Task 4.
 2. A backup or document encrypted with Fernet before this change is
-   decrypted after it: expect a clear "unsupported format" error and no
-   partial output. Test in Task 13.
-3. A downloaded chain arrives in another order, includes the root, or
-   includes an unrelated extra certificate: expect it to validate when a
-   correct path exists, with extras ignored. Test in Task 6.
+   decrypted after it, either a single Fernet token or a file in today's
+   `encrypt_file` format (`u32le` length, then a Fernet token, repeated):
+   expect a clear "unsupported format" error and no partial output. Test
+   in Task 13.
+3. A downloaded chain arrives in another order, includes the root,
+   includes an unrelated extra certificate, or includes two candidate
+   issuers with the same subject name: expect it to validate when a
+   correct path exists, choosing the issuer by AKI and signature, with
+   extras ignored. Test in Task 6.
 4. A process starts for a network that has no compiled-in pin and no
    config override: expect startup to fail with an error naming the
    network, before any request is served. Test in Task 7.
-5. The validated-certificate cache under the scale budget: at about 6 KB
-   per hybrid data certificate, a large cache uses a lot of memory, so
-   the default bound must stay near 60 MB. Test in Task 8.
+5. The validated-certificate cache under the scale budget: each entry
+   holds a leaf of about 6 KB and a path of up to three intermediates.
+   Intermediates are stored once and shared between entries, so retained
+   memory at the default 10,000 entries stays under 100 MB, measured with
+   representative member-data paths. Test in Task 8.
 
 ---
 
@@ -119,11 +125,15 @@ it from the standard and Bouncy Castle before any certificate code exists.
   definition of `PreTbsCertificate` and of the `altSignatureValue`
   extension, and Bouncy Castle's `TBSCertificate`/`generatePreTBSCertificate`
   source. Record in `tools/pq-vectors/README.md`: whether `signature` is
-  omitted, the extension order Bouncy Castle uses, and the same for
-  `PreCertificationRequestInfo` (CSRs).
-- [ ] **Step 2: Correct the spec if needed.** If the finding differs from
-  the spec's ASN.1 block, update that block and its paragraph, and commit
-  the spec change separately.
+  omitted, the extension order Bouncy Castle uses, and for CSRs: where
+  the three alternative-key fields go (Bouncy Castle's
+  `PKCS10CertificationRequestBuilder` writes them as three separate
+  attributes, not inside `extensionRequest`), their order, and what the
+  alternative signature covers.
+- [ ] **Step 2: Correct the spec if needed.** If either finding (the
+  certificate or the CSR encoding) differs from the spec's Hybrid
+  certificates or CSRs sections, update them, and commit the spec change
+  separately.
 - [ ] **Step 3: Write `Vectors.java`.** Mode `generate <dir>`: create an
   ECDSA P-256 + ML-DSA-65 root, an intermediate CA and a data leaf with
   alternative signatures, and a CSR with an alternative signature, using
@@ -304,8 +314,12 @@ Expected: FAIL, `ModuleNotFoundError: byoda.secrets.altsig`
   (per Task 1's finding) the `signature` field, and DER-encodes the
   remaining fields as a SEQUENCE. Serial, validity and names in step 5 are
   identical to step 2, because the same builder is used. The CSR functions
-  follow the same pattern over `CertificationRequestInfo`, with the
-  extensions in the `extensionRequest` attribute.
+  follow the same pattern over `CertificationRequestInfo`, with the three
+  fields as separate CSR attributes, as Task 1 recorded (not in the
+  `extensionRequest` attribute). `cryptography`'s CSR builder can't add
+  arbitrary attributes with these OIDs, so build the
+  `CertificationRequestInfo` with `pyasn1-modules` `rfc2986` and sign it
+  directly with both keys.
 - [ ] **Step 5: Run to see them pass**
 
 Run: `uv run python -m unittest tests.unit.altsig_test -v`
@@ -353,7 +367,8 @@ git commit -m "Add X.509 alternative-signature certificates and CSRs"
     `DataSecret` and their subclasses; `KEM = True` on `DataSecret`.
   - `Secret` attributes (add to `__slots__`): `mldsa_private_key:
     MLDSA65PrivateKey | None`, `mlkem_private_key: MLKEM768PrivateKey |
-    None`, `validated: bool` (Task 6 sets it)
+    None`, `validated: bool` (only `Secret.validate`, Task 6, sets it to
+    true)
   - `Secret.mldsa_public_key() -> MLDSA65PublicKey`, from the private key
     if loaded, else `altsig.alt_public_key(self.cert)`
 
@@ -369,6 +384,10 @@ git commit -m "Add X.509 alternative-signature certificates and CSRs"
     with the ML-DSA key swapped for another key, `load` raises
     `KeyBundleError` for the mismatch with `subjectAltPublicKeyInfo`.
   - `test_cert_only_load_needs_no_key_file`.
+  - `test_matching_keys_do_not_validate`: a `DataSecret` loaded with
+    matching private keys has `validated == False`, for a current
+    certificate, an expired certificate and a certificate issued under an
+    unrelated root.
   - `test_tmp_private_key_is_ec_only`: the file from
     `save_tmp_private_key` contains exactly one PEM block and loads as an
     EC key.
@@ -385,8 +404,11 @@ Expected: FAIL, `ModuleNotFoundError: byoda.secrets.key_bundle`
   `KeyBundle.to_pem` in one storage write (local: temporary file and
   `os.replace`; cloud drivers: one object write). `save` writes the key
   file before the certificate. `load(with_private_key=True)` checks each
-  key against the certificate, and sets `validated = True` (own secret,
-  loaded with matching private keys). `NetworkRootCaSecret.save` calls
+  key against the certificate (key consistency only) and leaves
+  `validated` false: matching keys show possession, not that the
+  certificate is current, correctly issued or under the pinned root.
+  Trust comes only from `Secret.validate`; Task 9 validates own secrets
+  where they are loaded. `NetworkRootCaSecret.save` calls
   the same bundle writer.
 - [ ] **Step 4: Run to see them pass**
 
@@ -512,8 +534,13 @@ git commit -m "Issue hybrid CA and data certificates"
     `self.validated = True` on success. Task 7 makes `root_ca` optional,
     defaulting to the pinned root of the secret's network.
 
-- [ ] **Step 1: Write the failing tests.** Build fixtures with Task 5 for
-  two services under one root. Each rejection asserts
+- [ ] **Step 1: Write the failing tests, and migrate the old callers.**
+  Update the existing `validate(root_ca, with_openssl=...)` calls in
+  `tests/unit/secret_test.py` (lines 394 and 1668 to 1774) to the new
+  signature with the profile and expected identity of each secret, and
+  drop the `with_openssl` argument (the new signature has none;
+  `validate_with_openssl` stays as a separate, ECDSA-only check). Build fixtures with
+  Task 5 for two services under one root. Each rejection asserts
   `CertValidationError`:
   - `test_valid_member_data_path` returns the earliest `not_after`.
   - `test_ecdsa_invalid_mldsa_valid`, `test_mldsa_invalid_ecdsa_valid`.
@@ -532,6 +559,11 @@ git commit -m "Issue hybrid CA and data certificates"
   - `test_chain_order_and_extras` (Review Focus 3): the chain reversed,
     with the root included, and with an unrelated certificate appended,
     still validates.
+  - `test_competing_issuers_same_subject` (Review Focus 3): the chain
+    holds two intermediates with the same subject name, one with the
+    right key and one with another key (and its own SKI). The path is
+    built through the right one, in either order. With only the wrong
+    one present, validation fails.
   - `test_root_profile`: a root whose ML-DSA self-signature is tampered.
 - [ ] **Step 2: Run to see them fail**
 
@@ -548,12 +580,13 @@ Expected: FAIL
 - [ ] **Step 4: Run to see them pass**
 
 Run: `uv run python -m unittest tests.unit.cert_validator_test -v`
-Expected: PASS
+and `timeout -k 5 240 uv run python -m unittest tests.unit.secret_test -v`
+Expected: PASS, except the known `test_tls_negotiation` hang
 
 - [ ] **Step 5: Commit**
 
 ```bash
-git add byoda/secrets tests/unit/cert_validator_test.py
+git add byoda/secrets tests/unit/cert_validator_test.py tests/unit/secret_test.py
 git commit -m "Validate hybrid certificate paths with profiles and identities"
 ```
 
@@ -571,8 +604,11 @@ git commit -m "Validate hybrid certificate paths with profiles and identities"
 **Interfaces:**
 - Produces:
   - `ROOT_CA_FINGERPRINTS: dict[str, str]` in `networkrootca_secret.py`,
-    lower-case hex SHA-384; `byoda.net` gets a placeholder that Task 16
-    replaces
+    lower-case hex SHA-384. `byoda.net` gets the placeholder
+    `'UNSET'`, which matches no fingerprint: loading the byoda.net root
+    raises `RootCaPinError` saying the pin is unset, until the network
+    reset after this plan sets the real value (see Task 16). A test
+    asserts this.
   - `config.root_ca_fingerprint_overrides: dict[str, str] = {}`
   - `class RootCaPinError(ValueError)`
   - `NetworkRootCaSecret.__init__(..., new_root: bool = False)`
@@ -649,8 +685,13 @@ git commit -m "Pin the network root CA by SHA-384 fingerprint"
   - `test_expired_entry_removed`: with `now` after `not_after`, `get`
     returns `None` and the entry is gone.
   - `test_lru_eviction` with `max_entries=2`.
+  - `test_intermediates_shared`: two entries whose paths share an
+    intermediate hold the same `x509.Certificate` object for it.
   - `test_default_bound_memory` (Review Focus 5): `max_entries` defaults
-    to 10,000, which at about 6 KB per hybrid certificate is about 60 MB.
+    to 10,000. Fill a cache with 10,000 distinct member-data leaves under
+    one service (leaf plus service members CA and service CA, as built by
+    Task 5) and assert, with `tracemalloc`, that retained memory is under
+    100 MB.
   - `test_from_string_is_unvalidated`.
 - [ ] **Step 2: Run to see them fail**
 
@@ -658,7 +699,10 @@ Run: `uv run python -m unittest tests.unit.validated_cert_cache_test -v`
 Expected: FAIL
 
 - [ ] **Step 3: Implement**, with an `OrderedDict` keyed by `(fingerprint,
-  profile, expected)`.
+  profile, expected)` whose values hold the leaf, the intermediates'
+  fingerprints and `not_after`, and a second dictionary of intermediates
+  keyed by fingerprint. Remove an intermediate when no entry refers to
+  it.
 - [ ] **Step 4: Run to see them pass**
 
 Run: `uv run python -m unittest tests.unit.validated_cert_cache_test -v`
@@ -676,6 +720,14 @@ git commit -m "Cache validated certificates by identity"
 ### Task 9: Validate every certificate entry point
 
 **Files:**
+- Modify: every certificate-only `load(with_private_key=False)` call
+  site: `byoda/datamodel/service.py` (lines 287, 290, 602, 638, 734),
+  `byoda/datamodel/member.py` (lines 281, 284, 780),
+  `byoda/datamodel/network.py` (lines 327, 351),
+  `byoda/requestauth/requestauth.py` (line 851),
+  `byoda/servers/service_server.py` (line 237),
+  `byoda/servers/app_server.py` (line 151); the places that load a
+  process's own secrets with private keys
 - Modify: `byoda/secrets/secret.py` (`download`),
   `byoda/secrets/data_secret.py` (`download`),
   `byoda/secrets/member_data_secret.py` (`download`),
@@ -690,7 +742,8 @@ git commit -m "Cache validated certificates by identity"
   line 292), `dirserver/routers/account.py` (line 160),
   `svcserver/routers/member.py` (PUT, around line 218; chain return,
   line 162)
-- Test: `tests/unit/cert_entry_points_test.py`
+- Test: `tests/unit/cert_entry_points_test.py`,
+  `tests/integration/restart_reload_test.py`
 
 **Interfaces:**
 - Consumes: `Secret.validate`, `ExpectedIdentity`, `CertProfile`,
@@ -707,10 +760,16 @@ git commit -m "Cache validated certificates by identity"
   - `test_put_member_data_cert_other_member`: the PUT endpoint, called
     with member A's client certificate and member B's data certificate,
     returns 403.
-  - `test_chain_endpoints_return_intermediates`: the member registration,
-    account and service endpoints return more than one certificate in
-    their `*_data_cert_chain` field, and the result validates to the
-    root.
+  - `test_chain_endpoints_return_intermediates`: each chain endpoint
+    returns exactly the issuer path without the root, and the result
+    validates to the root. The expected length follows the issuer table:
+    one certificate for a network data certificate (signed directly by
+    the root), and leaf plus each intermediate for the member, account
+    and service data certificates.
+  - `test_cert_only_load_validates`: each certificate-only `load` site
+    above, fed a certificate file of another identity on disk, raises
+    `CertValidationError`; fed the right one, leaves the secret
+    validated.
   - `test_requestauth_uses_tls_profile`: `_verify_pod_client_certchain`
     rejects a data certificate presented as a TLS client certificate.
 - [ ] **Step 2: Run to see them fail**
@@ -720,10 +779,20 @@ Expected: FAIL
 
 - [ ] **Step 3: Implement.** At each entry point, build the
   `ExpectedIdentity` from the values the caller asked for (never from the
-  certificate), call `validate`, then cache. Search for further entry
-  points with `grep -rn "from_string(\|\.download(" byoda svcserver
-  dirserver podserver appserver` and wire any found the same way, listing
-  them in the commit message.
+  certificate), call `validate`, then cache. Validate a process's own secrets
+  right after loading them, with the identity from the process's
+  configuration. Search for further entry points with
+  `grep -rn "from_string(\|\.download(\|\.load(" byoda svcserver
+  dirserver podserver appserver` and wire any found the same way,
+  listing them in the commit message.
+- [ ] **Step 3a: Write `restart_reload_test.py`.** In a temporary
+  directory: create a network and a service with hybrid secrets, sign
+  the service contract, discard all objects and the validated-certificate
+  cache (a simulated restart), load the network, service and member
+  secrets from disk the way the servers do at startup, and verify the
+  contract's service and network signatures.
+  Run: `uv run python -m unittest tests.integration.restart_reload_test -v`
+  Expected: PASS
 - [ ] **Step 4: Run to see them pass**
 
 Run: `uv run python -m unittest tests.unit.cert_entry_points_test -v`
@@ -890,7 +959,8 @@ git commit -m "Sign claims with format version 3 hybrid signatures"
   `encrypt_file`, `decrypt_file`; remove Fernet),
   `byoda/storage/sqlite.py`, `byoda/storage/postgres.py`,
   `byoda/datastore/document_store.py`
-- Test: `tests/unit/encryption_test.py`
+- Test: `tests/unit/encryption_test.py`; fixture
+  `tests/collateral/pq/legacy-fernet-file.bin`
 
 **Interfaces:**
 - Produces:
@@ -930,6 +1000,13 @@ git commit -m "Sign claims with format version 3 hybrid signatures"
     `Fernet(Fernet.generate_key()).encrypt(b'x')` raises `DecryptionError`
     with "unsupported format" in the message, from both `decrypt` and
     `decrypt_file`.
+  - `test_legacy_encrypted_file_rejected` (Review Focus 2): a committed
+    fixture `tests/collateral/pq/legacy-fernet-file.bin`, written by
+    today's `DataSecret.encrypt_file` (`u32le` length, then a Fernet
+    token, for three chunks; generate it once from `main` and record the
+    method in `tests/collateral/pq/README.md`). `decrypt_file` raises
+    `DecryptionError` with "unsupported format", and neither the target
+    nor the `.tmp` file exists.
 - [ ] **Step 2: Run to see them fail**
 
 Run: `uv run python -m unittest tests.unit.encryption_test -v`
@@ -945,7 +1022,7 @@ Expected: PASS
 - [ ] **Step 5: Commit**
 
 ```bash
-git add byoda tests/unit/encryption_test.py
+git add byoda tests/unit/encryption_test.py tests/collateral/pq/legacy-fernet-file.bin tests/collateral/pq/README.md
 git commit -m "Encrypt at rest with AES-256-GCM and per-file keys"
 ```
 
@@ -985,6 +1062,10 @@ git commit -m "Encrypt at rest with AES-256-GCM and per-file keys"
     `kem_public_key_sha256` check.
   - `test_no_target_secret_parameter`: `create_shared_key` accepts no
     arguments.
+  - `test_unvalidated_secret_rejected`: `create_shared_key` on a
+    `DataSecret` whose `validated` is false raises
+    `UnvalidatedSecretError`, and so does `wrap_data_key` called through
+    the secret.
 - [ ] **Step 2: Run to see them fail**
 
 Run: `uv run python -m unittest tests.unit.keywrap_test -v`
@@ -1014,7 +1095,10 @@ git commit -m "Wrap data keys with ECDH P-256 and ML-KEM-768"
 - Modify: `byoda/models/data_api_models.py` (`QueryModel`, `UpdatesModel`,
   `check_signature_format_version`), `byoda/datamodel/data_proxy.py`
   (`_create_plaintext`, `create_signature`, `verify_signature`),
-  `byoda/datamodel/memberdata.py` (`_get_data_from_pods_recursively`)
+  `byoda/datamodel/memberdata.py` (`_get_data_from_pods_recursively`,
+  and `MemberData.get`, line 416, which takes `origin_signature` but not
+  the PQ signature), `podserver/templates/pydantic-model-rest-apis.py.jinja`
+  (line 132, which passes only `query.origin_signature`)
 - Test: `tests/unit/data_proxy_v3_test.py`; update `tests/unit/apiproxy_test.py`
   and `tests/unit/nested_filters_test.py` if they assert versions 1 or 2
 
@@ -1037,6 +1121,13 @@ git commit -m "Wrap data keys with ECDH P-256 and ML-KEM-768"
   - `test_missing_pq_signature_rejected`.
   - `test_memberdata_uses_v3`: `_get_data_from_pods_recursively` builds a
     `QueryModel` with version 3 for both plain and logical filters.
+  - `test_forwarded_request_verifies`: a query forwarded by pod A
+    through pod B to pod C, using the code generated from the template.
+    Pod C receives both `origin_signature` and `origin_pq_signature`,
+    verifies them against pod A's data certificate, and rejects the
+    request when either is removed or altered.
+  - `test_template_passes_pq_signature`: the rendered REST API module
+    passes `query.origin_pq_signature` to `MemberData.get`.
 - [ ] **Step 2: Run to see them fail**
 
 Run: `uv run python -m unittest tests.unit.data_proxy_v3_test -v`
@@ -1173,13 +1264,21 @@ git commit -m "Require hybrid TLS key exchange on BYODA-certificate servers"
   internal connection type (pod to pod, pod to service server, pod to
   directory, service server to directory, Angie to upstream), connect
   with the project's `ApiClient` and assert the access log's `$ssl_curve`
-  is `X25519MLKEM768`. Then connect with
+  is `X25519MLKEM768`. For Angie to upstream, the receiving log proves
+  nothing about Angie's own outbound connection, so make the upstream a
+  separate `openssl s_server` (or a second Angie server with its own
+  access log) and assert the group that server records for the
+  connection Angie opened is `X25519MLKEM768`. Then connect with
   `openssl s_client -groups X25519:secp384r1` and assert the
   mandatory-hybrid server refuses the handshake and the opportunistic one
   accepts it.
 - [ ] **Step 2: Write `hybrid_benchmark_test.py`.** Over 1,000 runs each,
   assert median CPU time under 0.5 ms for `hybrid_verify`, and under 2 ms
-  for an uncached member-data path validation.
+  for an uncached member-data path validation. Then run a recursive
+  data-proxy query over a fixture of 50 pods twice, once with path
+  validation and the cache and once with validation stubbed out, and
+  assert that validation adds under 5% to the median CPU time over
+  100 queries (the spec's third performance requirement).
 - [ ] **Step 3: Run them**
 
 Run: `uv run python -m unittest tests.integration.tls_hybrid_groups_test tests.integration.hybrid_benchmark_test -v`
@@ -1192,11 +1291,12 @@ Expected: PASS
 
 - [ ] **Step 5: Run the whole unit suite**
 
-Run: `for f in tests/unit/*_test.py; do timeout -k 5 240 uv run python -m unittest tests.unit.$(basename $f .py) 2>&1 | tail -1; done`
-Expected: `OK` for every module except those known to depend on
+Run: `mkdir -p /tmp/pq-unit; for f in tests/unit/*_test.py; do m=$(basename $f .py); timeout -k 5 240 uv run python -m unittest tests.unit.$m > /tmp/pq-unit/$m.log 2>&1; echo "$? $m"; done | tee /tmp/pq-unit/summary.txt`
+Expected: return code `0` for every module except those known to depend on
 dir.byoda.net or to hang on main (`apiproxy_test`, `auth_test`,
 `querycache_test`, `pubsub_test`, `secret_test.test_tls_negotiation`).
-Report each exception with its cause.
+Report each exception with its cause, from the module's log in
+`/tmp/pq-unit/`.
 
 - [ ] **Step 6: Commit**
 
