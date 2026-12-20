@@ -12,6 +12,10 @@ from typing import override
 from logging import Logger
 from logging import getLogger
 
+from cryptography.hazmat.primitives import hashes
+
+from byoda import config
+
 from byoda.util.paths import Paths
 
 from byoda.datatypes import CsrSource
@@ -23,12 +27,24 @@ from byoda.storage.filestorage import FileMode
 
 from .secret import CSR
 from .ca_secret import CaSecret
+from .cert_validator import CertProfile
+from .cert_validator import CertValidator
 
 _LOGGER: Logger = getLogger(__name__)
 
+# SHA-384 fingerprints of the DER-encoded root CA certificate, lower-case
+# hex. A value of 'UNSET' matches no fingerprint.
+ROOT_CA_FINGERPRINTS: dict[str, str] = {
+    'byoda.net': 'UNSET',
+}
+
+
+class RootCaPinError(ValueError):
+    pass
+
 
 class NetworkRootCaSecret(CaSecret):
-    __slots__: list[str] = ['network']
+    __slots__: list[str] = ['network', 'new_root', 'created_here']
 
     # CSRs that we are willing to sign and what we set for their expiration
     _ACCEPTED_CSRS: dict[IdType, int] = {
@@ -45,7 +61,8 @@ class NetworkRootCaSecret(CaSecret):
     _PATHLEN = 3
 
     @override
-    def __init__(self, paths: Paths = None, network: str = None) -> None:
+    def __init__(self, paths: Paths = None, network: str = None,
+                 new_root: bool = False) -> None:
         '''
         Class for the network root CA secret. Either paths or network
         parameters must be provided. If paths parameter is not provided,
@@ -85,6 +102,72 @@ class NetworkRootCaSecret(CaSecret):
         self.is_root_cert = True
         self.accepted_csrs = NetworkRootCaSecret._ACCEPTED_CSRS
 
+        self.new_root: bool = bool(new_root)
+        self.created_here: bool = False
+
+    @staticmethod
+    def pinned_fingerprint(network: str) -> str:
+        '''
+        Returns the pinned or overridden SHA-384 fingerprint for a network
+
+        :raises: RootCaPinError if the network has no pin or override, or
+        if its pin is the 'UNSET' placeholder
+        '''
+
+        fingerprint: str | None = \
+            config.root_ca_fingerprint_overrides.get(network)
+        if fingerprint is None:
+            fingerprint = ROOT_CA_FINGERPRINTS.get(network)
+        if fingerprint is None:
+            raise RootCaPinError(
+                f'No root CA fingerprint pin or override for '
+                f'network {network}'
+            )
+        fingerprint = fingerprint.lower()
+        if fingerprint == 'unset':
+            raise RootCaPinError(
+                f'Root CA fingerprint pin for network {network} is unset'
+            )
+        return fingerprint
+
+    def check_pin(self) -> None:
+        '''
+        Checks that the certificate matches the pinned root CA fingerprint
+        and passes the ROOT_CA validation profile
+
+        :raises: RootCaPinError if the fingerprint does not match,
+        CertValidationError if the certificate is not a valid hybrid root
+        '''
+
+        if not self.cert:
+            raise RootCaPinError(
+                f'No root CA certificate for network {self.network}'
+            )
+
+        # A root created by this process (create_network.py --new-root)
+        # has no pin yet; it still has to pass the root CA profile
+        if not (self.new_root and self.created_here):
+            self._check_fingerprint()
+
+        validator: CertValidator = CertValidator(self.cert)
+        validator.validate(self.cert, [], CertProfile.ROOT_CA, None)
+        self.validated = True
+
+    def _check_fingerprint(self) -> None:
+        expected: str = NetworkRootCaSecret.pinned_fingerprint(self.network)
+        actual: str = self.cert.fingerprint(hashes.SHA384()).hex().lower()
+        if actual != expected:
+            raise RootCaPinError(
+                f'Root CA certificate fingerprint {actual} does not match '
+                f'pinned fingerprint {expected} for network {self.network}'
+            )
+
+    @override
+    def from_string(self, cert: str, certchain: str = None) -> None:
+        self.created_here = False
+        super().from_string(cert, certchain)
+        self.check_pin()
+
     @override
     @staticmethod
     def create_commonname(network: str) -> str:
@@ -117,6 +200,9 @@ class NetworkRootCaSecret(CaSecret):
         await super().create(
             common_name, expire=expire, ca=self.ca,
         )
+        self.created_here = True
+        if self.new_root:
+            self.check_pin()
 
     @override
     async def create_csr(self, renew: bool = False) -> CSR:
@@ -202,6 +288,8 @@ class NetworkRootCaSecret(CaSecret):
         :raises: PermissionError if the file for the cert and/or key
         already exist and overwrite == False
         '''
+
+        self.check_pin()
 
         if not storage_driver:
             storage_driver = self.storage_driver

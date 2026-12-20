@@ -83,6 +83,8 @@ async def main(argv) -> None:
 
     root_dir: str = args.root_directory
 
+    config.load_root_ca_pin_overrides()
+
     if root_dir.startswith('/tmp') and os.path.exists(root_dir):
         _LOGGER.debug(f'Wiping temporary root directory: {root_dir}')
         shutil.rmtree(root_dir)

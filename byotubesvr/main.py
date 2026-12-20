@@ -70,6 +70,8 @@ _LOGGER: Logger | None = None
 
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncGenerator:
+    config.load_root_ca_pin_overrides()
+
     config_file: str = os.environ.get('CONFIG_FILE', 'config-byotube.yml')
     print(f'Using config file: {config_file}')
     with open(config_file) as file_desc:

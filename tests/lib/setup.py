@@ -128,11 +128,8 @@ async def setup_network(delete_tmp_dir: bool = True) -> dict[str, str]:
     )
 
     network = Network(data, data)
-    os.makedirs(f'{data["root_dir"]}/network-byoda.net', exist_ok=True)
-    ca_file: str = 'network-byoda.net-root-ca-cert.pem'
-    shutil.copyfile(
-        f'tests/collateral/{ca_file}',
-        f'{data['root_dir']}/network-byoda.net/{ca_file}'
+    await Network.create(
+        network.name, data['root_dir'], data['private_key_password']
     )
     await network.load_network_secrets()
 

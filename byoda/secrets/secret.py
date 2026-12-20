@@ -551,9 +551,69 @@ class Secret:
         self.cert = cert_chain.signed_cert
         self.cert_chain = cert_chain.cert_chain
 
+    def _load_pinned_root(self) -> CaSecret:
+        '''
+        Loads the pinned root CA certificate for this secret's network
+
+        :raises: CertValidationError if no network or root CA is available
+        '''
+
+        from byoda import config
+        from .networkrootca_secret import NetworkRootCaSecret
+
+        network = getattr(self, 'network', None)
+        server = getattr(config, 'server', None)
+        server_network = getattr(server, 'network', None)
+        if network is None:
+            network = server_network
+        if network is None:
+            raise CertValidationError(
+                f'Secret {self._secret_name()} has no network to load the '
+                f'pinned root CA'
+            )
+
+        if isinstance(network, str):
+            network_name: str = network
+        else:
+            network_name = str(network.name)
+
+        paths = getattr(self, 'paths', None)
+        if paths is None and not isinstance(network, str):
+            paths = getattr(network, 'paths', None)
+        if paths is None and server_network is not None:
+            paths = getattr(server_network, 'paths', None)
+
+        if paths is not None and getattr(paths, 'network', None) == \
+                network_name:
+            root_ca: NetworkRootCaSecret = NetworkRootCaSecret(paths=paths)
+            storage = root_ca.storage_driver
+            dirpath: str
+            filename: str
+            dirpath, filename = storage.get_full_path(
+                root_ca.cert_file, create_dir=False
+            )
+            filepath: str = os.path.join(dirpath, filename)
+            try:
+                with open(filepath) as file_desc:
+                    root_ca.from_string(file_desc.read())
+                return root_ca
+            except FileNotFoundError:
+                pass
+
+        server_root = getattr(server_network, 'root_ca', None)
+        if (server_root is not None
+                and getattr(server_root, 'cert', None) is not None
+                and getattr(server_root, 'network', None) == network_name):
+            server_root.check_pin()
+            return server_root
+
+        raise CertValidationError(
+            f'Could not load the pinned root CA for network {network_name}'
+        )
+
     def validate(self, profile: CertProfile,
                  expected: ExpectedIdentity | None,
-                 root_ca: CaSecret) -> None:
+                 root_ca: CaSecret | None = None) -> None:
         '''
         Validate that the cert and its certchain are anchored to the root cert
         using the given validation profile and expected identity. This does
@@ -561,12 +621,23 @@ class Secret:
 
         :param profile: the validation profile for the certificate
         :param expected: the expected identity of the certificate
-        :param root_ca: the self-signed root CA to validate against
+        :param root_ca: the self-signed root CA to validate against. If None,
+        the pinned root CA of the secret's network is loaded
         :returns: (none)
         :raises: CertValidationError if the certchain is invalid
         '''
 
+        from .networkrootca_secret import NetworkRootCaSecret
+
         self.validated = False
+        if root_ca is None:
+            root_ca = self._load_pinned_root()
+        if not isinstance(root_ca, NetworkRootCaSecret) \
+                or not root_ca.validated:
+            raise CertValidationError(
+                'The root CA must be a network root CA that passed the pin '
+                'check'
+            )
         self.validate_python_cryptography(profile, expected, root_ca)
         self.validated = True
 

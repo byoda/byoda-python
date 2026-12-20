@@ -18,6 +18,7 @@ from datetime import timedelta
 from uuid import uuid4
 
 from cryptography import x509
+from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.hazmat.primitives.asymmetric.ec import \
@@ -27,6 +28,8 @@ from cryptography.hazmat.primitives.asymmetric.mldsa import \
 from cryptography.hazmat.primitives.asymmetric.mlkem import \
     MLKEM768PrivateKey
 from cryptography.x509.oid import NameOID
+
+from byoda import config
 
 from byoda.datatypes import CloudType
 from byoda.secrets.altsig import sign_hybrid_certificate
@@ -418,16 +421,14 @@ class TestHybridSecret(unittest.IsolatedAsyncioTestCase):
     async def test_root_ca_save_keeps_mldsa(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_dir:
             paths: Paths = _paths(tmp_dir)
-            common_name: str = f'root-ca.{NETWORK}'
-            root = NetworkRootCaSecret(paths=paths)
-            root.common_name = common_name
-            root.private_key = root.generate_private_key()
+            saved_override: str | None = \
+                config.root_ca_fingerprint_overrides.get(NETWORK)
+            root = NetworkRootCaSecret(paths=paths, new_root=True)
+            await root.create()
+            config.root_ca_fingerprint_overrides[NETWORK] = \
+                root.cert.fingerprint(hashes.SHA384()).hex()
             self.assertIsNotNone(root.mldsa_private_key)
             self.assertIsNone(root.mlkem_private_key)
-            root.cert = _hybrid_cert(
-                common_name, root.private_key, root.mldsa_private_key,
-                ca=True,
-            )
             await root.save(password='secret-password')
 
             loaded = NetworkRootCaSecret(paths=paths)
@@ -442,4 +443,9 @@ class TestHybridSecret(unittest.IsolatedAsyncioTestCase):
                 _public_der(loaded.mldsa_private_key),
                 _public_der(root.mldsa_private_key),
             )
-            self.assertFalse(loaded.validated)
+            self.assertTrue(loaded.validated)
+
+            if saved_override is None:
+                config.root_ca_fingerprint_overrides.pop(NETWORK, None)
+            else:
+                config.root_ca_fingerprint_overrides[NETWORK] = saved_override

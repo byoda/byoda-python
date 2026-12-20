@@ -399,11 +399,25 @@ class TestSecretBase(unittest.IsolatedAsyncioTestCase):
     def test_validate_without_openssl_only_uses_python_validator(self) -> None:
         secret = _TrackingSecret()
 
-        secret.validate(CertProfile.ROOT_CA, None, Secret())
+        # A root that passed the pin check; validation itself is stubbed
+        pinned_root: NetworkRootCaSecret = NetworkRootCaSecret.__new__(
+            NetworkRootCaSecret
+        )
+        pinned_root.validated = True
+        secret.validate(CertProfile.ROOT_CA, None, pinned_root)
 
         self.assertTrue(secret.python_validation_called)
         self.assertFalse(secret.openssl_validation_called)
         self.assertTrue(secret.validated)
+
+    def test_validate_rejects_root_without_pin_check(self) -> None:
+        secret = _TrackingSecret()
+
+        with self.assertRaises(CertValidationError):
+            secret.validate(CertProfile.ROOT_CA, None, Secret())
+
+        self.assertFalse(secret.python_validation_called)
+        self.assertFalse(secret.validated)
 
     def test_from_string_accepts_bytes_certchain_argument(self) -> None:
         leaf = _selfsigned_secret('leaf.test.net')

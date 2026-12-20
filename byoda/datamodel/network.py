@@ -7,12 +7,15 @@ Class for modeling a social network
 '''
 
 import os
+import hashlib
 
 from logging import Logger
 from logging import getLogger
 from typing import LiteralString
 
 import passgen
+
+from cryptography.hazmat.primitives import serialization
 
 from httpx2 import Response
 
@@ -185,12 +188,18 @@ class Network:
                         'Private key exists but no renew flag was set'
                     )
             else:
+                root_ca = NetworkRootCaSecret(paths=paths, new_root=True)
                 await root_ca.create()
                 root_ca_password: LiteralString = passgen.passgen(length=48)
                 await root_ca.save(password=root_ca_password)
                 _LOGGER.info(
                     f'!!! Saved root CA using password {root_ca_password}'
                 )
+                root_der: bytes = root_ca.cert.public_bytes(
+                    serialization.Encoding.DER
+                )
+                config.root_ca_fingerprint_overrides[network_name] = \
+                    hashlib.sha384(root_der).hexdigest()
 
         network_data: dict[str, any] = {
             'network': network_name, 'root_dir': root_dir,
