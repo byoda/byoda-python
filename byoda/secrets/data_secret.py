@@ -6,25 +6,19 @@ Cert manipulation
 :license    : GPLv3
 '''
 
-import base64
-import binascii
-import json
 import os
+import hashlib
 
 from typing import ClassVar
-from typing import Self
 from typing import TypeVar
 from typing import override
 from logging import Logger
 from logging import getLogger
 
 from cryptography import x509
-from cryptography.exceptions import InvalidTag
-from cryptography.hazmat.primitives import hashes
-from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import ec
-from cryptography.hazmat.primitives.ciphers.aead import AESGCM
-from cryptography.hazmat.primitives.kdf.hkdf import HKDF
+from cryptography.hazmat.primitives.asymmetric.mlkem import \
+    MLKEM768PrivateKey
 
 # Imports that enable code to import from this module
 from cryptography.exceptions import InvalidSignature        # noqa: F401
@@ -37,10 +31,14 @@ from byoda import config
 
 from .secret import Secret
 from .secret import UnvalidatedSecretError
+from .key_bundle import KeyBundleError
 from .encryption import decrypt_message
 from .encryption import decrypt_stream
 from .encryption import encrypt_message
 from .encryption import encrypt_stream
+from .encryption import envelope_kem_public_key_sha256
+from .encryption import unwrap_data_key
+from .encryption import wrap_data_key
 from .hybrid_signature import HybridSignature
 from .hybrid_signature import SignaturePurpose
 from .hybrid_signature import hybrid_sign
@@ -49,14 +47,6 @@ from .hybrid_signature import hybrid_verify
 Server = TypeVar('Server')
 
 _LOGGER: Logger = getLogger(__name__)
-
-_KEY_ENVELOPE_MAGIC: bytes = b'BYODA-DATA-KEY-v1\n'
-_KEY_ENVELOPE_ALGORITHM: str = 'ECDH-P256-HKDF-SHA256-AESGCM'
-_KEY_ENVELOPE_CURVE: str = 'secp256r1'
-_KEY_ENVELOPE_INFO: bytes = b'byoda data secret protected shared key v1'
-_KEY_ENVELOPE_SALT_LENGTH: int = 32
-_KEY_ENVELOPE_NONCE_LENGTH: int = 12
-_KEY_ENVELOPE_KEY_LENGTH: int = 32
 
 
 class DataSecret(Secret):
@@ -219,35 +209,35 @@ class DataSecret(Secret):
 
         _LOGGER.debug(f'Decrypted {file_in} to {file_out}')
 
-    def create_shared_key(self, target_secret=None) -> None:
+    def create_shared_key(self) -> None:
         '''
-        Creates an encrypted shared key
+        Creates a shared data key wrapped with ECDH P-256 and ML-KEM-768
+        for this secret's own keys
 
-        :param Secret target_secret : the target X.509 cert that should be
-                                      able to decrypt the shared key
         :returns: (none)
-        :raises: (none)
+        :raises: UnvalidatedSecretError if the secret has not been validated
         '''
 
-        if not target_secret:
-            target_secret: Self = self
+        if not self.validated:
+            raise UnvalidatedSecretError(
+                f'Secret {self._secret_name()} has not been validated'
+            )
 
         _LOGGER.debug(
             f'Creating a shared key protected with cert '
-            f'{target_secret.common_name}'
+            f'{self.common_name}'
         )
 
         if self.shared_key:
             _LOGGER.debug('Replacing existing shared key')
 
-        self.shared_key = os.urandom(32)
-
-        public_key = target_secret.cert.public_key()
+        public_key = self.cert.public_key()
         if not isinstance(public_key, ec.EllipticCurvePublicKey):
             raise TypeError(
                 'Data secret certificates must use EC public keys'
             )
 
+        self.shared_key = os.urandom(32)
         self.protected_shared_key = self._protect_shared_key(
             public_key, self.shared_key
         )
@@ -258,132 +248,66 @@ class DataSecret(Secret):
 
         :param protected_shared_key : the protected shared key
         :returns: (none)
-        :raises: (none)
+        :raises: KeyBundleError if the loaded ML-KEM key does not match the
+                 envelope, DecryptionError if the envelope is invalid
         '''
 
         _LOGGER.debug(
             f'Decrypting protected shared key with cert {self.common_name}'
         )
 
-        self.protected_shared_key = protected_shared_key
+        name: str = self._secret_name()
+        envelope_hash: bytes = envelope_kem_public_key_sha256(
+            protected_shared_key
+        )
+        if not isinstance(self.mlkem_private_key, MLKEM768PrivateKey):
+            raise KeyBundleError(
+                f'{name}: secret has no ML-KEM-768 private key'
+            )
+
+        own_kem_pub: bytes = \
+            self.mlkem_private_key.public_key().public_bytes_raw()
+        if hashlib.sha256(own_kem_pub).digest() != envelope_hash:
+            raise KeyBundleError(
+                f'{name}: ML-KEM private key does not match the '
+                'protected shared key kem_public_key_sha256'
+            )
+
         self.shared_key = self._unprotect_shared_key(protected_shared_key)
+        self.protected_shared_key = protected_shared_key
 
-    @staticmethod
-    def _b64encode(data: bytes) -> str:
-        return base64.b64encode(data).decode('ascii')
-
-    @staticmethod
-    def _b64decode(envelope: dict[str, str], key: str) -> bytes:
-        value: str | None = envelope.get(key)
-        if not isinstance(value, str):
-            raise ValueError(f'Protected shared key is missing {key}')
-
-        try:
-            return base64.b64decode(value.encode('ascii'), validate=True)
-        except (binascii.Error, ValueError) as exc:
-            raise ValueError(
-                f'Protected shared key has invalid {key}'
-            ) from exc
-
-    @staticmethod
-    def _derive_wrapping_key(
-        private_key: ec.EllipticCurvePrivateKey,
-        public_key: ec.EllipticCurvePublicKey,
-        salt: bytes,
-    ) -> bytes:
-        shared_secret: bytes = private_key.exchange(ec.ECDH(), public_key)
-        return HKDF(
-            algorithm=hashes.SHA256(),
-            length=_KEY_ENVELOPE_KEY_LENGTH,
-            salt=salt,
-            info=_KEY_ENVELOPE_INFO,
-        ).derive(shared_secret)
-
-    @staticmethod
     def _protect_shared_key(
-        public_key: ec.EllipticCurvePublicKey, shared_key: bytes
+        self, public_key: ec.EllipticCurvePublicKey, shared_key: bytes
     ) -> bytes:
-        ephemeral_key: ec.EllipticCurvePrivateKey = ec.generate_private_key(
-            ec.SECP256R1()
+        if not self.validated:
+            raise UnvalidatedSecretError(
+                f'Secret {self._secret_name()} has not been validated'
+            )
+        if not isinstance(public_key, ec.EllipticCurvePublicKey):
+            raise TypeError(
+                'Data secret certificates must use EC public keys'
+            )
+        if not isinstance(self.mlkem_private_key, MLKEM768PrivateKey):
+            raise KeyBundleError(
+                f'{self._secret_name()}: secret has no ML-KEM-768 '
+                'private key'
+            )
+        return wrap_data_key(
+            shared_key, public_key, self.mlkem_private_key.public_key()
         )
-        salt: bytes = os.urandom(_KEY_ENVELOPE_SALT_LENGTH)
-        nonce: bytes = os.urandom(_KEY_ENVELOPE_NONCE_LENGTH)
-        wrapping_key: bytes = DataSecret._derive_wrapping_key(
-            ephemeral_key, public_key, salt
-        )
-        ciphertext: bytes = AESGCM(wrapping_key).encrypt(
-            nonce, shared_key, _KEY_ENVELOPE_MAGIC
-        )
-        ephemeral_public_key: bytes = ephemeral_key.public_key().public_bytes(
-            serialization.Encoding.X962,
-            serialization.PublicFormat.UncompressedPoint,
-        )
-        envelope: dict[str, str] = {
-            'algorithm': _KEY_ENVELOPE_ALGORITHM,
-            'curve': _KEY_ENVELOPE_CURVE,
-            'ephemeral_public_key': DataSecret._b64encode(
-                ephemeral_public_key
-            ),
-            'salt': DataSecret._b64encode(salt),
-            'nonce': DataSecret._b64encode(nonce),
-            'ciphertext': DataSecret._b64encode(ciphertext),
-        }
-        return _KEY_ENVELOPE_MAGIC + json.dumps(
-            envelope, separators=(',', ':'), sort_keys=True
-        ).encode('utf-8')
 
     def _unprotect_shared_key(self, protected_shared_key: bytes) -> bytes:
-        if not isinstance(protected_shared_key, bytes):
-            raise ValueError('Protected shared key must be bytes')
-
-        if not protected_shared_key.startswith(_KEY_ENVELOPE_MAGIC):
-            raise ValueError('Unsupported protected shared key format')
-
         if not isinstance(self.private_key, ec.EllipticCurvePrivateKey):
             raise TypeError('Data secret private key must be an EC key')
-
-        payload: bytes = protected_shared_key[len(_KEY_ENVELOPE_MAGIC):]
-        try:
-            envelope = json.loads(payload.decode('utf-8'))
-        except (json.JSONDecodeError, UnicodeDecodeError) as exc:
-            raise ValueError('Protected shared key has invalid envelope') \
-                from exc
-
-        if not isinstance(envelope, dict):
-            raise ValueError('Protected shared key envelope must be an object')
-
-        if envelope.get('algorithm') != _KEY_ENVELOPE_ALGORITHM:
-            raise ValueError('Unsupported protected shared key algorithm')
-
-        if envelope.get('curve') != _KEY_ENVELOPE_CURVE:
-            raise ValueError('Unsupported protected shared key curve')
-
-        ephemeral_public_key: bytes = DataSecret._b64decode(
-            envelope, 'ephemeral_public_key'
+        if not isinstance(self.mlkem_private_key, MLKEM768PrivateKey):
+            raise KeyBundleError(
+                f'{self._secret_name()}: secret has no ML-KEM-768 '
+                'private key'
+            )
+        return unwrap_data_key(
+            protected_shared_key, self.private_key,
+            self.mlkem_private_key,
         )
-        salt: bytes = DataSecret._b64decode(envelope, 'salt')
-        nonce: bytes = DataSecret._b64decode(envelope, 'nonce')
-        ciphertext: bytes = DataSecret._b64decode(envelope, 'ciphertext')
-
-        if len(salt) != _KEY_ENVELOPE_SALT_LENGTH:
-            raise ValueError('Protected shared key has invalid salt length')
-
-        if len(nonce) != _KEY_ENVELOPE_NONCE_LENGTH:
-            raise ValueError('Protected shared key has invalid nonce length')
-
-        try:
-            public_key = ec.EllipticCurvePublicKey.from_encoded_point(
-                ec.SECP256R1(), ephemeral_public_key
-            )
-            wrapping_key: bytes = DataSecret._derive_wrapping_key(
-                self.private_key, public_key, salt
-            )
-            return AESGCM(wrapping_key).decrypt(
-                nonce, ciphertext, _KEY_ENVELOPE_MAGIC
-            )
-        except (InvalidTag, ValueError) as exc:
-            raise ValueError('Unable to decrypt protected shared key') \
-                from exc
 
     def sign_message(self, message: bytes | str,
                      purpose: SignaturePurpose) -> HybridSignature:

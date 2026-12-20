@@ -711,30 +711,11 @@ class TestDataSecretBase(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(KeyError):
             secret.decrypt(b'ciphertext', 'test-context')
 
-    def test_load_shared_key_rejects_key_for_different_secret(self) -> None:
-        source = _selfsigned_data_secret('source.test.net')
-        target = _selfsigned_data_secret('target.test.net')
-        wrong_target = _selfsigned_data_secret('wrong-target.test.net')
-        source.create_shared_key(target)
-
-        with self.assertRaises(ValueError):
-            wrong_target.load_shared_key(source.protected_shared_key)
-
     def test_load_shared_key_rejects_unsupported_key_format(self) -> None:
         secret = _selfsigned_data_secret()
 
         with self.assertRaises(ValueError):
             secret.load_shared_key(b'old-rsa-oaep-ciphertext')
-
-    def test_create_shared_key_uses_ec_envelope_format(self) -> None:
-        source = _selfsigned_data_secret('source.test.net')
-        target = _selfsigned_data_secret('target.test.net')
-        source.create_shared_key(target)
-
-        self.assertTrue(
-            source.protected_shared_key.startswith(b'BYODA-DATA-KEY-v1\n')
-        )
-        self.assertNotIn(source.shared_key, source.protected_shared_key)
 
     def test_create_shared_key_replaces_existing_key(self) -> None:
         secret = _selfsigned_data_secret()
@@ -1987,20 +1968,10 @@ class TestAccountManager(unittest.IsolatedAsyncioTestCase):
         #
         # Test data encryption
         #
-        target_account_id: UUID = get_test_uuid()
-        target_account = Account(target_account_id, network, account='test')
-        await target_account.paths.create_account_directory()
-        await target_account.create_secrets(network.accounts_ca)
-
-        account.data_secret.create_shared_key(target_account.data_secret)
-        target_account.data_secret.load_shared_key(
-            account.data_secret.protected_shared_key
-        )
-
-        self.assertEqual(
-            account.data_secret.shared_key,
-            target_account.data_secret.shared_key
-        )
+        # The failed validation above cleared 'validated'; validate the
+        # secret again against the pinned root before wrapping a data key
+        account.data_secret.validate_cached()
+        account.data_secret.create_shared_key()
 
         with open('/etc/passwd', 'rb') as file_desc:
             data: bytes = file_desc.read()
@@ -2009,7 +1980,7 @@ class TestAccountManager(unittest.IsolatedAsyncioTestCase):
             data, 'secret-test-message'
         )
 
-        passwords: bytes = target_account.data_secret.decrypt(
+        passwords: bytes = account.data_secret.decrypt(
             ciphertext, 'secret-test-message'
         )
 
