@@ -54,6 +54,34 @@ class TestHybridSignature(unittest.TestCase):
             purpose, message
         )
 
+    def test_from_b64_round_trip(self) -> None:
+        sig: HybridSignature = hybrid_sign(
+            self.ec, self.ml, SignaturePurpose.CLAIM, b'msg')
+        self.assertEqual(
+            HybridSignature.from_b64(sig.ecdsa_b64(), sig.mldsa_b64()), sig
+        )
+
+    def test_from_b64_rejects_non_strict_base64(self) -> None:
+        sig: HybridSignature = hybrid_sign(
+            self.ec, self.ml, SignaturePurpose.CLAIM, b'msg')
+        good: str = sig.mldsa_b64()
+        bad_values: dict[str, object] = {
+            'non-alphabet': good[:10] + '$' + good[11:],
+            'embedded newline': good[:64] + '\n' + good[64:],
+            'missing padding': 'YWJjZA',
+            'non-zero padding bits': 'YWJjZB==',
+            'urlsafe alphabet': good.replace('+', '-').replace('/', '_')
+            if ('+' in good or '/' in good) else good[:10] + '-' + good[11:],
+            'empty': '',
+            'not a string': None,
+        }
+        for name, value in bad_values.items():
+            with self.subTest(case=name):
+                with self.assertRaises(ValueError):
+                    HybridSignature.from_b64(sig.ecdsa_b64(), value)
+                with self.assertRaises(ValueError):
+                    HybridSignature.from_b64(value, sig.mldsa_b64())
+
     def test_signed_bytes_layout(self) -> None:
         data: bytes = signed_bytes(SignaturePurpose.CLAIM, b'msg')
         self.assertEqual(

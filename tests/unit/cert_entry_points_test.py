@@ -305,9 +305,20 @@ class TestCertEntryPoints(unittest.IsolatedAsyncioTestCase):
             with patch.object(
                 JWT, 'decode', new=AsyncMock(return_value=fake_jwt)
             ):
-                await auth.authenticate_authorization_header(
-                    'bearer token'
-                )
+                # A JWT whose issuer cert fails validation is a client
+                # error, not a server error
+                try:
+                    await auth.authenticate_authorization_header(
+                        'bearer token'
+                    )
+                except HTTPException as exc:
+                    self.assertEqual(exc.status_code, 401)
+                    self.assertIsInstance(
+                        exc.__cause__, CertValidationError
+                    )
+                    raise exc.__cause__
+                except CertValidationError:
+                    self.fail('CertValidationError was not mapped to 401')
 
         cases = {
             'MemberDataSecret.download': member_data_download,

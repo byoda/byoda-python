@@ -7,6 +7,7 @@ Hybrid ECDSA P-256 and ML-DSA-65 signatures over data
 '''
 
 import base64
+import binascii
 
 from dataclasses import dataclass
 from enum import StrEnum
@@ -46,10 +47,38 @@ class HybridSignature:
 
     @staticmethod
     def from_b64(ecdsa: str, mldsa: str) -> 'HybridSignature':
+        '''
+        Decodes both signatures from canonical, padded, standard base64.
+
+        :raises: ValueError if either value is not a non-empty string in
+        canonical base64
+        '''
+
         return HybridSignature(
-            ecdsa=base64.b64decode(ecdsa),
-            mldsa=base64.b64decode(mldsa),
+            ecdsa=_strict_b64decode(ecdsa, 'ECDSA'),
+            mldsa=_strict_b64decode(mldsa, 'ML-DSA'),
         )
+
+
+def _strict_b64decode(value: str, name: str) -> bytes:
+    '''
+    Decodes canonical base64: only the standard alphabet with padding, no
+    whitespace, and unused bits zero, so each signature has exactly one
+    encoding
+    '''
+
+    if not isinstance(value, str) or not value:
+        raise ValueError(f'{name} signature must be a non-empty string')
+
+    try:
+        data: bytes = base64.b64decode(value, validate=True)
+    except (binascii.Error, ValueError) as exc:
+        raise ValueError(f'{name} signature is not valid base64') from exc
+
+    if base64.b64encode(data).decode('ascii') != value:
+        raise ValueError(f'{name} signature is not canonical base64')
+
+    return data
 
 
 def signed_bytes(purpose: SignaturePurpose, message: bytes,

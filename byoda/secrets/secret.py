@@ -1142,7 +1142,8 @@ class Secret:
                 try:
                     with os.fdopen(temp_desc, 'wb') as file_desc:
                         file_desc.write(private_key_pem)
-                    os.chmod(temp_path, 0o644)
+                    # Only the owner may read the private key bundle
+                    os.chmod(temp_path, 0o600)
                     os.replace(temp_path, filepath)
                 except BaseException:
                     if os.path.exists(temp_path):

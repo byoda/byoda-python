@@ -883,8 +883,11 @@ class RequestAuth:
             raise HTTPException(
                 status_code=401, detail='JWT has expired'
             )
-        except CertValidationError:
-            raise
+        except CertValidationError as exc:
+            _LOGGER.info(f'JWT issuer certificate is not valid: {exc}')
+            raise HTTPException(
+                status_code=401, detail='Invalid JWT issuer certificate'
+            ) from exc
         except (ValueError, KeyError) as exc:
             _LOGGER.exception(f'Invalid JWT: {exc}')
             raise HTTPException(status_code=401, detail='Invalid JWT')

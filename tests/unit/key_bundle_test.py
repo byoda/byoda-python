@@ -8,6 +8,7 @@ Test cases for hybrid private key bundles and secrets
 :license    : GPLv3
 '''
 
+import os
 import re
 import tempfile
 import unittest
@@ -267,6 +268,15 @@ class TestHybridSecret(unittest.IsolatedAsyncioTestCase):
         secret.private_key = secret.generate_private_key()
         secret.common_name = common_name
         return secret
+
+    async def test_saved_key_file_is_owner_only(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            secret: DataSecret = self._new_data_secret(tmp_dir)
+            await secret.save_private_key(password='secret-password')
+            mode: int = os.stat(
+                os.path.join(tmp_dir, 'data.key')
+            ).st_mode & 0o777
+            self.assertEqual(mode, 0o600)
 
     async def test_secret_save_load_matches(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_dir:
