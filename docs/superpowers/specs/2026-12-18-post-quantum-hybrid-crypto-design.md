@@ -232,11 +232,13 @@ PreTbsCertificate ::= SEQUENCE {
 ```
 
 The two reviews of this design disagreed on whether the `signature` field
-is omitted. This design follows ITU-T X.509 (10/2019) and Bouncy Castle's
-`generatePreTBSCertificate` as best understood, both of which omit it. The
-first implementation step confirms this against the ITU text and Bouncy
-Castle output before any other code is written; if they differ from this
-document, the standard wins and this section is corrected.
+is omitted. Bouncy Castle 1.87 omits it
+(`V3TBSCertificateGenerator.generatePreTBSCertificate`), keeps the other
+extensions in their order and removes only `altSignatureValue`, and its
+certificates verify against an independent Python encoding of the block
+above (`tools/pq-vectors/README.md`). The ML-DSA signatures on certificates
+and CSRs use an empty ML-DSA context, as Bouncy Castle does; only data
+signatures carry a purpose context.
 
 Signing order:
 
