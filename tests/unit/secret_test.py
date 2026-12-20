@@ -130,6 +130,21 @@ def _network(
     return SimpleNamespace(name=NETWORK, paths=_paths(root_dir, account))
 
 
+def _stub_server() -> SimpleNamespace:
+    '''
+    A server with just enough paths for DataSecret.download to find the
+    root CA file it passes to Secret.download
+    '''
+
+    return SimpleNamespace(
+        network=_network(),
+        paths=SimpleNamespace(
+            storage_driver=SimpleNamespace(local_path='/storage-root/'),
+            get=lambda *args, **kwargs: 'network-root-ca-cert.pem',
+        ),
+    )
+
+
 class _ReviewableCaSecret(CaSecret):
     __slots__ = ['network', 'service_id']
 
@@ -1144,7 +1159,7 @@ class TestAppDataSecretBase(unittest.IsolatedAsyncioTestCase):
 
             async def fake_download(
                 self, url, ca_filepath=None, network_name=None,
-                fingerprint=None
+                fingerprint=None, expected=None, validate=True
             ):
                 return downloaded.cert_as_pem().decode('utf-8')
 
@@ -1168,6 +1183,39 @@ class TestAppDataSecretBase(unittest.IsolatedAsyncioTestCase):
         finally:
             config.validated_certs = original_validated_certs
 
+    async def test_download_cert_checks_fingerprint_before_validating(
+        self
+    ) -> None:
+        app_id = get_test_uuid()
+        common_name: str = AppDataSecret.create_commonname(
+            app_id, SERVICE_ID, NETWORK
+        )
+        requested = _selfsigned_data_secret(common_name)
+        downloaded = _selfsigned_data_secret(common_name)
+
+        async def fake_raw_download(*args, **kwargs) -> str:
+            return downloaded.cert_as_pem().decode('utf-8')
+
+        original_validated_certs = config.validated_certs
+        config.validated_certs = ValidatedCertCache()
+        try:
+            secret = AppDataSecret(app_id, SERVICE_ID, _network())
+            with patch.object(
+                Secret, 'download', new=fake_raw_download
+            ), patch.object(
+                config, 'server', new=_stub_server()
+            ), patch.object(Secret, 'validate_cached') as validate_mock:
+                with self.assertRaises(CertValidationError):
+                    await secret.download_cert(
+                        fingerprint=requested.cert.fingerprint(
+                            hashes.SHA256()
+                        ).hex()
+                    )
+            validate_mock.assert_not_called()
+            self.assertEqual(len(config.validated_certs), 0)
+        finally:
+            config.validated_certs = original_validated_certs
+
     async def test_download_cert_rejects_other_fingerprint(self) -> None:
         app_id = get_test_uuid()
         common_name: str = AppDataSecret.create_commonname(
@@ -1186,7 +1234,7 @@ class TestAppDataSecretBase(unittest.IsolatedAsyncioTestCase):
 
         async def fake_download(
             self, url, ca_filepath=None, network_name=None,
-            fingerprint=None
+            fingerprint=None, expected=None, validate=True
         ):
             return downloaded.cert_as_pem().decode('utf-8')
 
@@ -1267,6 +1315,35 @@ class TestMemberDataSecretBase(unittest.IsolatedAsyncioTestCase):
             f'{member_id}.{IdType.MEMBER_DATA.value}{SERVICE_ID}.{NETWORK}',
         )
 
+    async def test_download_validates_once_with_requested_identity(
+        self
+    ) -> None:
+        member_id = get_test_uuid()
+        cert = _selfsigned_data_secret(
+            MemberDataSecret.create_commonname(member_id, SERVICE_ID, NETWORK)
+        )
+
+        async def fake_raw_download(*args, **kwargs) -> str:
+            return cert.cert_as_pem().decode('utf-8')
+
+        with patch.object(
+            Secret, 'download', new=fake_raw_download
+        ), patch.object(
+            config, 'server', new=_stub_server()
+        ), patch.object(Secret, 'validate_cached') as validate_mock:
+            await MemberDataSecret.download(
+                member_id, SERVICE_ID, NETWORK
+            )
+
+        validate_mock.assert_called_once()
+        expected: ExpectedIdentity = validate_mock.call_args.kwargs[
+            'expected'
+        ]
+        self.assertEqual(expected.id_type, IdType.MEMBER_DATA)
+        self.assertEqual(expected.entity_id, member_id)
+        self.assertEqual(expected.service_id, SERVICE_ID)
+        self.assertEqual(expected.network, NETWORK)
+
     async def test_download_falls_back_to_service_server(self) -> None:
         member_id = get_test_uuid()
         cert = _selfsigned_data_secret(
@@ -1274,11 +1351,18 @@ class TestMemberDataSecretBase(unittest.IsolatedAsyncioTestCase):
         )
         calls: list[tuple[str, str | None]] = []
 
+        expected_identities: list[ExpectedIdentity | None] = []
+
         async def fake_download(self, url, network_name=None, **kwargs):
             calls.append((url, network_name))
+            expected_identities.append(kwargs.get('expected'))
             if len(calls) == 1:
                 raise RuntimeError('pod unavailable')
-            return cert.cert_as_pem().decode('utf-8')
+            # Like DataSecret.download: parse, then validate
+            cert_data: str = cert.cert_as_pem().decode('utf-8')
+            self.from_string(cert_data)
+            self.validate_cached(expected=kwargs.get('expected'))
+            return cert_data
 
         original_download = DataSecret.download
         DataSecret.download = fake_download
@@ -1292,6 +1376,10 @@ class TestMemberDataSecretBase(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(secret.common_name, cert.common_name)
         validate_mock.assert_called_once()
+        # Both attempts carry the identity the caller asked for
+        for expected in expected_identities:
+            self.assertEqual(expected.entity_id, member_id)
+            self.assertEqual(expected.id_type, IdType.MEMBER_DATA)
         self.assertEqual(
             calls,
             [

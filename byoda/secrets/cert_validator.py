@@ -392,6 +392,7 @@ class CertValidator:
         candidates: list[x509.Certificate],
         child_is_hybrid: bool,
         path_ders: set[bytes],
+        verified: set[tuple[bytes, bytes, bool]],
     ) -> tuple[x509.Certificate, bool]:
         matches: list[x509.Certificate] = []
         for candidate in candidates:
@@ -418,6 +419,9 @@ class CertValidator:
                 last_error = exc
                 continue
             candidate_der = candidate.public_bytes(_DER)
+            verified.add(
+                (child.public_bytes(_DER), candidate_der, child_is_hybrid)
+            )
             is_root: bool = candidate_der == self.root.public_bytes(_DER)
             if is_root:
                 candidate = self.root
@@ -617,9 +621,12 @@ class CertValidator:
                 raise CertValidationError(
                     f'Certificate is the pinned root CA, not {profile.value}'
                 )
-            path = self._build_path(cert, chain, profile)
+            # Links verified while building the path are not verified
+            # a second time by _verify_path_links
+            verified: set[tuple[bytes, bytes, bool]] = set()
+            path = self._build_path(cert, chain, profile, verified)
             self._verify_link(self.root, self.root, child_is_hybrid=True)
-            self._verify_path_links(path, profile)
+            self._verify_path_links(path, profile, verified)
             if expected is None:
                 raise CertValidationError(
                     f'Expected identity is required for profile '
@@ -681,6 +688,7 @@ class CertValidator:
         cert: x509.Certificate,
         chain: list[x509.Certificate],
         profile: CertProfile,
+        verified: set[tuple[bytes, bytes, bool]],
     ) -> list[x509.Certificate]:
         path: list[x509.Certificate] = [cert]
         path_ders: set[bytes] = {cert.public_bytes(_DER)}
@@ -692,7 +700,8 @@ class CertValidator:
                 profile == CertProfile.TLS_LEAF and len(path) == 1
             )
             issuer, is_root = self._find_issuer(
-                current, candidates, child_is_hybrid, path_ders
+                current, candidates, child_is_hybrid, path_ders,
+                verified
             )
             path.append(issuer)
             path_ders.add(issuer.public_bytes(_DER))
@@ -711,6 +720,7 @@ class CertValidator:
         self,
         path: list[x509.Certificate],
         profile: CertProfile,
+        verified: set[tuple[bytes, bytes, bool]],
     ) -> None:
         for index in range(len(path) - 1):
             child: x509.Certificate = path[index]
@@ -718,4 +728,9 @@ class CertValidator:
             child_is_hybrid: bool = not (
                 index == 0 and profile == CertProfile.TLS_LEAF
             )
-            self._verify_link(child, issuer, child_is_hybrid)
+            link: tuple[bytes, bytes, bool] = (
+                child.public_bytes(_DER), issuer.public_bytes(_DER),
+                child_is_hybrid,
+            )
+            if link not in verified:
+                self._verify_link(child, issuer, child_is_hybrid)

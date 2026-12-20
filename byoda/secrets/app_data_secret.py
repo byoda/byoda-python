@@ -215,8 +215,11 @@ class AppDataSecret(DataSecret):
             Paths.APP_DATACERT_DOWNLOAD, app_id=self.app_id
         )
         log_data['url'] = url
+        # Check the fingerprint before the certificate is validated and
+        # cached, so a certificate other than the one asked for is never
+        # cached
         cert_data: str | None = await super().download(
-            url, fingerprint=fingerprint
+            url, fingerprint=fingerprint, validate=False
         )
         if cert_data is None:
             return
@@ -228,5 +231,5 @@ class AppDataSecret(DataSecret):
                 f'Downloaded app data cert for app {self.app_id} does not '
                 f'have the requested fingerprint {fingerprint}'
             )
-        self.validate_cached()
+        self.validate_cached(expected=expected)
         _LOGGER.debug('Added data cert to cache', extra=log_data)

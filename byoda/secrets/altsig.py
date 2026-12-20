@@ -7,6 +7,9 @@ X.509 alternative-key extensions and PreTbsCertificate handling
 '''
 
 from cryptography import x509
+from cryptography.x509 import ExtensionNotFound
+from cryptography.x509 import ObjectIdentifier
+from cryptography.x509.extensions import DuplicateExtension
 from cryptography.exceptions import InvalidSignature
 from cryptography.exceptions import UnsupportedAlgorithm
 from cryptography.hazmat.primitives import hashes
@@ -21,7 +24,6 @@ from cryptography.hazmat.primitives.asymmetric.mldsa import \
 from pyasn1.codec.der import decoder
 from pyasn1.codec.der import encoder
 from pyasn1.error import PyAsn1Error
-from pyasn1.type import tag
 from pyasn1.type import univ
 from pyasn1_modules import rfc2986
 from pyasn1_modules import rfc5280
@@ -105,35 +107,13 @@ def _tbs_extensions(
     return [extension for extension in tbs['extensions']]
 
 
-def _alt_extensions(
-    tbs: rfc5280.TBSCertificate
-) -> dict[str, rfc5280.Extension]:
-    found: dict[str, list[rfc5280.Extension]] = {
-        oid: [] for oid in ALT_OIDS
-    }
-    for extension in _tbs_extensions(tbs):
-        oid: str = str(extension['extnID'])
-        if oid in found:
-            found[oid].append(extension)
-
-    result: dict[str, rfc5280.Extension] = {}
-    for oid, matches in found.items():
-        if not matches:
-            raise AltSignatureError(
-                f'Missing alternative extension {oid}'
-            )
-        if len(matches) > 1:
-            raise AltSignatureError(
-                f'Duplicate alternative extension {oid}'
-            )
-        result[oid] = matches[0]
-    return result
-
-
 def _algorithm_identifier_der() -> bytes:
     identifier: rfc5280.AlgorithmIdentifier = rfc5280.AlgorithmIdentifier()
     identifier['algorithm'] = univ.ObjectIdentifier(OID_ML_DSA_65)
     return encoder.encode(identifier)
+
+
+_ML_DSA_65_ALGORITHM_DER: bytes = _algorithm_identifier_der()
 
 
 def _check_alt_algorithm(value: bytes) -> None:
@@ -177,22 +157,131 @@ def _load_alt_public_key(value: bytes) -> MLDSA65PublicKey:
     return key
 
 
-def _alt_signature_value(extension: rfc5280.Extension) -> bytes:
-    bits: univ.BitString
-    rest: bytes
+_DER_SEQUENCE: int = 0x30
+_DER_INTEGER: int = 0x02
+_DER_OID: int = 0x06
+_DER_BIT_STRING: int = 0x03
+_DER_VERSION: int = 0xa0
+_DER_EXTENSIONS: int = 0xa3
+
+# DER of the OBJECT IDENTIFIER 2.5.29.74 (altSignatureValue)
+_ALT_SIGNATURE_VALUE_OID_DER: bytes = b'\x06\x03\x55\x1d\x4a'
+
+
+def _der_tlv(tag_byte: int, body: bytes) -> bytes:
+    length: int = len(body)
+    if length < 128:
+        return bytes([tag_byte, length]) + body
+
+    size: bytes = length.to_bytes(
+        (length.bit_length() + 7) // 8, 'big'
+    )
+    return bytes([tag_byte, 0x80 | len(size)]) + size + body
+
+
+def _der_elements(
+    data: bytes, start: int, end: int
+) -> list[tuple[int, int, int, int]]:
+    '''
+    Splits DER content into its TLV elements. Each element is returned as
+    (tag, element start, content start, element end). Only low-number tags
+    are accepted, which is all a TBSCertificate uses.
+    '''
+
+    elements: list[tuple[int, int, int, int]] = []
+    offset: int = start
+    while offset < end:
+        if end - offset < 2:
+            raise AltSignatureError('Truncated DER element')
+        tag_byte: int = data[offset]
+        if tag_byte & 0x1f == 0x1f:
+            raise AltSignatureError('Unsupported DER tag')
+        first: int = data[offset + 1]
+        header: int = 2
+        length: int
+        if first < 0x80:
+            length = first
+        else:
+            size: int = first & 0x7f
+            if size == 0 or size > 4 or offset + 2 + size > end:
+                raise AltSignatureError('Invalid DER length')
+            length = int.from_bytes(
+                data[offset + 2:offset + 2 + size], 'big'
+            )
+            if length < 128 or data[offset + 2] == 0:
+                raise AltSignatureError('Non-minimal DER length')
+            header += size
+        content: int = offset + header
+        element_end: int = content + length
+        if element_end > end:
+            raise AltSignatureError('DER element exceeds its container')
+        elements.append((tag_byte, offset, content, element_end))
+        offset = element_end
+    return elements
+
+
+def _single_element(
+    data: bytes, tag_byte: int, what: str
+) -> tuple[int, int]:
+    elements: list[tuple[int, int, int, int]] = _der_elements(
+        data, 0, len(data)
+    )
+    if len(elements) != 1 or elements[0][0] != tag_byte:
+        raise AltSignatureError(f'Invalid {what}')
+    return elements[0][2], elements[0][3]
+
+
+def _alt_extension_values(cert: x509.Certificate) -> dict[str, bytes]:
+    '''
+    Returns the DER extnValue of each of the three alternative-key
+    extensions, read with cryptography's strict DER parser
+    '''
+
     try:
-        bits, rest = decoder.decode(
-            bytes(extension['extnValue']), asn1Spec=univ.BitString()
-        )
-    except PyAsn1Error as exc:
+        extensions: x509.Extensions = cert.extensions
+    except DuplicateExtension as exc:
         raise AltSignatureError(
-            f'Invalid altSignatureValue: {exc}'
+            f'Duplicate alternative extension {exc.oid.dotted_string}'
         ) from exc
-    if rest:
+    except ValueError as exc:
         raise AltSignatureError(
-            'Trailing data after altSignatureValue'
+            f'Invalid certificate extensions: {exc}'
+        ) from exc
+
+    values: dict[str, bytes] = {}
+    for oid in ALT_OIDS:
+        try:
+            extension: x509.Extension[x509.ExtensionType] = \
+                extensions.get_extension_for_oid(ObjectIdentifier(oid))
+        except ExtensionNotFound as exc:
+            raise AltSignatureError(
+                f'Missing alternative extension {oid}'
+            ) from exc
+        values[oid] = extension.value.public_bytes()
+    return values
+
+
+def _check_alt_algorithm_der(value: bytes) -> None:
+    if value == _ML_DSA_65_ALGORITHM_DER:
+        return
+    # Use the full decoder to say what is wrong with it
+    _check_alt_algorithm(value)
+    raise AltSignatureError(
+        'altSignatureAlgorithm is not the DER encoding of ML-DSA-65'
+    )
+
+
+def _alt_signature_bits(value: bytes) -> bytes:
+    content: int
+    end: int
+    content, end = _single_element(
+        value, _DER_BIT_STRING, 'altSignatureValue'
+    )
+    if end - content < 2 or value[content] != 0:
+        raise AltSignatureError(
+            'altSignatureValue must be a BIT STRING without unused bits'
         )
-    return bits.asOctets()
+    return value[content + 1:end]
 
 
 def alt_public_key(cert: x509.Certificate) -> MLDSA65PublicKey:
@@ -202,39 +291,68 @@ def alt_public_key(cert: x509.Certificate) -> MLDSA65PublicKey:
     unique, and name ML-DSA-65.
     '''
 
-    tbs: rfc5280.TBSCertificate = _decode_tbs(cert)
-    extensions: dict[str, rfc5280.Extension] = _alt_extensions(tbs)
-    _check_alt_algorithm(
-        bytes(extensions[OID_ALT_SIGNATURE_ALGORITHM]['extnValue'])
-    )
-    _alt_signature_value(extensions[OID_ALT_SIGNATURE_VALUE])
-    return _load_alt_public_key(
-        bytes(extensions[OID_SUBJECT_ALT_PUBLIC_KEY_INFO]['extnValue'])
-    )
+    values: dict[str, bytes] = _alt_extension_values(cert)
+    _check_alt_algorithm_der(values[OID_ALT_SIGNATURE_ALGORITHM])
+    _alt_signature_bits(values[OID_ALT_SIGNATURE_VALUE])
+    return _load_alt_public_key(values[OID_SUBJECT_ALT_PUBLIC_KEY_INFO])
 
 
 def pre_tbs_certificate(cert: x509.Certificate) -> bytes:
     '''
     Builds the DER PreTbsCertificate: the TBSCertificate fields in order
     without the signature AlgorithmIdentifier and with the extensions
-    minus altSignatureValue.
+    minus altSignatureValue. The fields are copied as they are from the
+    certificate's DER TBSCertificate, which cryptography has already
+    parsed as strict DER.
     '''
 
-    tbs: rfc5280.TBSCertificate = _decode_tbs(cert)
-    parts: list[bytes] = [
-        encoder.encode(tbs[name]) for name in PRE_TBS_FIELDS
-        if tbs[name].isValue
-    ]
-    if tbs['extensions'].isValue:
-        extensions: rfc5280.Extensions = rfc5280.Extensions().subtype(
-            explicitTag=tag.Tag(
-                tag.tagClassContext, tag.tagFormatConstructed, 3
+    tbs: bytes = cert.tbs_certificate_bytes
+    content: int
+    end: int
+    content, end = _single_element(tbs, _DER_SEQUENCE, 'TBSCertificate')
+    fields: list[tuple[int, int, int, int]] = _der_elements(
+        tbs, content, end
+    )
+
+    serial_index: int = 1 if fields and fields[0][0] == _DER_VERSION else 0
+    signature_index: int = serial_index + 1
+    if len(fields) <= signature_index \
+            or fields[serial_index][0] != _DER_INTEGER \
+            or fields[signature_index][0] != _DER_SEQUENCE:
+        raise AltSignatureError('Invalid TBSCertificate structure')
+
+    parts: list[bytes] = []
+    for index, (tag_byte, start, inner, stop) in enumerate(fields):
+        if index == signature_index:
+            continue
+        if tag_byte != _DER_EXTENSIONS:
+            parts.append(tbs[start:stop])
+            continue
+
+        ext_content: int
+        ext_end: int
+        ext_content, ext_end = _single_element(
+            tbs[inner:stop], _DER_SEQUENCE, 'extensions'
+        )
+        ext_content += inner
+        ext_end += inner
+        kept: list[bytes] = []
+        for _, ext_start, ext_inner, ext_stop in _der_elements(
+            tbs, ext_content, ext_end
+        ):
+            ext_fields: list[tuple[int, int, int, int]] = _der_elements(
+                tbs, ext_inner, ext_stop
+            )
+            if not ext_fields or ext_fields[0][0] != _DER_OID:
+                raise AltSignatureError('Invalid certificate extension')
+            oid_der: bytes = tbs[ext_fields[0][1]:ext_fields[0][3]]
+            if oid_der != _ALT_SIGNATURE_VALUE_OID_DER:
+                kept.append(tbs[ext_start:ext_stop])
+        parts.append(
+            _der_tlv(
+                _DER_EXTENSIONS, _der_tlv(_DER_SEQUENCE, b''.join(kept))
             )
         )
-        for extension in tbs['extensions']:
-            if str(extension['extnID']) != OID_ALT_SIGNATURE_VALUE:
-                extensions.append(extension)
-        parts.append(encoder.encode(extensions))
     return _der_sequence(b''.join(parts))
 
 
@@ -246,17 +364,10 @@ def verify_alt_signature(
     issuer's ML-DSA-65 public key.
     '''
 
-    tbs: rfc5280.TBSCertificate = _decode_tbs(cert)
-    extensions: dict[str, rfc5280.Extension] = _alt_extensions(tbs)
-    _check_alt_algorithm(
-        bytes(extensions[OID_ALT_SIGNATURE_ALGORITHM]['extnValue'])
-    )
-    _load_alt_public_key(
-        bytes(extensions[OID_SUBJECT_ALT_PUBLIC_KEY_INFO]['extnValue'])
-    )
-    signature: bytes = _alt_signature_value(
-        extensions[OID_ALT_SIGNATURE_VALUE]
-    )
+    values: dict[str, bytes] = _alt_extension_values(cert)
+    _check_alt_algorithm_der(values[OID_ALT_SIGNATURE_ALGORITHM])
+    _load_alt_public_key(values[OID_SUBJECT_ALT_PUBLIC_KEY_INFO])
+    signature: bytes = _alt_signature_bits(values[OID_ALT_SIGNATURE_VALUE])
     data: bytes = pre_tbs_certificate(cert)
     try:
         issuer_mldsa_pub.verify(signature, data)

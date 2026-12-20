@@ -56,6 +56,42 @@ ROOT_NAME: str = 'root-ca.test.net'
 LEAF_NAME: str = 'leaf.test.net'
 
 
+def _pyasn1_pre_tbs(cert: x509.Certificate) -> bytes:
+    '''
+    Reference PreTbsCertificate built with pyasn1: the TBSCertificate
+    fields without the signature AlgorithmIdentifier, and the extensions
+    without altSignatureValue
+    '''
+
+    tbs: rfc5280.TBSCertificate
+    tbs, _ = decoder.decode(
+        cert.tbs_certificate_bytes, asn1Spec=rfc5280.TBSCertificate()
+    )
+    fields: list[str] = [
+        'version', 'serialNumber', 'issuer', 'validity', 'subject',
+        'subjectPublicKeyInfo', 'issuerUniqueID', 'subjectUniqueID',
+    ]
+    parts: list[bytes] = [
+        encoder.encode(tbs[name]) for name in fields if tbs[name].isValue
+    ]
+    if tbs['extensions'].isValue:
+        extensions: rfc5280.Extensions = rfc5280.Extensions().subtype(
+            explicitTag=tag.Tag(
+                tag.tagClassContext, tag.tagFormatConstructed, 3
+            )
+        )
+        for extension in tbs['extensions']:
+            if str(extension['extnID']) != OID_ALT_SIGNATURE_VALUE:
+                extensions.append(extension)
+        parts.append(encoder.encode(extensions))
+    body: bytes = b''.join(parts)
+    length: int = len(body)
+    if length < 128:
+        return b'\x30' + bytes([length]) + body
+    size: bytes = length.to_bytes((length.bit_length() + 7) // 8, 'big')
+    return b'\x30' + bytes([0x80 | len(size)]) + size + body
+
+
 def _load_vector(name: str) -> x509.Certificate:
     with open(VECTOR_DIR + name, 'rb') as file_desc:
         data: bytes = file_desc.read()
@@ -398,6 +434,25 @@ class TestAltSig(unittest.TestCase):
         second: bytes = pre_tbs_certificate(leaf)
         self.assertEqual(first, second)
         self.assertNotEqual(first, leaf.tbs_certificate_bytes)
+
+    def test_pre_tbs_matches_pyasn1_reference(self) -> None:
+        '''
+        The DER walk that builds the PreTbsCertificate gives the same bytes
+        as decoding and re-encoding the TBSCertificate with pyasn1, for the
+        Bouncy Castle vectors and for a BYODA certificate
+        '''
+
+        certs: list[x509.Certificate] = [
+            _load_vector('bc-root.pem'),
+            _load_vector('bc-intermediate.pem'),
+            _load_vector('bc-leaf.pem'),
+            self._leaf(),
+        ]
+        for cert in certs:
+            with self.subTest(subject=cert.subject.rfc4514_string()):
+                self.assertEqual(
+                    pre_tbs_certificate(cert), _pyasn1_pre_tbs(cert)
+                )
 
     def test_csr_round_trip(self) -> None:
         builder: x509.CertificateSigningRequestBuilder = \

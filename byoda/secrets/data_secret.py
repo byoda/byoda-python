@@ -31,6 +31,7 @@ from byoda import config
 
 from .secret import Secret
 from .secret import UnvalidatedSecretError
+from .cert_validator import ExpectedIdentity
 from .key_bundle import KeyBundleError
 from .encryption import decrypt_message
 from .encryption import decrypt_stream
@@ -394,10 +395,17 @@ class DataSecret(Secret):
     @override
     async def download(self, url: str, ca_filepath: str = None,
                        network_name: str | None = None,
-                       fingerprint: str | None = None) -> str | None:
+                       fingerprint: str | None = None,
+                       expected: ExpectedIdentity | None = None,
+                       validate: bool = True) -> str | None:
         '''
         Downloads the data secret of a remote member
 
+        :param expected: the identity the certificate must have; by default
+        the identity this secret was constructed with
+        :param validate: parse and validate the downloaded certificate.
+        Callers that must check something before the certificate is
+        validated and cached pass False and validate it themselves.
         :returns MemberSecret : the downloaded data secret as a string
         :raises: (none)
         '''
@@ -415,8 +423,8 @@ class DataSecret(Secret):
             url, root_ca_filepath=ca_filepath, network_name=network_name,
             fingerprint=fingerprint
         )
-        if cert_data is not None:
+        if cert_data is not None and validate:
             self.from_string(cert_data)
-            self.validate_cached()
+            self.validate_cached(expected=expected)
 
         return cert_data
