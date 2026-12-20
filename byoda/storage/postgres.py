@@ -417,7 +417,7 @@ class PostgresStorage(Sql):
         log_data['protected_cloud_filepath'] = protected_cloud_filepath
         _LOGGER.info(f'Restoring DB from cloud', extra=log_data)
         local_filepath: str = \
-            self.paths.get(Paths.ACCOUNT_DATA_DIR) + '/{BACKUP_FILE}'
+            self.paths.get(Paths.ACCOUNT_DATA_DIR) + f'/{BACKUP_FILE}'
         log_data['local_filepath'] = local_filepath
         protected_local_filepath: str = \
             f'{local_filepath}.{PROTECTED_FILE_EXTENSION}'

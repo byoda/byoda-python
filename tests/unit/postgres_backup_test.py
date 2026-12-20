@@ -8,7 +8,6 @@ Test cases for the encryption context of Postgres backups
 :license    : GPLv3
 '''
 
-import os
 import tempfile
 import unittest
 
@@ -62,7 +61,7 @@ class TestPostgresBackupContext(unittest.IsolatedAsyncioTestCase):
         for connection_string in CONNECTION_STRINGS:
             with self.subTest(connection_string=connection_string), \
                     tempfile.TemporaryDirectory() as tmp_dir, \
-                    patch('byoda.storage.postgres.subprocess.run'):
+                    patch('byoda.storage.postgres.subprocess.run') as run:
                 server: SimpleNamespace = self._server(tmp_dir)
                 data_secret: MagicMock = server.account.data_secret
                 storage = PostgresStorage(
@@ -83,7 +82,20 @@ class TestPostgresBackupContext(unittest.IsolatedAsyncioTestCase):
                     data_secret.decrypt_file.call_args.args[2],
                     EXPECTED_CONTEXT,
                 )
-                self.assertTrue(os.path.isdir(tmp_dir))
+
+                # Restore decrypts to the same file that backup dumped to
+                dump_filepath: str = f'{tmp_dir}/backup.dump'
+                self.assertEqual(
+                    data_secret.encrypt_file.call_args.args[0],
+                    dump_filepath,
+                )
+                self.assertEqual(
+                    data_secret.decrypt_file.call_args.args[1],
+                    dump_filepath,
+                )
+                self.assertEqual(
+                    run.call_args_list[-1].args[0][-1], dump_filepath
+                )
 
 
 if __name__ == '__main__':
