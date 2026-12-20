@@ -244,8 +244,7 @@ class Schema:
         await storage_driver.write(filepath, self.as_string())
 
     def create_signature(self, secret: DataSecret,
-                         signature_type: SignatureType,
-                         hash_algo: str = 'SHA256') -> None:
+                         signature_type: SignatureType) -> None:
         '''
         Generate a signature for the data contract. The network will only
         sign a service contract if:
@@ -264,9 +263,9 @@ class Schema:
             if self.json_schema['signatures'].get(SignatureType.SERVICE.value):
                 raise ValueError('Service signature already exists')
 
-            message_signature = ServiceSignature(secret, hash_algo=hash_algo)
+            message_signature = ServiceSignature(secret)
         else:
-            message_signature = NetworkSignature(secret, hash_algo=hash_algo)
+            message_signature = NetworkSignature(secret)
 
         schema_str: bytes = self.as_string()
         message_signature.sign_message(schema_str)
@@ -275,8 +274,8 @@ class Schema:
         self.json_schema['signatures'][signature_type.value] = \
             message_signature.as_dict()
 
-    def verify_signature(self, secret: Secret, signature_type: SignatureType,
-                         hash_algo: str = 'SHA256') -> None:
+    def verify_signature(self, secret: Secret,
+                         signature_type: SignatureType) -> None:
         '''
         Verifies the signature of the data contract. The signature by the
         service only covers the data contract, the signature by the network
@@ -303,10 +302,15 @@ class Schema:
             # A signature of a schema never covers the network signature so
             # we remove it from the schema
             original_schema: dict[str, object] = deepcopy(schema)
-            signature: MessageSignature = NetworkSignature.from_dict(
-                schema['signatures'].pop(SignatureType.NETWORK.value),
-                data_secret=self.network_data_secret
-            )
+            try:
+                signature: MessageSignature = NetworkSignature.from_dict(
+                    schema['signatures'].pop(SignatureType.NETWORK.value),
+                    data_secret=self.network_data_secret
+                )
+            except (KeyError, TypeError) as exc:
+                raise ValueError(
+                    f'Invalid network signature in JSON Schema: {exc}'
+                ) from exc
 
         if signature_type == SignatureType.SERVICE:
             if not original_schema:
@@ -316,15 +320,20 @@ class Schema:
             if not secret or not secret.cert:
                 secret = self.service_data_secret
 
-            signature = ServiceSignature.from_dict(
-                schema['signatures'].pop(
-                    SignatureType.SERVICE.value
-                ),
-                data_secret=secret
-            )
+            try:
+                signature = ServiceSignature.from_dict(
+                    schema['signatures'].pop(
+                        SignatureType.SERVICE.value
+                    ),
+                    data_secret=secret
+                )
+            except (KeyError, TypeError) as exc:
+                raise ValueError(
+                    f'Invalid service signature in JSON Schema: {exc}'
+                ) from exc
 
         schema_str: str = self.as_string()
-        signature.verify_message(schema_str, secret, hash_algo=hash_algo)
+        signature.verify_message(schema_str, secret)
 
         # Restore the original schema after we popped the signature
         self.json_schema = original_schema

@@ -12,7 +12,6 @@ import json
 import os
 import struct
 
-from copy import copy
 from typing import ClassVar
 from typing import Self
 from typing import TypeVar
@@ -26,7 +25,6 @@ from cryptography.fernet import Fernet
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import ec
-from cryptography.hazmat.primitives.asymmetric import utils
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
@@ -40,7 +38,11 @@ from byoda.util.paths import Paths
 from byoda import config
 
 from .secret import Secret
-from .ca_secret import CaSecret
+from .secret import UnvalidatedSecretError
+from .hybrid_signature import HybridSignature
+from .hybrid_signature import SignaturePurpose
+from .hybrid_signature import hybrid_sign
+from .hybrid_signature import hybrid_verify
 
 Server = TypeVar('Server')
 
@@ -53,10 +55,6 @@ _KEY_ENVELOPE_INFO: bytes = b'byoda data secret protected shared key v1'
 _KEY_ENVELOPE_SALT_LENGTH: int = 32
 _KEY_ENVELOPE_NONCE_LENGTH: int = 12
 _KEY_ENVELOPE_KEY_LENGTH: int = 32
-
-# This is not a limit to the data getting signed or verified, but
-# a limit to the amount of data fed to the hasher at each iteration
-_SIGN_MAX_MESSAGE_LENGTH = 1024
 
 
 class DataSecret(Secret):
@@ -391,13 +389,13 @@ class DataSecret(Secret):
             raise ValueError('Unable to decrypt protected shared key') \
                 from exc
 
-    def sign_message(self, message: str, hash_algorithm: str = 'SHA256'
-                     ) -> bytes:
+    def sign_message(self, message: bytes | str,
+                     purpose: SignaturePurpose) -> HybridSignature:
         '''
-        Sign a message
+        Sign a message with ECDSA P-256 and ML-DSA-65
 
-        :returns: signature for the message
-        :raises: ValueError, NotImplementedError
+        :returns: the hybrid signature for the message
+        :raises: ValueError if the input or secret is invalid
         '''
 
         if isinstance(message, str):
@@ -407,30 +405,33 @@ class DataSecret(Secret):
                 f'Message must be of type string or bytes, not {type(message)}'
             )
 
+        if not isinstance(self.private_key, ec.EllipticCurvePrivateKey):
+            raise ValueError(
+                'Data secret does not have an EC private key to sign with'
+            )
+        if self.mldsa_private_key is None:
+            raise ValueError(
+                'Data secret does not have an ML-DSA private key to sign with'
+            )
+
         fingerprint: str = self.fingerprint().hex()
-
         _LOGGER.debug(
-            f'Creating signature with cert with fingerprint {fingerprint}'
+            f'Creating hybrid signature with cert with fingerprint '
+            f'{fingerprint}'
         )
 
-        if hash_algorithm.lower() not in CaSecret.VALID_SIGNATURE_HASHES:
-            raise ValueError(f'Unsupported hash algorithm: {hash_algorithm}')
-        chosen_hash = hashes.SHA256()
-
-        digest: bytes = DataSecret._get_digest(message, chosen_hash)
-
-        signature: bytes = self.private_key.sign(
-            digest, ec.ECDSA(utils.Prehashed(chosen_hash))
+        return hybrid_sign(
+            self.private_key, self.mldsa_private_key, purpose, message
         )
 
-        return signature
-
-    def verify_message_signature(self, message: str, signature: bytes,
-                                 hash_algorithm: str = 'SHA256') -> None:
+    def verify_message_signature(self, message: bytes | str,
+                                 signature: HybridSignature,
+                                 purpose: SignaturePurpose) -> None:
         '''
-        Verify the signature for a message
+        Verify the hybrid signature for a message
 
-        :raises: InvalidSignature if the signature is invalid, ValueError
+        :raises: UnvalidatedSecretError if the secret has not been validated,
+                 InvalidSignature if the signature is invalid, ValueError
                  if the input is invalid
         '''
 
@@ -441,46 +442,34 @@ class DataSecret(Secret):
                 f'Message must be of type string or bytes, not {type(message)}'
             )
 
-        if hash_algorithm == 'SHA256':
-            chosen_hash = hashes.SHA256()
-        else:
-            raise NotImplementedError(
-                'Only SHA256 is supported as hash algorithm'
+        if not isinstance(signature, HybridSignature):
+            raise ValueError(
+                f'Signature must be a HybridSignature, not {type(signature)}'
+            )
+
+        if not self.validated:
+            raise UnvalidatedSecretError(
+                f'Secret {self._secret_name()} has not been validated'
+            )
+
+        if not self.cert:
+            raise ValueError('Data secret does not have a certificate')
+
+        public_key = self.cert.public_key()
+        if not isinstance(public_key, ec.EllipticCurvePublicKey):
+            raise ValueError(
+                'Data secret certificate does not have an EC public key'
             )
 
         fingerprint: str = self.fingerprint().hex()
         _LOGGER.debug(
-            f'Verifying signature with cert with fingerprint {fingerprint}'
+            f'Verifying hybrid signature with cert with fingerprint '
+            f'{fingerprint}'
         )
 
-        digest: bytes = DataSecret._get_digest(message, chosen_hash)
-
-        self.cert.public_key().verify(
-            signature,
-            digest,
-            ec.ECDSA(utils.Prehashed(chosen_hash))
+        hybrid_verify(
+            public_key, self.mldsa_public_key(), signature, purpose, message
         )
-
-    @staticmethod
-    def _get_digest(message: bytes, chosen_hash: hashes) -> bytes:
-        '''
-        Generates a digest hash for any length of message
-        '''
-
-        hasher = hashes.Hash(chosen_hash)
-        message = copy(message)
-        while message:
-            if len(message) > _SIGN_MAX_MESSAGE_LENGTH:
-                hasher.update(message[:_SIGN_MAX_MESSAGE_LENGTH])
-                message = message[_SIGN_MAX_MESSAGE_LENGTH:]
-            else:
-                hasher.update(message)
-                message = None
-        digest: bytes = hasher.finalize()
-
-        _LOGGER.debug(f'Generated digest: {digest.hex()}')
-
-        return digest
 
     @override
     async def download(self, url: str, ca_filepath: str = None,

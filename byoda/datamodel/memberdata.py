@@ -78,6 +78,7 @@ from byoda.datacache.counter_cache import CounterCache
 from byoda.requestauth.requestauth import RequestAuth
 
 from byoda.secrets.data_secret import InvalidSignature
+from byoda.secrets.hybrid_signature import HybridSignature
 
 from byoda.storage import FileMode
 
@@ -413,7 +414,9 @@ class MemberData(dict):
                   first: int, after: str | None, depth: int,
                   relations: list[str], remote_member_id: UUID,
                   timestamp: float, origin_member_id: UUID,
-                  origin_signature: Base64Str, signature_format_version: int,
+                  origin_signature: Base64Str,
+                  origin_pq_signature: Base64Str,
+                  signature_format_version: int,
                   query: QueryModel, remote_addr: str, auth: RequestAuth,
                   class_ref: callable, edge_class_ref: callable,
                   log_data: dict[str, any] = {}
@@ -440,6 +443,7 @@ class MemberData(dict):
         :param origin_member_id: the ID of the member that originated the query
         :param origin_signature: the signature of the query as set by the pod
         originating the query
+        :param origin_pq_signature: the post-quantum signature of the query
         :param signature_format_version: the version of the signature format
         :param query: the REST query requested by the client, provided to
         use as basis for proxying the request
@@ -478,7 +482,8 @@ class MemberData(dict):
                 await DataProxy.verify_signature(
                     service_id, relations, data_filter,
                     timestamp, origin_member_id,
-                    origin_signature, signature_format_version
+                    origin_signature, origin_pq_signature,
+                    signature_format_version
                 )
             except InvalidSignature:
                 raise ByodaValueError(
@@ -643,11 +648,13 @@ class MemberData(dict):
                 2 if has_logical_groups(query.filter) else 1
             )
 
-            query.origin_signature = proxy.create_signature(
+            signature: HybridSignature = proxy.create_signature(
                 member.service_id, query.relations, query.filter,
                 query.timestamp, query.origin_member_id, log_data=log_data,
                 signature_format_version=query.signature_format_version
             )
+            query.origin_signature = signature.ecdsa_b64()
+            query.origin_pq_signature = signature.mldsa_b64()
 
         all_data: list[dict[str, any]] = await proxy.proxy_query_request(
             class_name, query, sending_member_id, log_data

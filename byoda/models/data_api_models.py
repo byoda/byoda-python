@@ -188,6 +188,13 @@ class QueryModel(BaseModel):
         )
     )
 
+    origin_pq_signature: Base64Str | None = Field(
+        default=None, description=(
+            'post-quantum signature of a recursive query, '
+            'signed by the originater of the query'
+        )
+    )
+
     signature_format_version: Annotated[
         int | None, AfterValidator(
             check_signature_format_version

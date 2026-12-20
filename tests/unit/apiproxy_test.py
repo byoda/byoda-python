@@ -26,6 +26,8 @@ from byoda.datamodel.data_proxy import DataProxy
 from byoda.util.message_signature import MessageSignature
 
 from byoda.secrets.member_data_secret import MemberDataSecret
+from byoda.secrets.hybrid_signature import HybridSignature
+from byoda.secrets.hybrid_signature import SignaturePurpose
 
 from byoda.servers.pod_server import PodServer
 
@@ -145,15 +147,20 @@ class TestAccountManager(unittest.IsolatedAsyncioTestCase):
         await data_secret.load(
             with_private_key=True, password=private_key_password
         )
+        data_secret.validated = True
 
         # Test to validate message signatures, which are used for recursive
         # queries
         plaintext = 'ik ben toch niet gek!'
         msg_sig = MessageSignature(data_secret)
-        signature: bytes = msg_sig.sign_message(plaintext)
+        signature: HybridSignature = msg_sig.sign_message(plaintext)
         msg_sig.verify_message(plaintext)
-        signature = data_secret.sign_message(plaintext)
-        data_secret.verify_message_signature(plaintext, signature)
+        signature = data_secret.sign_message(
+            plaintext, SignaturePurpose.DATA_PROXY_REQUEST
+        )
+        data_secret.verify_message_signature(
+            plaintext, signature, SignaturePurpose.DATA_PROXY_REQUEST
+        )
 
         azure_member.schema = account_member.schema
         data_proxy = DataProxy(azure_member)
@@ -162,14 +169,16 @@ class TestAccountManager(unittest.IsolatedAsyncioTestCase):
         timestamp: datetime = datetime.now(timezone.utc)
         origin_member_id: str = AZURE_POD_MEMBER_ID
 
-        origin_signature: str = data_proxy.create_signature(
+        hybrid_signature: HybridSignature = data_proxy.create_signature(
             BYOTUBE_SERVICE_ID, relations, filters, timestamp,
             origin_member_id, member_data_secret=data_secret
         )
+        origin_signature: str = hybrid_signature.ecdsa_b64()
+        origin_pq_signature: str = hybrid_signature.mldsa_b64()
 
         await data_proxy.verify_signature(
             BYOTUBE_SERVICE_ID, relations, filters, timestamp,
-            origin_member_id, origin_signature, 1
+            origin_member_id, origin_signature, origin_pq_signature, 1
         )
 
 

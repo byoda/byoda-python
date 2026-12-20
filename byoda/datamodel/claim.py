@@ -9,8 +9,6 @@ restrict streaming & download access to the content.
 :license    : GPLv3
 '''
 
-import base64
-
 from uuid import uuid4
 from uuid import UUID
 from typing import Self
@@ -38,6 +36,8 @@ from byoda.datastore.data_store import DataStore
 from byoda.secrets.data_secret import DataSecret
 from byoda.secrets.data_secret import InvalidSignature
 from byoda.secrets.app_data_secret import AppDataSecret
+from byoda.secrets.hybrid_signature import HybridSignature
+from byoda.secrets.hybrid_signature import SignaturePurpose
 
 from byoda.util.api_client.restapi_client import RestApiClient
 from byoda.util.api_client.restapi_client import HttpMethod
@@ -73,6 +73,7 @@ CLAIM_FIELDS: dict[str, dict[str, UUID | list[str] | IdType | datetime]] = {
     'requester_type': {'type': IdType},
     'object_fields': {'type': list[str]},
     'signature': {'type': bytes},
+    'pq_signature': {'type': str},
     'signature_timestamp': {'type': datetime},
     'signature_format_version': {'type': int},
     'signature_url': {'type': str},
@@ -93,7 +94,8 @@ class Claim:
         'claim_status', 'request_id', 'object_type',
         'keyfield', 'keyfield_id', 'object_fields',
         'requester_id', 'requester_type', 'signature',
-        'signature_timestamp', 'signature_format_version',
+        'pq_signature', 'signature_timestamp',
+        'signature_format_version',
         'signature_url', 'renewal_url', 'confirmation_url',
         'cert_fingerprint', 'cert_expiration',
         'secret', 'verified'
@@ -117,6 +119,7 @@ class Claim:
         self.requester_type: IdType | None = None
 
         self.signature: bytes | None = None
+        self.pq_signature: str | None = None
         self.signature_timestamp: datetime | None = None
         self.signature_format_version: int | None = None
 
@@ -189,6 +192,7 @@ class Claim:
             self.requester_type = IdType(self.requester_type)
 
         self.signature = model.signature
+        self.pq_signature = getattr(model, 'pq_signature', None)
 
         self.signature_timestamp = model.signature_timestamp
         if isinstance(self.signature_timestamp, str):
@@ -247,6 +251,7 @@ class Claim:
             claim.requester_type = IdType(claim.requester_type)
 
         claim.signature = claim_data.get('signature')
+        claim.pq_signature = claim_data.get('pq_signature')
 
         claim.signature_timestamp = claim_data.get('signature_timestamp')
         if isinstance(claim.signature_timestamp, str):
@@ -359,7 +364,8 @@ class Claim:
 
         for field in CLAIM_FIELDS:
             if not getattr(self, field):
-                if field not in ['signature', 'signature_timestamp',
+                if field not in ['signature', 'pq_signature',
+                                 'signature_timestamp',
                                  'signature_format_version',
                                  'cert_expiration', 'cert_fingerprint']:
                     raise ValueError(f'Claim field has no data: {field}')
@@ -377,8 +383,11 @@ class Claim:
         self.signature_format_version = 1
 
         sig_data: bytes = self._get_bytes(data, format_version=1)
-        signature: bytes = secret.sign_message(sig_data)
-        self.signature = base64.b64encode(signature).decode('utf-8')
+        hybrid_signature: HybridSignature = secret.sign_message(
+            sig_data, SignaturePurpose.CLAIM
+        )
+        self.signature = hybrid_signature.ecdsa_b64()
+        self.pq_signature = hybrid_signature.mldsa_b64()
         self.verified = True
 
         return self.signature
@@ -389,7 +398,7 @@ class Claim:
         Verifies the signature
         '''
 
-        if not self.signature:
+        if not self.signature or not self.pq_signature:
             raise ValueError('Claim has no signature')
 
         if self.cert_expiration < datetime.now(tz=UTC):
@@ -411,8 +420,12 @@ class Claim:
         sig_data: bytes = self._get_bytes(data)
 
         try:
-            signature: bytes = base64.b64decode(self.signature)
-            secret.verify_message_signature(sig_data, signature)
+            signature: HybridSignature = HybridSignature.from_b64(
+                self.signature, self.pq_signature
+            )
+            secret.verify_message_signature(
+                sig_data, signature, SignaturePurpose.CLAIM
+            )
             self.verified = True
         except InvalidSignature as exc:
             _LOGGER.info(f'Failed to verify signature: {exc}')

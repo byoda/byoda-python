@@ -55,6 +55,8 @@ from byoda.secrets.appsca_secret import AppsCaSecret
 from byoda.servers.pod_server import PodServer
 
 from byoda.secrets.secret import Secret
+from byoda.secrets.hybrid_signature import HybridSignature
+from byoda.secrets.hybrid_signature import SignaturePurpose
 from byoda.secrets.ca_secret import CaSecret
 from byoda.secrets.secret import CertChain
 from byoda.secrets.validated_cert_cache import ValidatedCertCache
@@ -111,6 +113,7 @@ def _selfsigned_data_secret(common_name: str = 'data.test.net') -> DataSecret:
     secret.private_key = secret.generate_private_key()
     secret.common_name = common_name
     secret.create_selfsigned_cert(expire=10950)
+    secret.validated = True
     return secret
 
 
@@ -828,42 +831,50 @@ class TestDataSecretBase(unittest.IsolatedAsyncioTestCase):
 
     def test_sign_and_verify_reject_invalid_inputs(self) -> None:
         secret = _selfsigned_data_secret()
+        purpose = SignaturePurpose.DATA_CONTRACT
 
         with self.assertRaises(ValueError):
-            secret.sign_message(object())
+            secret.sign_message(object(), purpose)
 
         with self.assertRaises(ValueError):
-            secret.verify_message_signature(object(), b'signature')
-
-    def test_sign_rejects_unsupported_hash_algorithm(self) -> None:
-        secret = _selfsigned_data_secret()
-
-        with self.assertRaises(ValueError):
-            secret.sign_message('message', hash_algorithm='SHA512')
-
-        signature = secret.sign_message('message')
-        with self.assertRaises(NotImplementedError):
             secret.verify_message_signature(
-                'message', signature, hash_algorithm='SHA512'
+                object(), HybridSignature(b'', b''), purpose
             )
+
+        with self.assertRaises(ValueError):
+            secret.verify_message_signature(b'message', b'signature', purpose)
 
     def test_verify_rejects_altered_message_signature_and_wrong_cert(
         self
     ) -> None:
         secret = _selfsigned_data_secret('signer.test.net')
         wrong_secret = _selfsigned_data_secret('wrong.test.net')
-        signature = secret.sign_message(b'message')
+        purpose = SignaturePurpose.DATA_CONTRACT
+        signature: HybridSignature = secret.sign_message(b'message', purpose)
 
         with self.assertRaises(InvalidSignature):
-            secret.verify_message_signature(b'tampered', signature)
+            secret.verify_message_signature(b'tampered', signature, purpose)
 
-        bad_signature = bytearray(signature)
-        bad_signature[-1] ^= 1
+        bad_ecdsa = bytearray(signature.ecdsa)
+        bad_ecdsa[-1] ^= 1
+        bad_signature = HybridSignature(
+            ecdsa=bytes(bad_ecdsa), mldsa=signature.mldsa
+        )
         with self.assertRaises(InvalidSignature):
-            secret.verify_message_signature(b'message', bytes(bad_signature))
+            secret.verify_message_signature(b'message', bad_signature, purpose)
+
+        bad_mldsa = bytearray(signature.mldsa)
+        bad_mldsa[-1] ^= 1
+        bad_signature = HybridSignature(
+            ecdsa=signature.ecdsa, mldsa=bytes(bad_mldsa)
+        )
+        with self.assertRaises(InvalidSignature):
+            secret.verify_message_signature(b'message', bad_signature, purpose)
 
         with self.assertRaises(InvalidSignature):
-            wrong_secret.verify_message_signature(b'message', signature)
+            wrong_secret.verify_message_signature(
+                b'message', signature, purpose
+            )
 
     async def test_download_uses_default_ca_path_and_forwards_arguments(
         self
@@ -2121,6 +2132,7 @@ class TestAccountManager(unittest.IsolatedAsyncioTestCase):
         )
 
         app_data_secret.cert = cert_chain.signed_cert
+        app_data_secret.validated = True
 
         #
         # Test claims
@@ -2163,6 +2175,7 @@ class TestAccountManager(unittest.IsolatedAsyncioTestCase):
         verify_claim.cert_fingerprint = claim.cert_fingerprint
 
         verify_claim.signature = signature
+        verify_claim.pq_signature = claim.pq_signature
         verify_claim.verify_signature(asset_data, app_data_secret)
         self.assertTrue(verify_claim.verified)
 
@@ -2197,9 +2210,14 @@ class TestAccountManager(unittest.IsolatedAsyncioTestCase):
             member_data_secret.member_id, ADDRESSBOOK_SERVICE_ID, network
         )
         member_data_secret.create_selfsigned_cert(expire=10950)
+        member_data_secret.validated = True
 
-        signature = member_data_secret.sign_message(message)
-        member_data_secret.verify_message_signature(message, signature)
+        signature = member_data_secret.sign_message(
+            message, SignaturePurpose.DATA_CONTRACT
+        )
+        member_data_secret.verify_message_signature(
+            message, signature, SignaturePurpose.DATA_CONTRACT
+        )
 
     async def test_tls_negotiation(self) -> None:
         '''

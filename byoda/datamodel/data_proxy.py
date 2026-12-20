@@ -7,7 +7,6 @@ pods
 :license    : GPLv3
 '''
 
-import base64
 import orjson
 
 from uuid import UUID
@@ -44,6 +43,8 @@ from byoda.models.data_api_models import AppendModel
 
 from byoda.secrets.member_secret import MemberSecret
 from byoda.secrets.member_data_secret import MemberDataSecret
+from byoda.secrets.hybrid_signature import HybridSignature
+from byoda.secrets.hybrid_signature import SignaturePurpose
 
 from byoda import config
 
@@ -429,7 +430,9 @@ class DataProxy:
     async def verify_signature(service_id: int, relations: list[str] | None,
                                filters: dict[str, str] | None,
                                timestamp: datetime,
-                               origin_member_id: UUID, origin_signature: str,
+                               origin_member_id: UUID,
+                               origin_signature: str,
+                               origin_pq_signature: str,
                                signature_format_version: int | None) -> None:
         '''
         Verifies the signature of the recursive request
@@ -440,6 +443,7 @@ class DataProxy:
         :param timestamp: the timestamp of the request
         :param origin_member_id: the member ID of the pod that sent the request
         :param origin_signature: the signature of the request
+        :param origin_pq_signature: the post-quantum signature of the request
         :param signature_format_version: the format version of the signature
         :returns: (none)
         :raises: byoda.secrets.secret.InvalidSignature if the verification of
@@ -469,9 +473,13 @@ class DataProxy:
             origin_member_id, service_id, network.name
         )
 
-        origin_signature_decoded: bytes = base64.b64decode(origin_signature)
+        signature: HybridSignature = HybridSignature.from_b64(
+            origin_signature, origin_pq_signature
+        )
 
-        secret.verify_message_signature(plaintext, origin_signature_decoded)
+        secret.verify_message_signature(
+            plaintext, signature, SignaturePurpose.DATA_PROXY_REQUEST
+        )
 
     @staticmethod
     def _create_plaintext(service_id: int, relations: list[str] | None,
@@ -519,11 +527,10 @@ class DataProxy:
                          timestamp: datetime, origin_member_id: UUID | str,
                          member_data_secret: MemberDataSecret = None,
                          log_data: dict[str, any] = {},
-                         signature_format_version: int = 1) -> str:
+                         signature_format_version: int = 1) -> HybridSignature:
         '''
         Creates a signature for a recurisve request. This function returns
-        the signature as a base64 encoded string so it can be included in
-        a Data query
+        the hybrid signature which can be included in a Data query
         '''
 
         _LOGGER.debug(
@@ -541,7 +548,8 @@ class DataProxy:
         if not member_data_secret:
             member_data_secret: MemberDataSecret = self.member.data_secret
 
-        signature: bytes = member_data_secret.sign_message(plaintext)
-        signature_encoded: str = base64.b64encode(signature).decode('utf-8')
+        signature: HybridSignature = member_data_secret.sign_message(
+            plaintext, SignaturePurpose.DATA_PROXY_REQUEST
+        )
 
-        return signature_encoded
+        return signature
