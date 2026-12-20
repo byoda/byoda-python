@@ -27,7 +27,13 @@ from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PublicKey
 from cryptography.hazmat.primitives.asymmetric.x448 import X448PublicKey
 import jwt as py_jwt
 
+from datetime import UTC
+from datetime import datetime
+from datetime import timedelta
+
+from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives import serialization
+from cryptography.x509.oid import ExtendedKeyUsageOID
 from cryptography.hazmat.backends import default_backend
 from cryptography import x509
 
@@ -46,6 +52,8 @@ from byoda.secrets.membersca_secret import MembersCaSecret
 from byoda.secrets.member_secret import MemberSecret
 from byoda.secrets.appsca_secret import AppsCaSecret
 from byoda.secrets.app_secret import AppSecret
+from byoda.secrets.ca_secret import CaSecret
+from byoda.secrets.certchain import CertChain
 
 from byoda.servers.pod_server import PodServer
 
@@ -85,6 +93,51 @@ ROGUE_SERVICE_ID = 1111
 def _escaped_cert(secret: Secret) -> str:
     return quote(secret.cert_as_pem().decode('utf-8'), safe='')
 
+
+
+def _sign_without_policy(ca: CaSecret, csr: x509.CertificateSigningRequest,
+                         days: int) -> CertChain:
+    '''
+    Signs a TLS CSR the way a rogue CA would: with the CA's key but
+    without BYODA's common-name policy, which sign_csr always applies
+    '''
+
+    now: datetime = datetime.now(tz=UTC)
+    dns_names: list[str] = csr.extensions.get_extension_for_class(
+        x509.SubjectAlternativeName
+    ).value.get_values_for_type(x509.DNSName)
+    cert: x509.Certificate = x509.CertificateBuilder().subject_name(
+        csr.subject
+    ).issuer_name(
+        ca.cert.subject
+    ).public_key(
+        csr.public_key()
+    ).serial_number(
+        x509.random_serial_number()
+    ).not_valid_before(
+        now
+    ).not_valid_after(
+        now + timedelta(days=days)
+    ).add_extension(
+        x509.SubjectAlternativeName(
+            [x509.DNSName(name) for name in dns_names]
+        ), critical=False
+    ).add_extension(
+        x509.BasicConstraints(ca=False, path_length=None), critical=True
+    ).add_extension(
+        x509.SubjectKeyIdentifier.from_public_key(csr.public_key()),
+        critical=False
+    ).add_extension(
+        x509.AuthorityKeyIdentifier.from_issuer_public_key(
+            ca.private_key.public_key()
+        ), critical=False
+    ).add_extension(
+        x509.ExtendedKeyUsage(
+            [ExtendedKeyUsageOID.SERVER_AUTH, ExtendedKeyUsageOID.CLIENT_AUTH]
+        ), critical=False
+    ).sign(ca.private_key, hashes.SHA256())
+
+    return CertChain(cert, [ca.cert])
 
 class TestMTlsCertChain(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self) -> None:
@@ -169,7 +222,7 @@ class TestMTlsCertChain(unittest.IsolatedAsyncioTestCase):
         member_csr = await member_secret.create_csr()
         if skip_ca_policy:
             member_secret.from_signed_cert(
-                members_ca.sign_csr(member_csr, expire=365)
+                _sign_without_policy(members_ca, member_csr, 365)
             )
         else:
             member_secret.from_signed_cert(members_ca.sign_csr(member_csr))
@@ -186,7 +239,7 @@ class TestMTlsCertChain(unittest.IsolatedAsyncioTestCase):
         )
         if skip_ca_policy:
             app_secret.from_signed_cert(
-                apps_ca.sign_csr(app_csr, expire=365)
+                _sign_without_policy(apps_ca, app_csr, 365)
             )
         else:
             app_secret.from_signed_cert(apps_ca.sign_csr(app_csr))
@@ -201,7 +254,7 @@ class TestMTlsCertChain(unittest.IsolatedAsyncioTestCase):
         service_csr = await service_secret.create_csr()
         if skip_ca_policy:
             service_secret.from_signed_cert(
-                service_ca.sign_csr(service_csr, expire=2 * 365)
+                _sign_without_policy(service_ca, service_csr, 2 * 365)
             )
         else:
             service_secret.from_signed_cert(service_ca.sign_csr(service_csr))

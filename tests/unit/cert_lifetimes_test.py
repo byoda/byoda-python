@@ -332,10 +332,9 @@ class TestEcOnly(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(ValueError, 'EC P-256'):
             self.network.services_ca.sign_csr(csr, expire=30)
 
-    async def test_explicit_expire_skips_name_policy(self) -> None:
-        # The services CA only signs service CA CSRs; with an explicit
-        # expire= the name policy is not applied, so a test can mint a
-        # cert that the CA would normally refuse
+    async def test_explicit_expire_keeps_name_policy(self) -> None:
+        # The services CA only signs service CA CSRs; an explicit expire=
+        # does not bypass the common name policy
         member = MemberSecret(
             uuid4(), SERVICE_ID, paths=copy(self.network.paths),
             network_name=NETWORK
@@ -344,10 +343,8 @@ class TestEcOnly(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(PermissionError):
             self.network.services_ca.sign_csr(csr)
 
-        member.from_signed_cert(
+        with self.assertRaises(PermissionError):
             self.network.services_ca.sign_csr(csr, expire=30)
-        )
-        self.assertAlmostEqual(lifetime_days(member), 30, delta=1)
 
     async def test_rejects_p384_csr(self) -> None:
         self.assert_rejected(

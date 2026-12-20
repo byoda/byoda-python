@@ -19,6 +19,7 @@ import tempfile
 import unittest
 
 from uuid import UUID
+from copy import copy
 from types import SimpleNamespace
 from logging import Logger
 from random import randint
@@ -134,7 +135,7 @@ class _ReviewableCaSecret(CaSecret):
         self.network = network
         self.service_id = service_id
         self.accepted_csrs = accepted_csrs or {IdType.ACCOUNT: 30}
-        self.private_key = ec.generate_private_key(ec.SECP256R1())
+        self.private_key = self.generate_private_key()
         self.common_name = f'ca.{network}'
         self.create_selfsigned_cert(expire=10950, ca=True)
         self.is_root_cert = is_root_cert
@@ -1469,26 +1470,26 @@ class TestCaSecretBase(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(ValueError):
             ca.sign_csr(csr, expire='tomorrow')
 
+        contradiction = x509.BasicConstraints(ca=True, path_length=0)
         with self.assertRaises(ValueError):
-            ca.sign_csr(_csr(common_name, [common_name], key_usage=False),
-                        expire=1)
+            ca.sign_csr(
+                _csr(common_name, [common_name],
+                     basic_constraints=contradiction),
+                expire=1,
+            )
 
-    def test_sign_csr_preserves_requested_certificate_extensions(self) -> None:
+    def test_sign_csr_uses_profile_extensions(self) -> None:
         common_name = f'{get_test_uuid()}.accounts.{NETWORK}'
         ca = _ReviewableCaSecret(is_root_cert=False)
         issuer_cert = ca.cert
-        csr = _csr(
-            common_name,
-            [common_name],
-            basic_constraints=x509.BasicConstraints(ca=True, path_length=0),
-        )
+        csr = _csr(common_name, [common_name])
 
         cert_chain = ca.sign_csr(csr, expire=timedelta(days=3))
         cert = cert_chain.signed_cert
 
         key_usage = cert.extensions.get_extension_for_class(x509.KeyUsage)
         self.assertTrue(key_usage.value.digital_signature)
-        self.assertTrue(key_usage.value.key_encipherment)
+        self.assertFalse(key_usage.value.key_encipherment)
 
         extended_key_usage = cert.extensions.get_extension_for_class(
             x509.ExtendedKeyUsage
@@ -1496,12 +1497,15 @@ class TestCaSecretBase(unittest.IsolatedAsyncioTestCase):
         self.assertIn(
             x509.ExtendedKeyUsageOID.SERVER_AUTH, extended_key_usage.value
         )
+        self.assertIn(
+            x509.ExtendedKeyUsageOID.CLIENT_AUTH, extended_key_usage.value
+        )
 
         basic_constraints = cert.extensions.get_extension_for_class(
             x509.BasicConstraints
         )
-        self.assertTrue(basic_constraints.value.ca)
-        self.assertEqual(basic_constraints.value.path_length, None)
+        self.assertFalse(basic_constraints.value.ca)
+        self.assertIsNone(basic_constraints.value.path_length)
 
         cert.extensions.get_extension_for_class(x509.AuthorityKeyIdentifier)
         self.assertEqual(len(cert_chain.cert_chain), 1)
@@ -1649,109 +1653,73 @@ class TestAccountManager(unittest.IsolatedAsyncioTestCase):
         await server.shutdown()
 
     async def test_ca_pathlen(self) -> None:
-        storage = FileStorage(TEST_DIR, CloudType.LOCAL)
-        root_ca: CaSecret = CaSecret(
-            'root-ca.pem', 'root-ca.key', storage
+        network: Network = await Network.create(NETWORK, TEST_DIR, 'byoda')
+        service_ca = ServiceCaSecret(
+            SERVICE_ID,
+            SimpleNamespace(name=NETWORK, paths=copy(network.paths)),
         )
-        root_ca.private_key = ec.generate_private_key(ec.SECP256R1())
-        root_ca.common_name = 'test-root-ca'
-        root_ca.create_selfsigned_cert(expire=10950, ca=True)
-        await root_ca.save()
-
-        services_ca: CaSecret = CaSecret(
-            'services-ca.pem', 'services-ca.key', storage
-        )
-        services_ca_csr: x509.CertificateSigningRequest = \
-            await services_ca.create_csr('test-services-ca')
-        certchain: CertChain = root_ca.sign_csr(services_ca_csr, expire=3)
-        services_ca.from_signed_cert(certchain)
-        await services_ca.save(with_fingerprint=True)
-        services_ca.validate(root_ca, with_openssl=True)
-
-        service_ca: CaSecret = CaSecret(
-            'service-ca.pem', 'service-ca.key', storage
-        )
-        service_ca_csr: x509.CertificateSigningRequest = \
-            await service_ca.create_csr('test-service-ca')
-        certchain: CertChain = services_ca.sign_csr(service_ca_csr, expire=3)
-        service_ca.from_signed_cert(certchain)
+        csr: x509.CertificateSigningRequest = await service_ca.create_csr()
+        service_ca.from_signed_cert(network.services_ca.sign_csr(csr))
         await service_ca.save(with_fingerprint=True)
-        service_ca.validate(root_ca, with_openssl=True)
+        service_ca.validate(network.root_ca, with_openssl=True)
 
-        member_secret: Secret = Secret(
-            'member.pem', 'member.key', storage
+        members_ca = MembersCaSecret(
+            SERVICE_ID,
+            SimpleNamespace(name=NETWORK, paths=copy(network.paths)),
         )
-        member_csr: x509.CertificateSigningRequest = \
-            await member_secret.create_csr('test-member')
-        certchain: CertChain = service_ca.sign_csr(member_csr, expire=3)
-        member_secret.from_signed_cert(certchain)
+        csr = await members_ca.create_csr()
+        members_ca.from_signed_cert(service_ca.sign_csr(csr))
+        await members_ca.save(with_fingerprint=True)
+
+        member_secret = MemberSecret(
+            get_test_uuid(), SERVICE_ID, paths=copy(network.paths),
+            network_name=NETWORK,
+        )
+        csr = await member_secret.create_csr()
+        member_secret.from_signed_cert(members_ca.sign_csr(csr))
         await member_secret.save(with_fingerprint=True)
-        member_secret.validate(root_ca, with_openssl=True)
+        member_secret.validate(network.root_ca, with_openssl=True)
+
+        path_lengths: list[int | None] = [
+            cert.extensions.get_extension_for_class(
+                x509.BasicConstraints
+            ).value.path_length
+            for cert in (network.services_ca.cert, service_ca.cert,
+                         members_ca.cert)
+        ]
+        self.assertEqual(path_lengths, [2, 1, 0])
 
     async def test_ca_pathlen_fail(self) -> None:
-        storage = FileStorage(TEST_DIR, CloudType.LOCAL)
-        root_ca: CaSecret = CaSecret(
-            'root-ca.pem', 'root-ca.key', storage
+        network: Network = await Network.create(NETWORK, TEST_DIR, 'byoda')
+        service_ca = ServiceCaSecret(
+            SERVICE_ID,
+            SimpleNamespace(name=NETWORK, paths=copy(network.paths)),
         )
-        root_ca.private_key = ec.generate_private_key(ec.SECP256R1())
-        root_ca.common_name = 'test-root-ca'
-        root_ca.create_selfsigned_cert(expire=10950, ca=True)
-        await root_ca.save()
+        csr: x509.CertificateSigningRequest = await service_ca.create_csr()
 
-        services_ca: CaSecret = CaSecret(
-            'services-ca.pem', 'services-ca.key', storage
-        )
-        services_ca_csr: x509.CertificateSigningRequest = \
-            await services_ca.create_csr(
-                'test-services-ca'
-            )
-        certchain: CertChain = root_ca.sign_csr(services_ca_csr, expire=3)
-        services_ca.from_signed_cert(certchain)
-        await services_ca.save()
-        services_ca.validate(root_ca, with_openssl=True)
+        # The root CA only signs network-level CAs, not a service CA
+        with self.assertRaises(PermissionError):
+            network.root_ca.sign_csr(csr)
 
-        service_ca: CaSecret = CaSecret(
-            'service-ca.pem', 'service-ca.key', storage
+        service_ca.from_signed_cert(
+            network.services_ca.sign_csr(csr)
         )
-        service_ca_csr: x509.CertificateSigningRequest = \
-            await service_ca.create_csr(
-                'test-service-ca'
-            )
-        service_ca_certchain: CertChain = root_ca.sign_csr(
-            service_ca_csr, expire=3
+        members_ca = MembersCaSecret(
+            SERVICE_ID,
+            SimpleNamespace(name=NETWORK, paths=copy(network.paths)),
         )
-        service_ca.from_signed_cert(service_ca_certchain)
-        await service_ca.save()
-        service_ca.validate(root_ca, with_openssl=True)
+        csr = await members_ca.create_csr()
+        members_ca.from_signed_cert(service_ca.sign_csr(csr))
 
-        members_ca: CaSecret = CaSecret(
-            'members_ca.pem', 'members-ca.key', storage
-        )
-        members_ca_csr: x509.CertificateSigningRequest = \
-            await members_ca.create_csr(
-                'test-members-ca'
-            )
-        members_ca_certchain: CertChain = service_ca.sign_csr(
-            members_ca_csr, expire=3
-        )
-        members_ca.from_signed_cert(members_ca_certchain)
-        await members_ca.save()
-
-        member_secret: Secret = Secret(
-            'member.pem', 'member.key', storage
-        )
-        member_csr: x509.CertificateSigningRequest = \
-            await member_secret.create_csr(
-                'test-member'
-            )
-        member_certchain: CertChain = members_ca.sign_csr(
-            member_csr, expire=1
-        )
-        member_secret.from_signed_cert(member_certchain)
-        await member_secret.save()
-
-        member_secret.validate(root_ca, with_openssl=True)
-        member_secret.validate(root_ca, with_openssl=False)
+        # The members CA is at path length 0 and can not sign another CA.
+        # Its common-name policy refuses CA CSRs before the path length is
+        # reached, with a ValueError
+        service_ca_csr = await ServiceCaSecret(
+            SERVICE_ID,
+            SimpleNamespace(name=NETWORK, paths=copy(network.paths)),
+        ).create_csr()
+        with self.assertRaises(ValueError):
+            members_ca.sign_csr(service_ca_csr)
 
     async def test_ca_certchain(self) -> None:
         network: Network = await Network.create(NETWORK, TEST_DIR, 'byoda')

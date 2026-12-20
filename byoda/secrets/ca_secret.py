@@ -33,8 +33,19 @@ from byoda.storage.filestorage import FileStorage
 
 from .secret import Secret
 from .secret import CertChain
+from . import altsig
+from .cert_validator import CertProfile
 
 _LOGGER: Logger = getLogger(__name__)
+
+_CA_ENTITY_TYPES: frozenset[IdType] = frozenset({
+    IdType.ACCOUNTS_CA, IdType.SERVICES_CA, IdType.SERVICE_CA,
+    IdType.MEMBERS_CA, IdType.APPS_CA,
+})
+_DATA_ENTITY_TYPES: frozenset[IdType] = frozenset({
+    IdType.ACCOUNT_DATA, IdType.MEMBER_DATA, IdType.NETWORK_DATA,
+    IdType.SERVICE_DATA, IdType.APP_DATA,
+})
 
 _BYODA_DIR: str = '/.byoda/'
 _ROOT_DIR: str = os.environ['HOME'] + _BYODA_DIR
@@ -135,13 +146,12 @@ class CaSecret(Secret):
         # CSRs
         self.accepted_csrs: dict[IdType, int] = self._ACCEPTED_CSRS
 
-    @staticmethod
-    def review_csr_crypto(csr: CSR) -> None:
+    def review_csr_crypto(self, csr: CSR, profile: CertProfile) -> None:
         '''
         Checks the cryptography of the CSR: its signature must be valid,
         its key must be EC P-256 and it must be signed with ECDSA/SHA256.
-        These checks apply to every CSR we sign, regardless of whether
-        the policy for the common name of the CSR is applied
+        For hybrid profiles the alternative-key attributes and ML-DSA-65
+        signature must be valid; for TLS leaf profiles they must be absent.
 
         :raises: ValueError
         '''
@@ -163,6 +173,89 @@ class CaSecret(Secret):
             if hash_algo not in CaSecret.VALID_SIGNATURE_HASHES:
                 raise ValueError(f'Invalid algorithm: {hash_algo}')
 
+        if profile in (CertProfile.ROOT_CA, CertProfile.INTERMEDIATE_CA,
+                       CertProfile.DATA_LEAF):
+            altsig.verify_csr_alt_signature(csr)
+        elif profile == CertProfile.TLS_LEAF:
+            if altsig.has_alt_extensions(csr):
+                raise ValueError(
+                    'TLS CSR must not carry alternative-key attributes'
+                )
+        else:
+            raise ValueError(f'Unknown certificate profile: {profile}')
+
+    @staticmethod
+    def profile_for_id_type(id_type: IdType) -> CertProfile:
+        '''
+        Maps an entity type to the validation profile of its certificate
+        '''
+
+        if id_type in _CA_ENTITY_TYPES:
+            return CertProfile.INTERMEDIATE_CA
+        if id_type in _DATA_ENTITY_TYPES:
+            return CertProfile.DATA_LEAF
+        return CertProfile.TLS_LEAF
+
+    def profile_for_csr(self, csr: CSR) -> CertProfile:
+        '''
+        Selects the certificate profile from the entity type of the CSR's
+        common name, never from the extensions the CSR carries
+        '''
+
+        distinguished_name: str = ','.join(
+            [rdns.rfc4514_string() for rdns in csr.subject.rdns]
+        )
+        common_name: str = self.review_distinguishedname(
+            distinguished_name
+        )
+        entity_id: EntityId = self.review_commonname(common_name)
+        return CaSecret.profile_for_id_type(entity_id.id_type)
+
+    @staticmethod
+    def _secret_class_for_id_type(id_type: IdType) -> type[Secret]:
+        '''
+        Returns the secret class for an entity type, so that its key usage
+        and extended key usage constraints can be applied at issuance
+        '''
+
+        from .account_data_secret import AccountDataSecret
+        from .account_secret import AccountSecret
+        from .app_data_secret import AppDataSecret
+        from .app_secret import AppSecret
+        from .appsca_secret import AppsCaSecret
+        from .member_data_secret import MemberDataSecret
+        from .member_secret import MemberSecret
+        from .membersca_secret import MembersCaSecret
+        from .network_data_secret import NetworkDataSecret
+        from .networkaccountsca_secret import NetworkAccountsCaSecret
+        from .networkservicesca_secret import NetworkServicesCaSecret
+        from .service_data_secret import ServiceDataSecret
+        from .service_secret import ServiceSecret
+        from .serviceca_secret import ServiceCaSecret
+
+        mapping: dict[IdType, type[Secret]] = {
+            IdType.ACCOUNT: AccountSecret,
+            IdType.ACCOUNT_DATA: AccountDataSecret,
+            IdType.MEMBER: MemberSecret,
+            IdType.MEMBER_DATA: MemberDataSecret,
+            IdType.NETWORK_DATA: NetworkDataSecret,
+            IdType.SERVICE: ServiceSecret,
+            IdType.SERVICE_DATA: ServiceDataSecret,
+            IdType.APP: AppSecret,
+            IdType.APP_DATA: AppDataSecret,
+            IdType.ACCOUNTS_CA: NetworkAccountsCaSecret,
+            IdType.SERVICES_CA: NetworkServicesCaSecret,
+            IdType.SERVICE_CA: ServiceCaSecret,
+            IdType.MEMBERS_CA: MembersCaSecret,
+            IdType.APPS_CA: AppsCaSecret,
+        }
+        try:
+            return mapping[id_type]
+        except KeyError:
+            raise ValueError(
+                f'No secret class for entity type: {id_type}'
+            )
+
     @override
     def review_csr(self, csr: CSR, source: CsrSource = None) -> str:
         '''
@@ -181,7 +274,8 @@ class CaSecret(Secret):
         if not self.ca:
             raise ValueError('Only CAs review CSRs')
 
-        CaSecret.review_csr_crypto(csr)
+        if not csr.is_signature_valid:
+            raise ValueError('CSR with invalid signature')
 
         # We start parsing the Subject of the CSR, which
         # consists of a list of 'Relative' Distinguished Names
@@ -190,6 +284,8 @@ class CaSecret(Secret):
         )
 
         common_name: str = self.review_distinguishedname(distinguished_name)
+
+        self.review_csr_crypto(csr, self.profile_for_csr(csr))
 
         subject_name: str = self.review_subjectalternative_name(csr)
 
@@ -366,10 +462,20 @@ class CaSecret(Secret):
         if not self.private_key:
             raise KeyError('Private key not loaded')
 
+        entity_id: EntityId | str = self.review_csr(
+            csr, source=CsrSource.LOCAL
+        )
+        profile: CertProfile = self.profile_for_csr(csr)
+        self.review_csr_crypto(csr, profile)
+        if not isinstance(entity_id, EntityId):
+            entity_id = self.review_commonname(entity_id)
+
+        if entity_id.id_type not in self.accepted_csrs:
+            raise ValueError(
+                f'We do not sign CSRs for entity type: {entity_id.id_type}'
+            )
+
         if expire:
-            # With an explicit expiration, the policy for the common name
-            # is not applied but the cryptography of the CSR is checked
-            CaSecret.review_csr_crypto(csr)
             if isinstance(expire, int):
                 expiration: datetime = datetime.now(tz=UTC) + timedelta(
                     days=expire
@@ -384,48 +490,68 @@ class CaSecret(Secret):
                     f'{type(expire)}'
                 )
         else:
-            entity_id: EntityId | str = self.review_csr(
-                csr, source=CsrSource.LOCAL
-            )
-            if not isinstance(entity_id, EntityId):
-                entity_id = self.review_commonname(entity_id)
-
-            if entity_id.id_type not in self.accepted_csrs:
-                raise ValueError(
-                    f'We do not sign CSRs for entity type: {entity_id.id_type}'
-                )
             expiration_days: int = self.accepted_csrs[entity_id.id_type]
-
             expiration: datetime = \
                 datetime.now(tz=UTC) + timedelta(days=expiration_days)
 
         expiration = self._cap_expiration(csr, expiration)
 
+        is_ca: bool = profile in (
+            CertProfile.ROOT_CA, CertProfile.INTERMEDIATE_CA
+        )
         try:
-            ca_extension: x509.Extension[x509.BasicConstraints] = \
-                csr.extensions.get_extension_for_class(x509.BasicConstraints)
-            is_ca: bool = ca_extension.value.ca
+            csr_constraints: x509.Extension[x509.BasicConstraints] = \
+                csr.extensions.get_extension_for_class(
+                    x509.BasicConstraints
+                )
+            if csr_constraints.value.ca != is_ca:
+                raise ValueError(
+                    'CSR BasicConstraints contradict the certificate '
+                    f'profile {profile.value}'
+                )
         except x509.ExtensionNotFound:
-            is_ca = False
+            pass
 
-        try:
-            keyusage_extension: x509.Extension[x509.KeyUsage] = \
-                csr.extensions.get_extension_for_class(x509.KeyUsage)
-        except x509.ExtensionNotFound:
-            raise ValueError(
-                'CSR does not have Key Usage Constraints extension'
+        if is_ca:
+            path_length: int | None = (
+                self.max_path_length - 1
+                if self.max_path_length is not None else None
             )
+        else:
+            path_length = None
 
-        ext_keyusage_extension: x509.Extension[x509.ExtendedKeyUsage]
-        try:
-            ext_keyusage_extension: x509.Extension[x509.ExtendedKeyUsage] = \
-                csr.extensions.get_extension_for_class(x509.ExtendedKeyUsage)
-        except x509.ExtensionNotFound:
-            ext_keyusage_extension = None
+        secret_class: type[Secret] = self._secret_class_for_id_type(
+            entity_id.id_type
+        )
+        key_usage: x509.KeyUsage = x509.KeyUsage(
+            **secret_class._KEY_USAGE_CONSTRAINTS
+        )
+        extended_key_usage: list[x509.ObjectIdentifier] = list(
+            secret_class._EXTENDED_KEY_USAGE
+        )
 
         dnsname: str = self.review_subjectalternative_name(csr)
 
         _LOGGER.debug(f'Signing cert with cert {self.common_name}')
+
+        subject_key_identifier: x509.SubjectKeyIdentifier = \
+            x509.SubjectKeyIdentifier.from_public_key(
+                csr.public_key()
+            )
+        try:
+            issuer_ski: x509.SubjectKeyIdentifier = \
+                self.cert.extensions.get_extension_for_class(
+                    x509.SubjectKeyIdentifier
+                ).value
+            authority_key_identifier: x509.AuthorityKeyIdentifier = \
+                x509.AuthorityKeyIdentifier.from_issuer_subject_key_identifier(
+                    issuer_ski
+                )
+        except x509.ExtensionNotFound:
+            authority_key_identifier = \
+                x509.AuthorityKeyIdentifier.from_issuer_public_key(
+                    self.private_key.public_key()
+                )
 
         cert_builder: x509.CertificateBuilder = x509.CertificateBuilder(
         ).subject_name(
@@ -447,31 +573,38 @@ class CaSecret(Secret):
             critical=False
         ).add_extension(
             x509.BasicConstraints(
-                ca=is_ca, path_length=None
+                ca=is_ca, path_length=path_length
             ), critical=True,
         ).add_extension(
-            x509.SubjectKeyIdentifier.from_public_key(
-                csr.public_key()
-            ), critical=False
+            subject_key_identifier, critical=False
         ).add_extension(
-            keyusage_extension.value, critical=True
+            key_usage, critical=True
         )
 
-        if ext_keyusage_extension:
+        if extended_key_usage:
             cert_builder = cert_builder.add_extension(
-                ext_keyusage_extension.value, critical=False
+                x509.ExtendedKeyUsage(extended_key_usage), critical=False
             )
 
-        if not self.is_root_cert:
-            cert_builder = cert_builder.add_extension(
-                x509.AuthorityKeyIdentifier.from_issuer_public_key(
-                    self.private_key.public_key()
-                ), critical=False
-            )
-
-        cert: x509.Certificate = cert_builder.sign(
-            self.private_key, hashes.SHA256()
+        cert_builder = cert_builder.add_extension(
+            authority_key_identifier, critical=False
         )
+
+        if profile == CertProfile.TLS_LEAF:
+            cert: x509.Certificate = cert_builder.sign(
+                self.private_key, hashes.SHA256()
+            )
+        else:
+            if self.mldsa_private_key is None:
+                raise ValueError(
+                    'Issuing CA has no ML-DSA private key for '
+                    f'profile {profile.value}'
+                )
+            subject_mldsa_pub = altsig.verify_csr_alt_signature(csr)
+            cert = altsig.sign_hybrid_certificate(
+                cert_builder, subject_mldsa_pub, self.private_key,
+                self.mldsa_private_key
+            )
 
         cert_chain = []
         if not self.is_root_cert:

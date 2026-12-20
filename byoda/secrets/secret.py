@@ -329,6 +329,10 @@ class Secret:
             )
 
         self.is_root_cert = True
+        subject_key_identifier: x509.SubjectKeyIdentifier = \
+            x509.SubjectKeyIdentifier.from_public_key(
+                self.private_key.public_key()
+            )
         cert_builder: x509.CertificateBuilder = x509.CertificateBuilder(
         ).subject_name(
             subject
@@ -352,8 +356,10 @@ class Secret:
                 ca=ca, path_length=pathlen
             ), critical=True,
         ).add_extension(
-            x509.SubjectKeyIdentifier.from_public_key(
-                self.private_key.public_key()
+            subject_key_identifier, critical=False
+        ).add_extension(
+            x509.AuthorityKeyIdentifier.from_issuer_subject_key_identifier(
+                subject_key_identifier
             ), critical=False
         ).add_extension(
             x509.KeyUsage(
@@ -368,7 +374,20 @@ class Secret:
             cert_builder = cert_builder.add_extension(
                 x509.ExtendedKeyUsage(self.extended_key_usage), critical=False
             )
-        self.cert = cert_builder.sign(self.private_key, hashes.SHA256())
+        if self.HYBRID:
+            if self.mldsa_private_key is None:
+                raise ValueError(
+                    'Cannot create a hybrid self-signed certificate '
+                    'without an ML-DSA private key'
+                )
+            self.cert = altsig.sign_hybrid_certificate(
+                cert_builder, self.mldsa_private_key.public_key(),
+                self.private_key, self.mldsa_private_key
+            )
+        else:
+            self.cert = cert_builder.sign(
+                self.private_key, hashes.SHA256()
+            )
 
     async def create_csr(self, common_name: str, sans: str | list[str] = [],
                          renew: bool = False) -> CSR:
@@ -441,6 +460,17 @@ class Secret:
                 ),
                 critical=True,
             )
+
+        if self.HYBRID:
+            if self.mldsa_private_key is None:
+                raise ValueError(
+                    'Cannot create a hybrid CSR without an ML-DSA '
+                    'private key'
+                )
+            csr: x509.CertificateSigningRequest = altsig.sign_hybrid_csr(
+                csr_builder, self.private_key, self.mldsa_private_key
+            )
+            return csr
 
         algo: SHA256 | None = hashes.SHA256()
         if isinstance(self.private_key, Ed25519PrivateKey):
