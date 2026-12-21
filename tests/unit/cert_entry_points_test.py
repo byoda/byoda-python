@@ -678,6 +678,7 @@ class TestCertEntryPoints(unittest.IsolatedAsyncioTestCase):
             )
             csr: x509.CertificateSigningRequest = await service_ca.create_csr()
             dnsdb = SimpleNamespace(
+                lookup=AsyncMock(side_effect=KeyError),
                 lookup_fqdn=AsyncMock(side_effect=KeyError),
                 create_update=AsyncMock(),
             )
@@ -709,6 +710,7 @@ class TestCertEntryPoints(unittest.IsolatedAsyncioTestCase):
             )
             csr = await account_data.create_csr()
             dnsdb = SimpleNamespace(
+                lookup=AsyncMock(side_effect=KeyError),
                 lookup_fqdn=AsyncMock(side_effect=KeyError),
                 create_update=AsyncMock(),
             )

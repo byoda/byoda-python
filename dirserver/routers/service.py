@@ -212,11 +212,21 @@ async def post_service(request: Request, csr: CertSigningRequestModel,
         f'{entity_id.service_id}'
     )
 
+    # A service exists once it has a DNS record or the directory server
+    # saved a service CA cert for it. The common name of the CSR is that of
+    # the service CA, which never has a DNS record of its own
     try:
-        await dnsdb.lookup_fqdn(common_name, DnsRecordType.A)
-        dns_exists = True
+        await dnsdb.lookup(
+            None, IdType.SERVICE, DnsRecordType.A,
+            service_id=entity_id.service_id
+        )
+        dns_exists: bool = True
     except KeyError:
         dns_exists = False
+
+    service_ca_exists: bool = await ServiceCaSecret(
+        entity_id.service_id, network
+    ).cert_file_exists()
 
     if auth.is_authenticated:
         if auth.auth_source != AuthSource.CERT:
@@ -242,7 +252,7 @@ async def post_service(request: Request, csr: CertSigningRequestModel,
                 )
             )
     else:
-        if dns_exists:
+        if dns_exists or service_ca_exists:
             raise HTTPException(
                 status_code=403,
                 detail=(
