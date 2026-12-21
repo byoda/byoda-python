@@ -13,8 +13,10 @@ import tempfile
 import unittest
 
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 from unittest.mock import patch
 
+from byoda.datamodel.service import RegistrationStatus
 from byoda.datamodel.service import Service
 
 from byoda.datatypes import CloudType
@@ -66,6 +68,41 @@ class TestServiceContractFile(unittest.IsolatedAsyncioTestCase):
                 file_desc.write('{}')
 
             self.assertTrue(await service.schema_file_exists())
+
+    async def test_registration_status_loads_signed_contract(self) -> None:
+        '''
+        A service with a data secret and a signed contract on disk, but no
+        contract in memory, reports SchemaSigned
+        '''
+
+        server = SimpleNamespace(server_type=ServerType.DIRECTORY)
+        with tempfile.TemporaryDirectory() as root_dir, \
+                patch.object(config, 'server', server, create=True):
+            service: Service = _service(root_dir)
+            service.schema = None
+            service.data_secret = SimpleNamespace(cert=object())
+
+            async def load_schema(filepath: str) -> None:
+                service.schema = SimpleNamespace(
+                    signatures={
+                        'network': {'signature': 'n'},
+                        'service': {'signature': 's'},
+                    }
+                )
+
+            with patch.object(
+                Service, 'schema_file_exists',
+                new=AsyncMock(return_value=True)
+            ), patch.object(
+                Service, 'load_schema', new=AsyncMock(side_effect=load_schema)
+            ), patch.object(
+                Service, 'load_data_secret', new=AsyncMock()
+            ) as load_data_secret:
+                status: RegistrationStatus = \
+                    await service.get_registration_status()
+
+            self.assertEqual(status, RegistrationStatus.SchemaSigned)
+            load_data_secret.assert_not_called()
 
 
 if __name__ == '__main__':

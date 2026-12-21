@@ -608,7 +608,7 @@ class Service:
 
         if not self.schema:
             if await self.schema_file_exists():
-                if not self.data_secret or not self.data_secret.cert():
+                if not self.data_secret or not self.data_secret.cert:
                     await self.load_data_secret(
                         with_private_key=False, password=None
                     )
