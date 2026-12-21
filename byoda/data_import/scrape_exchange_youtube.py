@@ -340,11 +340,13 @@ def channel_from_payload(payload: dict[str, object], channel) -> object:
     channel.subscriber_count = payload.get('subscriber_count')
     channel.video_count = payload.get('video_count')
     channel.view_count = payload.get('view_count')
-    channel.courses = payload.get('courses') or []
-    channel.playlists = payload.get('playlists') or []
-    channel.posts = payload.get('posts') or []
-    channel.merch = payload.get('merch') or []
-    channel.channel_links = payload.get('channel_links') or []
+    channel.courses = _without_nulls(payload.get('courses') or [])
+    channel.playlists = _without_nulls(payload.get('playlists') or [])
+    channel.posts = _without_nulls(payload.get('posts') or [])
+    channel.merch = _without_nulls(payload.get('merch') or [])
+    channel.channel_links = _without_nulls(
+        payload.get('channel_links') or []
+    )
     channel.video_ids = payload.get('video_ids') or []
     return channel
 
@@ -415,7 +417,7 @@ def video_from_payload(
     video.aspect_ratio = payload.get('aspect_ratio')
     video.available_country_codes = payload.get('available_country_codes') or []
     video.duration = payload.get('duration')
-    video.heatmaps = payload.get('heatmaps') or []
+    video.heatmaps = _without_nulls(payload.get('heatmaps') or [])
     video.chapters = [
         YouTubeVideoChapter(chapter)
         for chapter in payload.get('chapters') or []
@@ -433,7 +435,7 @@ def video_from_payload(
     video.privacy_status = payload.get('privacy_status') or 'public'
     video.subtitles = payload.get('subtitles') or {}
     video.automatic_captions = payload.get('automatic_captions') or {}
-    video.formats = payload.get('formats') or {}
+    video.formats = _formats(payload.get('formats') or {})
     video.captions = _captions(video.subtitles, False)
     video.captions.extend(_captions(video.automatic_captions, True))
     video._transition_state(IngestStatus.QUEUED_START)
@@ -485,6 +487,53 @@ def _thumbnail_dict(values: dict[str, object]) -> dict[YouTubeThumbnail]:
         elif isinstance(value, dict) and value.get('url'):
             thumbnails[label] = YouTubeThumbnail(label, value)
     return thumbnails
+
+
+def _without_nulls(values: list[dict[str, object]]
+                   ) -> list[dict[str, object]]:
+    '''
+    The classes of the BYO.Tube contract do not allow null values, so
+    we drop the keys with a null value from the objects in the list,
+    including the objects in nested lists
+    '''
+
+    results: list[dict[str, object]] = []
+    for value in values:
+        if not isinstance(value, dict):
+            continue
+        results.append(
+            {
+                key: (
+                    _without_nulls(item) if isinstance(item, list)
+                    and any(isinstance(entry, dict) for entry in item)
+                    else item
+                )
+                for key, item in value.items() if item is not None
+            }
+        )
+    return results
+
+
+def _formats(values: dict[str, dict[str, object]]
+             ) -> list[dict[str, object]]:
+    '''
+    Converts the formats, keyed by format ID, to the list of
+    video_format objects of the BYO.Tube contract. The fragments of a
+    format are short-lived URLs and are not stored.
+    '''
+
+    formats: list[dict[str, object]] = []
+    for format_id, format_info in values.items():
+        if not isinstance(format_info, dict):
+            continue
+        format_data: dict[str, object] = {
+            key: value for key, value in format_info.items()
+            if key != 'fragments'
+        }
+        if not format_data.get('format_id'):
+            format_data['format_id'] = format_id
+        formats.extend(_without_nulls([format_data]))
+    return formats
 
 
 def _captions(

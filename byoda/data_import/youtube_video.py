@@ -174,8 +174,6 @@ class YouTubeVideo:
         'aspect_ratio': 'aspect_ratio',
         'available_country_codes': 'available_country_codes',
         'heatmaps': 'heatmaps',
-        'subtitles': 'subtitles',
-        'automatic_captions': 'automatic_captions',
         'formats': 'formats',
         'keywords': 'keywords',
         'tags': 'tags',
@@ -257,7 +255,7 @@ class YouTubeVideo:
         self.heatmaps: list[dict[str, float]] = []
         self.subtitles: dict[str, list[dict[str, any]]] = {}
         self.automatic_captions: dict[str, list[dict[str, any]]] = {}
-        self.formats: dict[str, any] = {}
+        self.formats: list[dict[str, any]] = []
         self.monetizations: Monetizations | None = None
 
         # Data for the Byoda table with assets
