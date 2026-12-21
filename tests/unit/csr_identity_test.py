@@ -31,6 +31,7 @@ from byoda.datatypes import ServerRole
 from byoda.secrets.account_secret import AccountSecret
 from byoda.secrets.app_data_secret import AppDataSecret
 from byoda.secrets.member_secret import MemberSecret
+from byoda.secrets.service_secret import ServiceSecret
 from byoda.secrets.serviceca_secret import ServiceCaSecret
 from byoda.util.paths import Paths
 
@@ -245,10 +246,7 @@ class TestCsrIdentity(unittest.IsolatedAsyncioTestCase):
             service_id, self.network
         )
         csr: x509.CertificateSigningRequest = await secret.create_csr()
-        self.network.dnsdb = SimpleNamespace(
-            lookup_fqdn=AsyncMock(side_effect=KeyError),
-            create_update=AsyncMock(),
-        )
+        self.network.dnsdb = self._dnsdb(None)
         config.server.network = self.network
         auth: SimpleNamespace = SimpleNamespace(
             authenticate=AsyncMock(),
@@ -266,6 +264,112 @@ class TestCsrIdentity(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(HTTPException) as exc:
             await service_router.post_service(self.request, model, auth)
         self.assertEqual(exc.exception.status_code, 403)
+
+    def _unauthenticated(self) -> SimpleNamespace:
+        return SimpleNamespace(
+            authenticate=AsyncMock(),
+            is_authenticated=False,
+            auth_source=None,
+            id_type=None,
+            service_id=None,
+            remote_addr='127.0.0.1',
+        )
+
+    def _dnsdb(self, registered_service_id: int | None) -> SimpleNamespace:
+        '''
+        A DNS database that has an A record only for the service with
+        registered_service_id
+        '''
+
+        registered: set[str] = set()
+        if registered_service_id is not None:
+            registered.add(
+                ServiceSecret.create_commonname(registered_service_id, NETWORK)
+            )
+
+        async def lookup_fqdn(fqdn: str, record_type: object) -> str:
+            if fqdn not in registered:
+                raise KeyError(fqdn)
+            return '127.0.0.1'
+
+        async def lookup(uuid: object, id_type: IdType, record_type: object,
+                         service_id: int | None = None) -> str:
+            return await lookup_fqdn(
+                ServiceSecret.create_commonname(service_id, NETWORK),
+                record_type
+            )
+
+        return SimpleNamespace(
+            lookup_fqdn=lookup_fqdn, lookup=lookup,
+            create_update=AsyncMock(),
+        )
+
+    async def _service_ca_csr(self, service_id: int) -> SimpleNamespace:
+        secret: ServiceCaSecret = ServiceCaSecret(service_id, self.network)
+        csr: x509.CertificateSigningRequest = await secret.create_csr()
+        return SimpleNamespace(
+            csr=csr.public_bytes(serialization.Encoding.PEM).decode('utf-8')
+        )
+
+    async def test_service_csr_unauthenticated_for_registered_service(
+        self
+    ) -> None:
+        '''
+        A service with a DNS record can only get a new service CA signed
+        when it authenticates with its TLS client cert
+        '''
+
+        from dirserver.routers import service as service_router
+
+        service_id: int = 87654322
+        self.network.dnsdb = self._dnsdb(service_id)
+        config.server.network = self.network
+        model: SimpleNamespace = await self._service_ca_csr(service_id)
+        with self.assertRaises(HTTPException) as exc:
+            await service_router.post_service(
+                self.request, model, self._unauthenticated()
+            )
+        self.assertEqual(exc.exception.status_code, 403)
+        self.network.dnsdb.create_update.assert_not_called()
+
+    async def test_service_csr_unauthenticated_for_signed_service_ca(
+        self
+    ) -> None:
+        '''
+        A service whose service CA cert the directory server already saved
+        can only get a new one signed when it authenticates, also when its
+        DNS record is missing
+        '''
+
+        from dirserver.routers import service as service_router
+
+        service_id: int = 87654323
+        self.network.dnsdb = self._dnsdb(None)
+        config.server.network = self.network
+        model: SimpleNamespace = await self._service_ca_csr(service_id)
+        await service_router.post_service(
+            self.request, model, self._unauthenticated()
+        )
+
+        other: SimpleNamespace = await self._service_ca_csr(service_id)
+        with self.assertRaises(HTTPException) as exc:
+            await service_router.post_service(
+                self.request, other, self._unauthenticated()
+            )
+        self.assertEqual(exc.exception.status_code, 403)
+
+    async def test_service_csr_unauthenticated_for_new_service(self) -> None:
+        from dirserver.routers import service as service_router
+
+        service_id: int = 87654324
+        self.network.dnsdb = self._dnsdb(None)
+        config.server.network = self.network
+        model: SimpleNamespace = await self._service_ca_csr(service_id)
+        result: dict[str, str] = await service_router.post_service(
+            self.request, model, self._unauthenticated()
+        )
+        self.assertIn('BEGIN CERTIFICATE', result['signed_cert'])
+        self.network.dnsdb.create_update.assert_called_once()
 
 
 if __name__ == '__main__':

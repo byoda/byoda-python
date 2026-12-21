@@ -325,8 +325,12 @@ class Service:
                 f'Service-servers, not from a {type(server)}'
             )
 
-        filepath: str = self.paths.get(Paths.SERVICE_FILE, service_id=self.service_id)
-        return os.path.exists(filepath)
+        # The path is relative to the root directory of the storage driver,
+        # not to the working directory of the process
+        filepath: str = self.paths.get(
+            Paths.SERVICE_FILE, service_id=self.service_id
+        )
+        return await self.storage_driver.exists(filepath)
 
     async def create_secrets(self, network_services_ca: NetworkServicesCaSecret,
                        local: bool = False, password: str = None) -> None:
@@ -604,7 +608,7 @@ class Service:
 
         if not self.schema:
             if await self.schema_file_exists():
-                if not self.data_secret or not self.data_secret.cert():
+                if not self.data_secret or not self.data_secret.cert:
                     await self.load_data_secret(
                         with_private_key=False, password=None
                     )
