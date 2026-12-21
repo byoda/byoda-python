@@ -1072,20 +1072,15 @@
                         "description": "engagement heatmap segments for the video",
                         "type": "array",
                         "items": {
-                            "type": "object"
+                            "$ref": "/schemas/video_heatmap"
                         }
-                    },
-                    "subtitles": {
-                        "description": "subtitle tracks as reported by the publisher platform",
-                        "type": "object"
-                    },
-                    "automatic_captions": {
-                        "description": "auto-generated caption tracks as reported by the publisher platform",
-                        "type": "object"
                     },
                     "formats": {
                         "description": "available media formats as reported by the publisher platform",
-                        "type": "object"
+                        "type": "array",
+                        "items": {
+                            "$ref": "/schemas/video_format"
+                        }
                     },
                     "keywords": {
                         "description": "comma-separated list of keywords",
@@ -1162,6 +1157,110 @@
                     }
                 },
                 "required": ["created_timestamp", "asset_id", "asset_type"]
+            },
+            "video_heatmap": {
+                "$id": "/schemas/video_heatmap",
+                "$schema": "https://json-schema.org/draft/2020-12/schema#",
+                "description": "An engagement heatmap segment of a video",
+                "type": "object",
+                "properties": {
+                    "start_time": {
+                        "description": "start of the segment, as an offset in seconds from the start of the video",
+                        "type": "number"
+                    },
+                    "end_time": {
+                        "description": "end of the segment, as an offset in seconds from the start of the video",
+                        "type": "number"
+                    },
+                    "value": {
+                        "description": "relative engagement for the segment, between 0 and 1",
+                        "type": "number"
+                    }
+                }
+            },
+            "video_format": {
+                "$id": "/schemas/video_format",
+                "$schema": "https://json-schema.org/draft/2020-12/schema#",
+                "description": "A media format of a video as reported by the publisher platform",
+                "type": "object",
+                "properties": {
+                    "format_id": {
+                        "type": "string"
+                    },
+                    "format_note": {
+                        "type": "string"
+                    },
+                    "ext": {
+                        "type": "string"
+                    },
+                    "audio_ext": {
+                        "type": "string"
+                    },
+                    "video_ext": {
+                        "type": "string"
+                    },
+                    "protocol": {
+                        "type": "string"
+                    },
+                    "audio_codec": {
+                        "type": "string"
+                    },
+                    "video_codec": {
+                        "type": "string"
+                    },
+                    "container": {
+                        "type": "string"
+                    },
+                    "url": {
+                        "type": "string",
+                        "format": "uri"
+                    },
+                    "width": {
+                        "type": "integer"
+                    },
+                    "height": {
+                        "type": "integer"
+                    },
+                    "fps": {
+                        "type": "number"
+                    },
+                    "quality": {
+                        "type": "number"
+                    },
+                    "dynamic_range": {
+                        "type": "string"
+                    },
+                    "has_drm": {
+                        "type": "boolean"
+                    },
+                    "tbr": {
+                        "type": "number"
+                    },
+                    "abr": {
+                        "type": "number"
+                    },
+                    "asr": {
+                        "type": "integer"
+                    },
+                    "audio_channels": {
+                        "type": "number"
+                    },
+                    "rows": {
+                        "type": "integer"
+                    },
+                    "cols": {
+                        "type": "integer"
+                    },
+                    "resolution": {
+                        "type": "string"
+                    },
+                    "aspect_ratio": {
+                        "type": "number"
+                    },
+                    "format": {
+                        "type": "string"
+                    }
+                }
             },
             "video_caption": {
                 "$id": "/schemas/video_caption",
@@ -1551,35 +1650,35 @@
                         "description": "courses exposed by the publisher platform for the channel",
                         "type": "array",
                         "items": {
-                            "type": "object"
+                            "$ref": "/schemas/channel_course"
                         }
                     },
                     "playlists": {
                         "description": "playlists exposed by the publisher platform for the channel",
                         "type": "array",
                         "items": {
-                            "type": "object"
+                            "$ref": "/schemas/channel_playlist"
                         }
                     },
                     "posts": {
                         "description": "posts exposed by the publisher platform for the channel",
                         "type": "array",
                         "items": {
-                            "type": "object"
+                            "$ref": "/schemas/channel_post"
                         }
                     },
                     "merch": {
                         "description": "merchandise exposed by the publisher platform for the channel",
                         "type": "array",
                         "items": {
-                            "type": "object"
+                            "$ref": "/schemas/channel_product"
                         }
                     },
                     "channel_links": {
                         "description": "channel links exposed by the publisher platform",
                         "type": "array",
                         "items": {
-                            "type": "object"
+                            "$ref": "/schemas/channel_link"
                         }
                     },
                     "video_ids": {
@@ -1595,6 +1694,191 @@
                         "items": {
                             "$ref": "/schemas/claim"
                         }
+                    }
+                }
+            },
+            "channel_course": {
+                "$id": "/schemas/channel_course",
+                "$schema": "https://json-schema.org/draft/2020-12/schema#",
+                "description": "A YouTube course (curated playlist)",
+                "type": "object",
+                "properties": {
+                    "playlist_id": {
+                        "type": "string"
+                    },
+                    "title": {
+                        "type": "string"
+                    },
+                    "video_count": {
+                        "type": "integer"
+                    },
+                    "thumbnail_url": {
+                        "type": "string",
+                        "format": "uri"
+                    },
+                    "channel_id": {
+                        "type": "string"
+                    },
+                    "url": {
+                        "type": "string",
+                        "format": "uri"
+                    },
+                    "videos": {
+                        "type": "array",
+                        "items": {
+                            "$ref": "/schemas/channel_course_video"
+                        }
+                    },
+                    "created_timestamp": {
+                        "type": "string",
+                        "format": "date-time"
+                    }
+                }
+            },
+            "channel_course_video": {
+                "$id": "/schemas/channel_course_video",
+                "$schema": "https://json-schema.org/draft/2020-12/schema#",
+                "description": "A single child video inside a YouTube course",
+                "type": "object",
+                "properties": {
+                    "video_id": {
+                        "type": "string"
+                    },
+                    "title": {
+                        "type": "string"
+                    },
+                    "duration_label": {
+                        "type": "string"
+                    }
+                }
+            },
+            "channel_playlist": {
+                "$id": "/schemas/channel_playlist",
+                "$schema": "https://json-schema.org/draft/2020-12/schema#",
+                "description": "A YouTube playlist",
+                "type": "object",
+                "properties": {
+                    "playlist_id": {
+                        "type": "string"
+                    },
+                    "title": {
+                        "type": "string"
+                    },
+                    "video_count": {
+                        "type": "integer"
+                    },
+                    "thumbnail_url": {
+                        "type": "string",
+                        "format": "uri"
+                    },
+                    "channel_id": {
+                        "type": "string"
+                    },
+                    "url": {
+                        "type": "string",
+                        "format": "uri"
+                    },
+                    "created_timestamp": {
+                        "type": "string",
+                        "format": "date-time"
+                    }
+                }
+            },
+            "channel_post": {
+                "$id": "/schemas/channel_post",
+                "$schema": "https://json-schema.org/draft/2020-12/schema#",
+                "description": "A YouTube community post",
+                "type": "object",
+                "properties": {
+                    "post_id": {
+                        "type": "string"
+                    },
+                    "content_text": {
+                        "type": "string"
+                    },
+                    "published_time_text": {
+                        "type": "string"
+                    },
+                    "vote_count": {
+                        "type": "string"
+                    },
+                    "attachment_type": {
+                        "type": "string"
+                    },
+                    "video_id": {
+                        "type": "string"
+                    },
+                    "image_urls": {
+                        "type": "array",
+                        "items": {
+                            "type": "string"
+                        }
+                    },
+                    "poll_choices": {
+                        "type": "array",
+                        "items": {
+                            "type": "string"
+                        }
+                    },
+                    "channel_id": {
+                        "type": "string"
+                    },
+                    "url": {
+                        "type": "string",
+                        "format": "uri"
+                    },
+                    "created_timestamp": {
+                        "type": "string",
+                        "format": "date-time"
+                    }
+                }
+            },
+            "channel_product": {
+                "$id": "/schemas/channel_product",
+                "$schema": "https://json-schema.org/draft/2020-12/schema#",
+                "description": "A YouTube store product",
+                "type": "object",
+                "properties": {
+                    "title": {
+                        "type": "string"
+                    },
+                    "price": {
+                        "type": "string"
+                    },
+                    "merchant_name": {
+                        "type": "string"
+                    },
+                    "thumbnail_url": {
+                        "type": "string",
+                        "format": "uri"
+                    },
+                    "product_url": {
+                        "type": "string",
+                        "format": "uri"
+                    },
+                    "accessibility_title": {
+                        "type": "string"
+                    },
+                    "channel_id": {
+                        "type": "string"
+                    },
+                    "created_timestamp": {
+                        "type": "string",
+                        "format": "date-time"
+                    }
+                }
+            },
+            "channel_link": {
+                "$id": "/schemas/channel_link",
+                "$schema": "https://json-schema.org/draft/2020-12/schema#",
+                "description": "A featured/related channel linked from the channel page",
+                "type": "object",
+                "properties": {
+                    "channel_handle": {
+                        "type": "string"
+                    },
+                    "subscriber_count": {
+                        "type": "integer"
                     }
                 }
             },

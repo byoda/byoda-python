@@ -324,7 +324,7 @@ class TestScrapeExchangeYouTubeMapping(unittest.TestCase):
         )
         self.assertEqual(video.subtitles['en'][0]['extension'], 'vtt')
         self.assertEqual(video.captions[0].extension, 'vtt')
-        self.assertEqual(video.formats, {'251': {'format_id': '251'}})
+        self.assertEqual(video.formats, [{'format_id': '251'}])
         self.assertEqual(len(video.chapters), 1)
         self.assertEqual(len(video.captions), 1)
         self.assertEqual(video.ingest_status, IngestStatus.QUEUED_START)
