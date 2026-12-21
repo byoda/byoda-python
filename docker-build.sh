@@ -66,9 +66,11 @@ if [[ "${NAME}" == "angie" ]]; then
     ANGIE_TAG=latest
     ${DOCKER} build . --file Dockerfile-${TARGET} --tag byoda/${TARGET}:${ANGIE_TAG} --build-arg TAG=${ANGIE_TAG}
     if [ "$?" -eq "0" ]; then
-        export IMAGE_ID=$(${DOCKER} images --format='{{.ID}}'  | head -1)
-        echo "Pushing image: $IMAGE_ID"
-        ${DOCKER} image tag ${IMAGE_ID} byoda/${TARGET}:${ANGIE_TAG}
+        # The build tagged the image it built. Do not look up the image
+        # by creation time: an image built from cache keeps its original
+        # creation time, so it need not be the newest image.
+        IMAGE_ID=$(${DOCKER} image inspect --format='{{.Id}}' byoda/${TARGET}:${ANGIE_TAG})
+        echo "Pushing image: ${IMAGE_ID}"
         ${DOCKER} push byoda/${TARGET}:${ANGIE_TAG}
         echo "Docker build of Angie completed"
         exit 0
@@ -118,9 +120,11 @@ PLATFORMS='linux/amd64'
 ${DOCKER} buildx build . --platform ${PLATFORMS} --file Dockerfile-${TARGET} --tag byoda/byoda-${TARGET}:${TAG} --build-arg TAG=${TAG}
 
 if [ "$?" -eq "0" ]; then
-    export IMAGE_ID=$(${DOCKER} images --format='{{.ID}}'  | head -1)
-    echo "Pushing image: $IMAGE_ID"
-    ${DOCKER} image tag ${IMAGE_ID} byoda/byoda-${TARGET}:${TAG}
+    # The build tagged the image it built. Do not look up the image by
+    # creation time: an image built from cache keeps its original
+    # creation time, so it need not be the newest image.
+    IMAGE_ID=$(${DOCKER} image inspect --format='{{.Id}}' byoda/byoda-${TARGET}:${TAG})
+    echo "Pushing image: ${IMAGE_ID}"
     ${DOCKER} push byoda/byoda-${TARGET}:${TAG}
     echo "Docker build completed"
 else
