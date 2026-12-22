@@ -13,6 +13,7 @@ from datetime import timezone
 from enum import Enum
 from enum import StrEnum
 from typing import Any
+from urllib.parse import unquote
 
 from byoda.data_import.scrape_exchange_youtube import (
     ScrapeExchangeValidationError,
@@ -267,10 +268,23 @@ def _check_required(record: dict[str, object]) -> None:
 
 
 def _is_short(record: dict[str, object]) -> bool:
-    aspect_ratio: object = record.get('aspect_ratio')
-    if aspect_ratio is None or aspect_ratio == '':
-        return False
-    return _as_float(aspect_ratio, 1.0) < 1
+    '''
+    A video is a short when scrape.exchange says so in media_type. Without
+    media_type, a portrait aspect ratio counts; 0 means the aspect ratio is
+    unknown (85% of archive rows), not portrait.
+    '''
+
+    media_type: str = _as_str(record.get('media_type')).strip().lower()
+    if media_type:
+        return media_type == 'short'
+
+    aspect_ratio: float = _as_float(record.get('aspect_ratio'), 0.0)
+    return 0 < aspect_ratio < 1
+
+
+def _channel_handle(record: dict[str, object]) -> str:
+    # The archive stores handles percent-encoded, e.g. '%E3%81%B1...'
+    return unquote(_as_str(record.get('channel_handle'))).strip()
 
 
 def _build_row_fields(
@@ -307,7 +321,7 @@ def _build_row_fields(
     watch_url: str = _as_str(record.get('url'))
     channel_name: str = _as_str(
         record.get('channel_name')
-    ) or _as_str(record.get('channel_handle'))
+    ).strip() or _channel_handle(record)
 
     return {
         'doc_id': doc_id,
@@ -320,7 +334,7 @@ def _build_row_fields(
         'publisher_asset_id': video_id,
         'channel_id': channel_id,
         'publisher_channel_id': channel_id_raw,
-        'channel_handle': _as_str(record.get('channel_handle')),
+        'channel_handle': _channel_handle(record),
         'published_ts': published_ts,
         'ingested_ts': now_ms,
         'version_ts': version_ts,

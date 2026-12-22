@@ -145,6 +145,7 @@ class ByotubeScrapeMapperTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_missing_aspect_ratio_not_short(self) -> None:
         payload: dict[str, object] = video_payload()
+        payload.pop('media_type', None)
         del payload['aspect_ratio']
         row = await payload_to_row(
             payload, FakeCategoryDictionary(), NOW_MS
@@ -152,6 +153,7 @@ class ByotubeScrapeMapperTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(row.is_short, 0)
 
         payload = video_payload()
+        payload.pop('media_type', None)
         payload['aspect_ratio'] = 0.5625
         row = await payload_to_row(
             payload, FakeCategoryDictionary(), NOW_MS
@@ -159,11 +161,39 @@ class ByotubeScrapeMapperTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(row.is_short, 1)
 
         payload = video_payload()
+        payload.pop('media_type', None)
         payload['aspect_ratio'] = 1.7778
         row = await payload_to_row(
             payload, FakeCategoryDictionary(), NOW_MS
         )
         self.assertEqual(row.is_short, 0)
+
+    async def test_short_from_media_type_and_unknown_aspect(self) -> None:
+        cases: list[tuple[dict[str, object], int]] = [
+            ({'aspect_ratio': 0.0}, 0),
+            ({'aspect_ratio': 0.0, 'media_type': 'short'}, 1),
+            ({'aspect_ratio': 0.56, 'media_type': 'video'}, 0),
+            ({'aspect_ratio': 1.78, 'media_type': 'short'}, 1),
+            ({'aspect_ratio': 0.56}, 1),
+        ]
+        for fields, expected in cases:
+            payload: dict[str, object] = video_payload()
+            payload.pop('media_type', None)
+            payload.update(fields)
+            row = await payload_to_row(
+                payload, FakeCategoryDictionary(), NOW_MS
+            )
+            self.assertEqual(row.is_short, expected, fields)
+
+    async def test_percent_encoded_handle_decoded(self) -> None:
+        payload: dict[str, object] = video_payload()
+        payload['channel_name'] = None
+        payload['channel_handle'] = '%E3%81%B1%E3%81%A1TV'
+        row = await payload_to_row(
+            payload, FakeCategoryDictionary(), NOW_MS
+        )
+        self.assertEqual(row.channel_handle, 'ぱちTV')
+        self.assertEqual(row.channel_name, 'ぱちTV')
 
     async def test_parquet_record_matches_payload(self) -> None:
         payload: dict[str, object] = video_payload()
