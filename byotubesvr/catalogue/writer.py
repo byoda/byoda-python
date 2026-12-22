@@ -7,15 +7,20 @@ Serialized writer for the BYO.Tube catalogue
 '''
 
 import asyncio
+import time
 
+from collections.abc import Callable
 from contextlib import AsyncExitStack
 from dataclasses import dataclass
+from typing import Any
 from uuid import UUID
 
 from redis.asyncio import Redis
 
 from .identity import ORIGIN_SCRAPE_EXCHANGE
 from .identity import decode_video_id
+from .identity import pod_doc_id
+from .identity import pod_source_key
 from .identity import scrape_source_key
 from .identity import video_asset_id
 from .manticore import ManticoreClient
@@ -23,6 +28,11 @@ from .row import IndexRow
 from .row import SourceTable
 
 CLAIMS_PAGE_SIZE: int = 1000
+REFRESH_INTERVAL_MS: int = 3_600_000
+
+
+def _default_clock_ms() -> int:
+    return int(time.time() * 1000)
 
 
 @dataclass
@@ -109,11 +119,22 @@ class CatalogueWriter:
     _locked assume the caller holds the lock.
     '''
 
-    def __init__(self, manticore: ManticoreClient, cache: Redis) -> None:
+    def __init__(
+        self,
+        manticore: ManticoreClient,
+        cache: Redis,
+        clock: Callable[[], int] | None = None,
+    ) -> None:
         self._manticore: ManticoreClient = manticore
         self._cache: Redis = cache
+        self._clock: Callable[[], int] = (
+            clock if clock is not None else _default_clock_ms
+        )
         self._locks: KeyedLocks = KeyedLocks()
         self._pod_claimed: set[str] = set()
+
+    def _now_ms(self) -> int:
+        return self._clock()
 
     async def load_pod_claims(self) -> None:
         '''
@@ -296,6 +317,286 @@ class CatalogueWriter:
                 detail_cache_key(UUID(asset_id))
             )
             await self._reconcile_dedup_locked(video_id)
+
+    @staticmethod
+    def _pod_key(
+        member_id: UUID, asset_id: UUID, row: IndexRow | None
+    ) -> str:
+        if row is not None:
+            if row.publisher_asset_id:
+                return row.publisher_asset_id
+            if row.source_key:
+                return row.source_key
+        return pod_source_key(member_id, asset_id)
+
+    async def _drop_pod_cache(
+        self, asset_id: UUID, stored: IndexRow | None
+    ) -> None:
+        if stored is None:
+            return
+        cache_asset: str = stored.asset_id or str(asset_id)
+        await self._cache.delete(
+            detail_cache_key(UUID(cache_asset))
+        )
+
+    def _pod_tombstone(
+        self,
+        doc_id: int,
+        member_id: UUID,
+        asset_id: UUID,
+        stored: IndexRow,
+        version_ts: int,
+    ) -> IndexRow:
+        return IndexRow(
+            doc_id=doc_id,
+            source_table=SourceTable.POD.value,
+            source_key=(
+                stored.source_key
+                or pod_source_key(member_id, asset_id)
+            ),
+            asset_id=stored.asset_id or str(asset_id),
+            origin=stored.origin or str(member_id),
+            publisher_asset_id=stored.publisher_asset_id,
+            version_ts=version_ts,
+            deleted=True,
+        )
+
+    async def _find_pod_doc(
+        self, member_id: UUID, asset_id: UUID
+    ) -> tuple[int, IndexRow | None]:
+        '''
+        Probe pod_doc_id(m, a, 0), 1, 2... until a stored row has our
+        source_key or the id is empty.
+        '''
+
+        source_key: str = pod_source_key(member_id, asset_id)
+        probe: int = 0
+        while True:
+            doc_id: int = pod_doc_id(member_id, asset_id, probe)
+            stored_rows: dict[int, IndexRow] = await self._manticore.get(
+                SourceTable.POD, [doc_id]
+            )
+            stored: IndexRow | None = stored_rows.get(doc_id)
+            if stored is None:
+                return doc_id, None
+            if stored.source_key == source_key:
+                return doc_id, stored
+            probe += 1
+
+    async def upsert_pod(self, row: IndexRow) -> None:
+        '''
+        Version and write one pod row.
+        '''
+
+        member_id: UUID = UUID(row.origin)
+        asset_id: UUID = UUID(row.asset_id)
+        key: str = self._pod_key(member_id, asset_id, row)
+        async with self._locks(key):
+            doc_id, stored = await self._find_pod_doc(
+                member_id, asset_id
+            )
+            if row.publisher_asset_id:
+                self._pod_claimed.add(row.publisher_asset_id)
+            if (
+                stored is not None
+                and row.version_ts <= stored.version_ts
+            ):
+                return
+
+            fields: dict[str, Any] = {
+                'doc_id': doc_id,
+                'source_table': SourceTable.POD.value,
+                'source_key': pod_source_key(member_id, asset_id),
+                'asset_id': str(asset_id),
+                'origin': str(member_id),
+                'deleted': False,
+                'lazy_deleted': False,
+            }
+            if stored is None:
+                fields['next_refresh_ts'] = (
+                    self._now_ms() + REFRESH_INTERVAL_MS
+                )
+            else:
+                fields['last_verified_ts'] = stored.last_verified_ts
+                fields['next_refresh_ts'] = stored.next_refresh_ts
+                fields['refresh_failures'] = stored.refresh_failures
+                fields['unhealthy'] = stored.unhealthy
+                fields['hidden_dedup'] = stored.hidden_dedup
+
+            updated: IndexRow = row.model_copy(update=fields)
+            await self._manticore.replace(SourceTable.POD, [updated])
+            await self._drop_pod_cache(asset_id, stored)
+            if updated.publisher_asset_id:
+                await self._reconcile_dedup_locked(
+                    updated.publisher_asset_id
+                )
+
+    async def pod_unavailable(
+        self, member_id: UUID, asset_id: UUID, version_ts: int
+    ) -> None:
+        '''
+        Tombstone a pod row when the incoming version is newer.
+        '''
+
+        _, stored = await self._find_pod_doc(member_id, asset_id)
+        if stored is None:
+            return
+        key: str = self._pod_key(member_id, asset_id, stored)
+        async with self._locks(key):
+            doc_id, stored = await self._find_pod_doc(
+                member_id, asset_id
+            )
+            if stored is None or version_ts <= stored.version_ts:
+                return
+
+            tombstone: IndexRow = self._pod_tombstone(
+                doc_id, member_id, asset_id, stored, version_ts
+            )
+            await self._manticore.replace(
+                SourceTable.POD, [tombstone]
+            )
+            await self._drop_pod_cache(asset_id, stored)
+            if tombstone.publisher_asset_id:
+                await self._reconcile_dedup_locked(
+                    tombstone.publisher_asset_id
+                )
+
+    async def pod_removed(
+        self, member_id: UUID, asset_id: UUID
+    ) -> None:
+        '''
+        Tombstone a pod row when a refresh finds the asset gone.
+        '''
+
+        _, stored = await self._find_pod_doc(member_id, asset_id)
+        if stored is None:
+            return
+        key: str = self._pod_key(member_id, asset_id, stored)
+        async with self._locks(key):
+            doc_id, stored = await self._find_pod_doc(
+                member_id, asset_id
+            )
+            if stored is None:
+                return
+            version_ts: int = stored.version_ts + 1
+            tombstone: IndexRow = self._pod_tombstone(
+                doc_id, member_id, asset_id, stored, version_ts
+            )
+            await self._manticore.replace(
+                SourceTable.POD, [tombstone]
+            )
+            await self._drop_pod_cache(asset_id, stored)
+            if tombstone.publisher_asset_id:
+                await self._reconcile_dedup_locked(
+                    tombstone.publisher_asset_id
+                )
+
+    async def pod_refresh_ok(
+        self,
+        member_id: UUID,
+        asset_id: UUID,
+        row: IndexRow | None,
+        interval_ms: int,
+    ) -> None:
+        '''
+        Apply refresh bookkeeping and, when newer, the refreshed content.
+        '''
+
+        _, stored = await self._find_pod_doc(member_id, asset_id)
+        if stored is None and row is None:
+            return
+        key: str = self._pod_key(
+            member_id, asset_id, stored if stored is not None else row
+        )
+        async with self._locks(key):
+            doc_id, stored = await self._find_pod_doc(
+                member_id, asset_id
+            )
+            now: int = self._now_ms()
+            next_refresh_ts: int = now + interval_ms
+            newer: bool = (
+                row is not None
+                and (
+                    stored is None
+                    or row.version_ts > stored.version_ts
+                )
+            )
+            if newer and row is not None:
+                fields: dict[str, Any] = {
+                    'doc_id': doc_id,
+                    'source_table': SourceTable.POD.value,
+                    'source_key': pod_source_key(member_id, asset_id),
+                    'asset_id': str(asset_id),
+                    'origin': str(member_id),
+                    'deleted': False,
+                    'lazy_deleted': False,
+                    'last_verified_ts': now,
+                    'next_refresh_ts': next_refresh_ts,
+                    'refresh_failures': 0,
+                    'unhealthy': False,
+                }
+                if stored is not None:
+                    fields['hidden_dedup'] = stored.hidden_dedup
+                updated: IndexRow = row.model_copy(update=fields)
+                await self._manticore.replace(
+                    SourceTable.POD, [updated]
+                )
+                await self._drop_pod_cache(asset_id, stored)
+                if updated.publisher_asset_id:
+                    await self._reconcile_dedup_locked(
+                        updated.publisher_asset_id
+                    )
+                return
+
+            if stored is None:
+                return
+            await self._manticore.update_flags(
+                SourceTable.POD,
+                stored.doc_id,
+                last_verified_ts=now,
+                next_refresh_ts=next_refresh_ts,
+                refresh_failures=0,
+                unhealthy=0,
+            )
+            if stored.publisher_asset_id:
+                await self._reconcile_dedup_locked(
+                    stored.publisher_asset_id
+                )
+
+    async def pod_refresh_failed(
+        self,
+        member_id: UUID,
+        asset_id: UUID,
+        max_failures: int,
+        backoff_ms: int,
+    ) -> None:
+        '''
+        Record a failed pod refresh and back off.
+        '''
+
+        _, stored = await self._find_pod_doc(member_id, asset_id)
+        if stored is None:
+            return
+        key: str = self._pod_key(member_id, asset_id, stored)
+        async with self._locks(key):
+            _, stored = await self._find_pod_doc(member_id, asset_id)
+            if stored is None:
+                return
+            failures: int = stored.refresh_failures + 1
+            unhealthy: bool = (
+                stored.unhealthy or failures >= max_failures
+            )
+            await self._manticore.update_flags(
+                SourceTable.POD,
+                stored.doc_id,
+                refresh_failures=failures,
+                next_refresh_ts=self._now_ms() + backoff_ms,
+                unhealthy=unhealthy,
+            )
+            if stored.publisher_asset_id:
+                await self._reconcile_dedup_locked(
+                    stored.publisher_asset_id
+                )
 
     async def _reconcile_dedup_locked(self, video_id: str) -> None:
         if video_id not in self._pod_claimed:
