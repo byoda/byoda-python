@@ -17,6 +17,7 @@ from uuid import UUID
 
 from redis.asyncio import Redis
 
+from .identity import InvalidVideoId
 from .identity import ORIGIN_SCRAPE_EXCHANGE
 from .identity import decode_video_id
 from .identity import pod_doc_id
@@ -598,8 +599,60 @@ class CatalogueWriter:
                     stored.publisher_asset_id
                 )
 
-    async def _reconcile_dedup_locked(self, video_id: str) -> None:
+    async def _reconcile_dedup_locked(self, video_id: str) -> int:
+        '''
+        Set hidden_dedup on every pod row claiming video_id to whether a
+        listable scrape.exchange row exists. Returns the number of pod
+        rows changed. The caller holds the video_id lock.
+        '''
+
         if video_id not in self._pod_claimed:
-            return
-        # Task 9 replaces this no-op with deduplication reconciliation
-        return
+            return 0
+
+        pod_rows: list[IndexRow] = (
+            await self._manticore.find_by_publisher_asset_id(
+                SourceTable.POD, video_id
+            )
+        )
+        if not pod_rows:
+            return 0
+
+        scrape_listable: bool = False
+        try:
+            doc_id: int = decode_video_id(video_id)
+        except InvalidVideoId:
+            scrape_listable = False
+        else:
+            stored_rows: dict[int, IndexRow] = await self._manticore.get(
+                SourceTable.SCRAPE, [doc_id]
+            )
+            stored: IndexRow | None = stored_rows.get(doc_id)
+            scrape_listable = (
+                stored is not None
+                and not stored.deleted
+                and not stored.lazy_deleted
+            )
+
+        changed: int = 0
+        for row in pod_rows:
+            if row.hidden_dedup == scrape_listable:
+                continue
+            await self._manticore.update_flags(
+                SourceTable.POD,
+                row.doc_id,
+                hidden_dedup=int(scrape_listable),
+            )
+            changed += 1
+        return changed
+
+    async def sweep_dedup(self) -> int:
+        '''
+        Reconcile hidden_dedup for every claimed video id, one lock at a
+        time. Returns the number of pod rows changed.
+        '''
+
+        changed: int = 0
+        for video_id in sorted(self._pod_claimed):
+            async with self._locks(video_id):
+                changed += await self._reconcile_dedup_locked(video_id)
+        return changed
