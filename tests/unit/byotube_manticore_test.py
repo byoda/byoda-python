@@ -13,6 +13,7 @@ from byotubesvr.catalogue.manticore import ManticoreClient
 from byotubesvr.catalogue.row import IndexRow
 from byotubesvr.catalogue.row import SourceTable
 from byotubesvr.catalogue.schema import LISTABLE_SQL
+from byotubesvr.catalogue.sql import search_sql
 
 from tests.lib.manticore_server import manticore_url
 
@@ -137,6 +138,29 @@ class ByotubeManticoreTest(unittest.IsolatedAsyncioTestCase):
             SourceTable.POD, 'dQw4w9WgXcQ'
         )
         self.assertEqual(len(found), 50)
+
+    async def test_title_full_text_search(self) -> None:
+        # A text field declared only 'stored' is not indexed; this pins
+        # that title search finds Latin, CJK and Arabic titles and treats
+        # query operators literally
+        await self.client.replace(
+            SourceTable.SCRAPE,
+            [
+                IndexRow(doc_id=1, source_table='scrape',
+                         title='hello "world" 你好世界'),
+                IndexRow(doc_id=2, source_table='scrape',
+                         title='x@y|z -(w) مرحبا'),
+            ],
+        )
+        for text, expected in (
+            ('hello', [1]), ('hello "world"', [1]), ('你好', [1]),
+            ('x@y|z -(w)', [2]), ('مرحبا', [2]),
+        ):
+            results = await self.client.sql(search_sql(text, 0, 10))
+            ids: list[int] = [
+                int(doc['id']) for doc in results[0].get('data', [])
+            ]
+            self.assertEqual(ids, expected, text)
 
     def test_listable_predicate(self) -> None:
         self.assertTrue(IndexRow(doc_id=1).listable())

@@ -25,8 +25,8 @@ _TABLE_OPTIONS: str = (
 # Manticore's int is unsigned 32-bit, so the -1/0/1 safety flags use the
 # signed bigint type.
 _COLUMNS: str = '''
-    title text stored,
-    channel_name text stored,
+    title text indexed stored,
+    channel_name text indexed stored,
     source_table string,
     source_key string,
     asset_id string,
