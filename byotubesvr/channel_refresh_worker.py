@@ -117,7 +117,7 @@ async def main() -> None:
 
         member_id = UUID(edge.origin_id)
         channel: Channel = edge.node
-        log_data['channel'] = channel.creator
+        log_data['channel'] = channel.channel
         log_data['origin_id'] = edge.origin_id
         now = int(datetime.now(tz=UTC).timestamp())
 
@@ -203,7 +203,7 @@ async def get_channel_from_pod(edge: Edge[Channel]) -> Edge[Channel] | None:
     log_data: dict[str, any] = {
         'service_id': service.service_id,
         'network': network.name,
-        'channel': channel.creator,
+        'channel': channel.channel,
         'origin_id': edge.origin_id
     }
     _LOGGER.debug('Getting channel from pod', extra=log_data)
@@ -212,7 +212,7 @@ async def get_channel_from_pod(edge: Edge[Channel]) -> Edge[Channel] | None:
         resp: HttpResponse = await DataApiClient.call(
             service.service_id, ASSET_CLASS, DataRequestType.QUERY,
             member_id=UUID(edge.origin_id), network=network.name,
-            data_filter={'creator': {'eq': channel.creator}},
+            data_filter={'creator': {'eq': channel.channel}},
         )
 
         log_data['status_code'] = resp.status_code

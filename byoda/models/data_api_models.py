@@ -38,6 +38,9 @@ from byoda.datamodel.filter_expression import (
 )
 from byoda.datatypes import MonetizationType
 
+from byotubesvr.catalogue.row import IndexRow
+from byotubesvr.catalogue.row import SourceTable
+
 from byoda.limits import MAX_FIELD_NAME_LENGTH
 from byoda.limits import MAX_OBJECT_FIELD_COUNT
 from byoda.limits import MAX_RELATIONS_QUERY_COUNT
@@ -294,7 +297,7 @@ class PageInfoResponse(BaseModel):
     end_rowid: int | None = None
 
 
-class QueryResponseModel(BaseModel):
+class QueryResponseModel(BaseModel, Generic[TypeX]):
     total_count: int
     edges: list[EdgeResponse[TypeX]]
     page_info: PageInfoResponse
@@ -489,6 +492,8 @@ class VideoThumbnail(PydanticBaseModel):
     height: int
     preference: str | None = None
     size: str | None = None
+    youtube_url: str | None = None
+    display_hint: str | None = None
 
 
 # Fixed-configuration class for servers that don't create dataclasses
@@ -497,6 +502,49 @@ class VideoChapter(PydanticBaseModel):
     start: float
     end: float
     title: str | None = None
+
+
+class VideoCaption(PydanticBaseModel):
+    caption_id: UUID
+    language_code: str
+    url: str
+    is_auto_generated: bool | None = None
+    extension: str | None = None
+    protocol: str | None = None
+
+
+class VideoHeatmap(PydanticBaseModel):
+    start_time: float | None = None
+    end_time: float | None = None
+    value: float | None = None
+
+
+class VideoFormat(PydanticBaseModel):
+    format_id: str | None = None
+    format_note: str | None = None
+    ext: str | None = None
+    audio_ext: str | None = None
+    video_ext: str | None = None
+    protocol: str | None = None
+    audio_codec: str | None = None
+    video_codec: str | None = None
+    container: str | None = None
+    url: str | None = None
+    width: int | None = None
+    height: int | None = None
+    fps: float | None = None
+    quality: float | None = None
+    dynamic_range: str | None = None
+    has_drm: bool | None = None
+    tbr: float | None = None
+    abr: float | None = None
+    asr: int | None = None
+    audio_channels: float | None = None
+    rows: int | None = None
+    cols: int | None = None
+    resolution: str | None = None
+    aspect_ratio: float | None = None
+    format: str | None = None
 
 
 class PaymentOption(PydanticBaseModel):
@@ -511,7 +559,7 @@ class Monetization(PydanticBaseModel):
     created_timestamp: datetime
     monetization_id: UUID
     monetization_type: MonetizationType
-    requires_burst_points: bool = False
+    require_burst_points: bool = False
     network_relations: list[str] = []
     payment_options: list[PaymentOption] = []
 
@@ -525,11 +573,21 @@ class Asset(PydanticBaseModel):
     asset_merkle_root_hash: str | None = None
     video_thumbnails: list[VideoThumbnail] | None = None
     video_chapters: list[VideoChapter] | None = None
+    video_captions: list[VideoCaption] | None = None
     encoding_profiles: list[str] | None = None
     locale: str | None = None
-    creator: str | None = None
-    creator_thumbnail: str | None = None
+    default_audio_language: str | None = None
+    long_title: str | None = None
+    publisher_channel: str | None = None
+    channel_url: str | None = None
+    channel_country: str | None = None
+    channel_is_verified: bool | None = None
+    channel_follower_count: int | None = None
+    channel_thumbnail: str | None = None
+    uploaded_timestamp: datetime | None = None
     published_timestamp: datetime | None = None
+    availability: str | None = None
+    license: str | None = None
     content_warnings: list[str] | None = None
     claims: list[Claim] | None = None
     copyright_years: list[int] | None = None
@@ -537,17 +595,35 @@ class Asset(PydanticBaseModel):
     publisher_asset_id: str | None = None
     publisher_views: int | None = None
     publisher_likes: int | None = None
+    publisher_dislikes: int | None = None
+    publisher_comment_count: int | None = None
     title: str | None = None
     subject: str | None = None
     contents: str | None = None
+    is_live: bool | None = None
+    was_live: bool | None = None
+    embed_url: str | None = None
+    media_type: str | None = None
+    is_tv_film_video: bool | None = None
+    embedable: bool | None = None
+    aspect_ratio: float | None = None
+    available_country_codes: list[str] | None = None
+    heatmaps: list[VideoHeatmap] | None = None
+    formats: list[VideoFormat] | None = None
     keywords: list[str] | None = None
+    tags: list[str] | None = None
     annotations: list[str] | None = None
     categories: list[str] | None = None
     duration: float | None = None
     channel_id: UUID | None = None
+    publisher_channel_id: str | None = None
     ingest_status: str | None = None
     screen_orientation_horizontal: bool | None = None
     monetizations: list[Monetization] = []
+    is_family_safe: bool | None = None
+    age_limit: int | None = None
+    age_restricted: bool | None = None
+    privacy_status: str | None = None
 
 
 # Fixed-configuration class for servers that don't create dataclasses
@@ -562,61 +638,157 @@ class ExternalLink(BaseModel):
     url: str | None = Field(default=None, description='URL of the link')
 
 
+class ChannelCourseVideo(PydanticBaseModel):
+    video_id: str | None = None
+    title: str | None = None
+    duration_label: str | None = None
+
+
+class ChannelCourse(PydanticBaseModel):
+    playlist_id: str | None = None
+    title: str | None = None
+    video_count: int | None = None
+    thumbnail_url: str | None = None
+    channel_id: str | None = None
+    url: str | None = None
+    videos: list[ChannelCourseVideo] | None = None
+    created_timestamp: datetime | None = None
+
+
+class ChannelPlaylist(PydanticBaseModel):
+    playlist_id: str | None = None
+    title: str | None = None
+    video_count: int | None = None
+    thumbnail_url: str | None = None
+    channel_id: str | None = None
+    url: str | None = None
+    created_timestamp: datetime | None = None
+
+
+class ChannelPost(PydanticBaseModel):
+    post_id: str | None = None
+    content_text: str | None = None
+    published_time_text: str | None = None
+    vote_count: str | None = None
+    attachment_type: str | None = None
+    video_id: str | None = None
+    image_urls: list[str] | None = None
+    poll_choices: list[str] | None = None
+    channel_id: str | None = None
+    url: str | None = None
+    created_timestamp: datetime | None = None
+
+
+class ChannelProduct(PydanticBaseModel):
+    title: str | None = None
+    price: str | None = None
+    merchant_name: str | None = None
+    thumbnail_url: str | None = None
+    product_url: str | None = None
+    accessibility_title: str | None = None
+    channel_id: str | None = None
+    created_timestamp: datetime | None = None
+
+
+class ChannelLink(PydanticBaseModel):
+    channel_handle: str | None = None
+    subscriber_count: int | None = None
+
+
 class Channel(PydanticBaseModel):
-    available_country_codes: list[str] | None = Field(
-        default=None,
-        description='list of country codes where the channel is available'
-    )
-    banners: list[VideoThumbnail] | None = Field(
-        default=None, description='Banners for the channel'
-    )
-    channel_id: UUID | None = Field(
-        default=None, description='The uuid of the channel'
-    )
-    channel_thumbnails: list[VideoThumbnail] | None = Field(
-        default=None, description='URL for the channel&#39;s thumbnail'
-    )
-    claims: list[Claim] | None = Field(
-        default=None, description='list of claims for the asset'
-    )
-    created_timestamp: datetime | None = Field(
-        default=None, description='time the channel was created'
-    )
-    creator: str | None = Field(
-        default=None, description='creator of the asset'
-    )
-    description: str | None = Field(
-        default=None, description='information about the channel'
-    )
-    external_urls: list[ExternalLink] | None = Field(
-        default=None, description='links to external sites'
-    )
-    is_family_safe: bool | None = Field(
-        default=None, description='Whether the channel is family safe'
-    )
-    keywords: list[str] | None = Field(
-        default=None, description=(
-            'keywords that apply to all the videos of the channel'
+    created_timestamp: datetime | None = None
+    channel_id: UUID | None = None
+    channel: str | None = None
+    title: str | None = None
+    description: str | None = None
+    keywords: list[str] | None = None
+    categories: list[str] | None = None
+    annotations: list[str] | None = None
+    is_family_safe: bool | None = None
+    country_code: str | None = None
+    available_country_codes: list[str] | None = None
+    channel_thumbnails: list[VideoThumbnail] | None = None
+    banners: list[VideoThumbnail] | None = None
+    external_urls: list[ExternalLink] | None = None
+    publisher_channel_id: str | None = None
+    publisher_joined_date: datetime | None = None
+    publisher_rss_url: str | None = None
+    publisher_verified: bool | None = None
+    publisher_platform_followers: int | None = None
+    publisher_platform_videos: int | None = None
+    publisher_platform_views: int | None = None
+    courses: list[ChannelCourse] | None = None
+    playlists: list[ChannelPlaylist] | None = None
+    posts: list[ChannelPost] | None = None
+    merch: list[ChannelProduct] | None = None
+    channel_links: list[ChannelLink] | None = None
+    video_ids: list[str] | None = None
+    claims: list[Claim] | None = None
+
+
+class ListingAsset(BaseModel):
+    asset_id: UUID
+    asset_type: str = 'video'
+    created_timestamp: datetime
+    title: str
+    publisher_channel: str | None = None
+    channel_id: UUID | None = None
+    publisher_channel_id: str | None = None
+    channel_handle: str | None = None
+    published_timestamp: datetime | None = None
+    publisher_views: int | None = None
+    publisher_likes: int | None = None
+    duration: float | None = None
+    categories: list[str] = []
+    locale: str | None = None
+    is_family_safe: int = -1
+    age_restricted: int = -1
+    thumbnail_url: str | None = None
+    channel_thumbnail: str | None = None
+    embed_url: str | None = None
+    asset_url: str | None = None
+    source: SourceTable
+    origin: UUID
+
+    @classmethod
+    def from_row(cls, row: IndexRow,
+                 category_names: list[str]) -> 'ListingAsset':
+        published_timestamp: datetime | None = None
+        if row.published_ts:
+            published_timestamp = datetime.fromtimestamp(
+                row.published_ts / 1000, tz=timezone.utc
+            )
+
+        channel_id: UUID | None = None
+        if row.channel_id:
+            channel_id = UUID(row.channel_id)
+
+        return cls(
+            asset_id=UUID(row.asset_id),
+            asset_type='video',
+            created_timestamp=datetime.fromtimestamp(
+                row.ingested_ts / 1000, tz=timezone.utc
+            ),
+            title=row.title,
+            publisher_channel=row.channel_name or None,
+            channel_id=channel_id,
+            publisher_channel_id=row.publisher_channel_id or None,
+            channel_handle=row.channel_handle or None,
+            published_timestamp=published_timestamp,
+            publisher_views=row.view_count,
+            publisher_likes=row.like_count,
+            duration=row.duration,
+            categories=list(category_names),
+            locale=row.locale or None,
+            is_family_safe=row.is_family_safe,
+            age_restricted=row.age_restricted,
+            thumbnail_url=row.thumbnail_url or None,
+            channel_thumbnail=row.channel_thumbnail_url or None,
+            embed_url=row.embed_url or None,
+            asset_url=row.asset_url or row.watch_url or None,
+            source=SourceTable(row.source_table),
+            origin=UUID(row.origin),
         )
-    )
-    annotations: list[str] | None = Field(
-        default=None, description='annotations for the channel'
-    )
-    thirdparty_platform_followers: int | None = Field(
-        default=None, description=(
-            'The number of followers the channel has on other platforms'
-        )
-    )
-    thirdparty_platform_videos: int | None = Field(
-        default=None, description=(
-            'The number of videos the channel has on other platforms'
-        )
-    )
-    thirdparty_platform_views: int | None = Field(
-        default=None, description=(
-            'The number of views the channel has on other platforms'
-        )
-    )
 
 
 class ChannelShortcutResponse(PydanticBaseModel):

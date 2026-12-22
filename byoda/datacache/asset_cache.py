@@ -140,7 +140,7 @@ class AssetCache(SearchableCache, Metrics):
         log_data: dict[str, any] = {
             'asset_id': asset_model.asset_id, 'member_id': member_id
         }
-        if not asset_model.creator:
+        if not asset_model.publisher_channel:
             _LOGGER.debug('Not adding asset with no creator', extra=log_data)
             return False
 
@@ -162,7 +162,9 @@ class AssetCache(SearchableCache, Metrics):
             expires_in=expires_at - datetime.now(tz=UTC).timestamp()
         )
 
-        await self.update_creators_list(member_id, asset_model.creator)
+        await self.update_creators_list(
+            member_id, asset_model.publisher_channel
+        )
 
         await self.update_list_of_lists(asset_lists)
         metric: str = 'assetcache_total_lists'
@@ -411,7 +413,6 @@ class AssetCache(SearchableCache, Metrics):
             all_creators_key, AssetCache.DEFAULT_EXPIRATION_LISTS
         )
 
-
     async def get_creators_list(self) -> set[str] | None:
         '''
         Get the list of creators.
@@ -637,7 +638,7 @@ class AssetCache(SearchableCache, Metrics):
             'short_append': short_append,
             'member_id': member_id,
             'asset_id': asset_model.asset_id,
-            'creator': asset_model.creator,
+            'creator': asset_model.publisher_channel,
         }
         lists_set: set[str] = set()
 
@@ -688,8 +689,10 @@ class AssetCache(SearchableCache, Metrics):
             lists_set = set((list(lists_set))[:list_permutations])
 
         # Add the asset to the list for the creator
-        if asset_model.creator:
-            lists_set.add(f'{member_id}_{asset_model.creator}{short_append}')
+        if asset_model.publisher_channel:
+            lists_set.add(
+                f'{member_id}_{asset_model.publisher_channel}{short_append}'
+            )
         else:
             _LOGGER.debug('No creator for asset', extra=log_data)
 

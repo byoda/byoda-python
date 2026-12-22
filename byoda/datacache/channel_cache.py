@@ -162,7 +162,7 @@ class ChannelCache(SearchableCache, Metrics):
 
         # Check if channel is already in list of channels/creators
         channel_key: str = ChannelCache.get_channel_key(
-            member_id, channel.creator
+            member_id, channel.channel
         )
 
         all_creators_key: str = SearchableCache.get_all_creators_key()
@@ -194,11 +194,11 @@ class ChannelCache(SearchableCache, Metrics):
 
         all_creators_key: str = ChannelCache.get_all_creators_key()
         channel_key: str = ChannelCache.get_channel_key(
-            member_id, channel.creator
+            member_id, channel.channel
         )
         log_extra: dict[str, str] = {
             member_id: member_id,
-            'channel': channel.creator,
+            'channel': channel.channel,
             'channel_key': channel_key,
             'all_creators_key': all_creators_key
         }
@@ -247,7 +247,7 @@ class ChannelCache(SearchableCache, Metrics):
             return None
 
         # Create a channel edge with placeholder data
-        channel: Channel = Channel(creator=creator)
+        channel: Channel = Channel(channel=creator)
         cursor: str = ChannelCache.get_cursor(member_id, creator)
         key: str = ChannelCache.get_channel_key(member_id, creator)
         edge = Edge(
@@ -284,7 +284,7 @@ class ChannelCache(SearchableCache, Metrics):
 
         _LOGGER.debug(
             'Got oldest channel',
-            extra=log_extra | {'channel': edge.node.creator}
+            extra=log_extra | {'channel': edge.node.channel}
         )
 
         return edge
@@ -323,7 +323,7 @@ class ChannelCache(SearchableCache, Metrics):
             add_timestamp = oldest_channel_timestamp - 1
 
         key_name: str = ChannelCache.get_channel_key(
-            member_id, channel.creator
+            member_id, channel.channel
         )
         await self.client.zadd(all_creators_key, {key_name: add_timestamp})
         _LOGGER.debug(
@@ -331,7 +331,7 @@ class ChannelCache(SearchableCache, Metrics):
             extra={
                 # all_creators_key: all_creators_key,
                 # member_id: member_id,
-                # channel: channel.creator,
+                # channel: channel.channel,
             }
         )
 
@@ -449,11 +449,11 @@ class ChannelCache(SearchableCache, Metrics):
             member_id = UUID(member_id)
 
         key: str = ChannelCache.get_channel_key(
-            member_id, channel.creator
+            member_id, channel.channel
         )
 
         channel_data: dict[str, any] = jsonable_encoder(channel)
-        cursor: str = ChannelCache.get_cursor(member_id, channel.creator)
+        cursor: str = ChannelCache.get_cursor(member_id, channel.channel)
 
         edge_data: dict[str, any] = {
             'cursor': cursor,
@@ -474,7 +474,7 @@ class ChannelCache(SearchableCache, Metrics):
 
         await self.set_expiration(key)
 
-        await self.set_shortcut(member_id, channel.creator)
+        await self.set_shortcut(member_id, channel.channel)
 
         return True
 
