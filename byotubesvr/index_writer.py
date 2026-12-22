@@ -24,7 +24,9 @@ from redis.asyncio import Redis
 
 from byoda.datamodel.config import ServerConfig
 
+from .catalogue.categories import CategoryDictionary
 from .catalogue.manticore import ManticoreClient
+from .catalogue.scrape_stream import ScrapeStreamConsumer
 from .catalogue.write_queue import BackfillSpec
 from .catalogue.write_queue import WriteQueue
 from .catalogue.write_queue import WriteRequest
@@ -85,12 +87,23 @@ async def main() -> None:
     start_http_server(listen_port)
 
     queue: WriteQueue | None = None
+    store: Redis | None = None
+    categories: CategoryDictionary | None = None
 
     try:
         await manticore.ensure_tables()
         await writer.load_pod_claims()
+        store = Redis.from_url(
+            keys['dragonfly_store_url'], decode_responses=True
+        )
+        categories = await CategoryDictionary.setup(
+            keys['dragonfly_store_url']
+        )
         queue = await WriteQueue.setup(
             keys['dragonfly_store_url']
+        )
+        consumer: ScrapeStreamConsumer = ScrapeStreamConsumer(
+            keys['scrape_exchange_url'], writer, categories, store
         )
 
         def start_backfill(spec: BackfillSpec) -> None:
@@ -110,15 +123,17 @@ async def main() -> None:
                 queue.consume, handle, 'index-writer'
             )
             task_group.start_soon(sweep_loop, writer)
-
-            # TODO Task 11a: start the scrape.exchange stream
-            # consumer on this same CatalogueWriter.
+            task_group.start_soon(consumer.run)
 
             # TODO Task 11b: schedule the weekly gap fill and run
             # backfills started by BACKFILL_START in this process.
     finally:
         if queue is not None:
             await queue.close()
+        if categories is not None:
+            await categories.close()
+        if store is not None:
+            await store.aclose()
         await manticore.close()
         await cache.aclose()
 
