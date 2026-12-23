@@ -9,6 +9,8 @@ in sync with changes in the BYO.Tube data schema.
 :license    : GPLv3
 '''
 
+import re
+
 from uuid import UUID
 from uuid import uuid4
 from datetime import datetime
@@ -16,6 +18,14 @@ from datetime import datetime
 from pydantic import Field
 from pydantic import BaseModel
 from pydantic import HttpUrl
+from pydantic import model_validator
+
+from byotubesvr.catalogue.identity import ORIGIN_SCRAPE_EXCHANGE
+from byotubesvr.catalogue.identity import video_asset_id
+
+_SCRAPE_ASSET_URL = re.compile(
+    r'^https://www\.youtube\.com/watch\?v=([A-Za-z0-9_-]{11})$'
+)
 
 
 class SettingsRequestModel(BaseModel):
@@ -138,6 +148,39 @@ class AssetReactionRequestModel(BaseModel):
     list_name: str | None = Field(
         default=None, description='The name of the list to put the asset in'
     )
+
+    @model_validator(mode='after')
+    def validate_scrape_reaction(self) -> 'AssetReactionRequestModel':
+        '''
+        Enforce the scrape.exchange selector rules for reactions made on
+        scrape.exchange videos.
+        '''
+
+        if self.member_id != ORIGIN_SCRAPE_EXCHANGE:
+            return self
+
+        if self.asset_class != 'public_assets':
+            raise ValueError(
+                "asset_class must be 'public_assets' for "
+                'scrape.exchange assets'
+            )
+
+        url: str = str(self.asset_url)
+        match = _SCRAPE_ASSET_URL.fullmatch(url)
+        if match is None:
+            raise ValueError(
+                'asset_url must be a YouTube watch URL for '
+                'scrape.exchange assets'
+            )
+
+        video_id: str = match.group(1)
+        if self.asset_id != video_asset_id(video_id):
+            raise ValueError(
+                'asset_id must match the video id in asset_url for '
+                'scrape.exchange assets'
+            )
+
+        return self
 
 
 class AssetReactionResponseModel(AssetReactionRequestModel):

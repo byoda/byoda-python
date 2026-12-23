@@ -796,8 +796,10 @@ class AssetDetailResponse(EdgeResponse[Asset]):
 
 
 class ChannelShortcutResponse(PydanticBaseModel):
-    member_id: UUID
-    creator: str
+    source: SourceTable
+    origin: UUID
+    publisher_channel_id: str | None = None
+    channel_id: UUID | None = None
 
 
 class ChannelShortcutValueResponseModel(PydanticBaseModel):

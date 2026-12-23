@@ -24,8 +24,6 @@ from byoda.models.data_api_models import QueryResponseModel
 from byoda.models.data_api_models import ChannelShortcutResponse
 from byoda.models.data_api_models import ChannelShortcutValueResponseModel
 
-from byoda.datacache.channel_cache import ChannelCache
-
 from byoda import config
 
 from byotubesvr.catalogue.detail import DetailUnavailable
@@ -37,6 +35,8 @@ from byotubesvr.catalogue.queries import detail_row
 from byotubesvr.catalogue.queries import list_videos
 from byotubesvr.catalogue.row import IndexRow
 from byotubesvr.catalogue.row import SourceTable
+from byotubesvr.catalogue.shortcuts import shortcut_value_pod
+from byotubesvr.catalogue.shortcuts import shortcut_value_scrape
 
 _LOGGER: Logger = getLogger(__name__)
 
@@ -265,7 +265,7 @@ async def get_channel(request: Request,
 async def get_channel_shortcut(request: Request, shortcut: str
                                ) -> ChannelShortcutResponse:
     '''
-    Returns the member_id and creator name for the shortcut
+    Returns the channel selector for the shortcut.
 
     This API does not require authentication, it needs to be rate
     limited by the reverse proxy (TODO: security)
@@ -278,16 +278,12 @@ async def get_channel_shortcut(request: Request, shortcut: str
         'shortcut': shortcut,
     }
 
-    channel_cache: ChannelCache = config.channel_cache
-
     _LOGGER.debug('Channel shortcut API received', extra=log_data)
 
     try:
-        member_id: UUID
-        creator: str
-        member_id, creator = await channel_cache.get_shortcut(shortcut)
-        log_data['member_id'] = member_id
-        log_data['creator'] = creator
+        response: ChannelShortcutResponse = await (
+            config.channel_shortcuts.get(shortcut)
+        )
     except FileNotFoundError:
         _LOGGER.debug('Shortcut does not exist', extra=log_data)
         raise HTTPException(status_code=404, detail='Unknown channel shortcut')
@@ -296,22 +292,20 @@ async def get_channel_shortcut(request: Request, shortcut: str
             'Invalid shortcut', extra=log_data | {'exception': str(exc)}
         )
         raise HTTPException(status_code=400, detail='Invalid shortcut')
-    except Exception as exc:
-        _LOGGER.debug(
-            'Shortcut lookup failure', extra=log_data | {'exception': str(exc)}
-        )
 
-    if not member_id or not creator:
-        _LOGGER.debug('No data found for shortcut', extra=log_data)
-
-    return ChannelShortcutResponse(member_id=member_id, creator=creator)
+    return response
 
 
 @router.get('/channel/shortcut_by_value', status_code=200)
-def get_channel_shortcut_value(request: Request, member_id: UUID, creator: str
-                               ) -> ChannelShortcutValueResponseModel:
+async def get_channel_shortcut_value(
+    request: Request,
+    publisher_channel_id: str | None = None,
+    member_id: UUID | None = None,
+    channel_id: UUID | None = None,
+) -> ChannelShortcutValueResponseModel:
     '''
-    Returns the value of the shortcut for the given member_id and creator
+    Returns the shortcut for the given scrape.exchange channel or pod
+    channel selector.
 
     This API does not require authentication, it needs to be rate
     limited by the reverse proxy (TODO: security)
@@ -319,13 +313,38 @@ def get_channel_shortcut_value(request: Request, member_id: UUID, creator: str
 
     log_data: dict[str, str] = {
         'remote_addr': request.client.host,
-        'api': '/api/v1/service/channel/shortcut',
+        'api': '/api/v1/service/channel/shortcut_by_value',
         'method': 'GET',
-        'creator': creator,
-        'member_id': 'member_id'
+        'publisher_channel_id': publisher_channel_id,
+        'member_id': str(member_id) if member_id else None,
+        'channel_id': str(channel_id) if channel_id else None,
     }
 
-    shortcut: str = ChannelCache.get_shortcut_value(member_id, creator)
+    has_scrape: bool = bool(publisher_channel_id)
+    has_pod: bool = member_id is not None or channel_id is not None
+    if has_scrape and has_pod:
+        raise HTTPException(
+            status_code=400,
+            detail='publisher_channel_id and pod selectors cannot be combined',
+        )
+    if has_pod and (member_id is None or channel_id is None):
+        raise HTTPException(
+            status_code=400,
+            detail='member_id and channel_id must be given together',
+        )
+    if not has_scrape and not has_pod:
+        raise HTTPException(
+            status_code=400,
+            detail='either publisher_channel_id or member_id and channel_id'
+                   ' must be given',
+        )
+
+    if has_scrape:
+        value: str = shortcut_value_scrape(publisher_channel_id)
+    else:
+        value = shortcut_value_pod(member_id, channel_id)
+
+    shortcut: str = await config.channel_shortcuts.set(value)
     log_data['shortcut'] = shortcut
-    _LOGGER.debug('Generate shotcut API request received', extra=log_data)
+    _LOGGER.debug('Generate shortcut API request received', extra=log_data)
     return {'shortcut': shortcut}

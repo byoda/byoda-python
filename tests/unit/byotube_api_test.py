@@ -11,12 +11,14 @@ import asyncio
 import unittest
 
 from contextlib import asynccontextmanager
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 from unittest.mock import Mock
 from unittest.mock import patch
 from uuid import UUID
 
 from fastapi import FastAPI
+from redis import Redis
 from starlette.testclient import TestClient
 
 from byoda import config
@@ -25,6 +27,7 @@ from byoda.data_import.scrape_exchange_youtube import (
     ScrapeExchangeYouTubeClient,
 )
 
+from byotubesvr.auth.request_auth import LiteRequestAuth
 from byotubesvr.catalogue.categories import CategoryDictionary
 from byotubesvr.catalogue.identity import ORIGIN_SCRAPE_EXCHANGE
 from byotubesvr.catalogue.identity import decode_video_id
@@ -37,6 +40,9 @@ from byotubesvr.catalogue.scrape_mapper import channel_payload_to_channel
 from byotubesvr.catalogue.scrape_mapper import payload_to_asset
 from byotubesvr.catalogue.setup import setup_catalogue
 from byotubesvr.catalogue.setup import teardown_catalogue
+from byotubesvr.catalogue.shortcuts import shortcut_for
+from byotubesvr.database.asset_reaction_store import AssetReactionStore
+from byotubesvr.routers import asset_reaction as AssetReactionRouter
 from byotubesvr.routers import data as DataRouter
 from byotubesvr.routers import search as SearchRouter
 
@@ -55,6 +61,7 @@ OTHER_VIDEO_ID: str = 'jNQXAC9IVRw'
 MEMBER_ID: UUID = UUID('11111111-1111-1111-1111-111111111111')
 POD_ASSET_ID: UUID = UUID('22222222-2222-2222-2222-222222222222')
 POD_CHANNEL_ID: UUID = UUID('44444444-4444-4444-4444-444444444444')
+LITE_ID: UUID = UUID('55555555-5555-5555-5555-555555555555')
 PUBLISHER_CHANNEL_ID: str = 'UC22BdTgxefuvUivrjesETjg'
 CONTENT_URL: str = (
     f'{DEFAULT_API_URL}/api/v1/data/content/youtube/video/{VIDEO_ID}'
@@ -100,10 +107,13 @@ def make_lifespan():
             'scrape_exchange_url': 'http://127.0.0.1:9',
         }
         await setup_catalogue(svcserver, pod_secret=Mock())
+        reaction_store = AssetReactionStore(dragonfly_store_url())
+        config.asset_reaction_store = reaction_store
         try:
             yield
         finally:
             await teardown_catalogue()
+            await reaction_store.close()
 
     return lifespan
 
@@ -112,6 +122,10 @@ def make_app() -> FastAPI:
     app = FastAPI(lifespan=make_lifespan())
     app.include_router(DataRouter.router)
     app.include_router(SearchRouter.router)
+    app.include_router(AssetReactionRouter.router)
+    app.dependency_overrides[LiteRequestAuth] = lambda: SimpleNamespace(
+        lite_id=LITE_ID
+    )
     return app
 
 
@@ -417,6 +431,119 @@ class ByotubeApiTest(unittest.TestCase):
             invalid = client.get('/api/v1/service/channel')
             self.assertEqual(invalid.status_code, 400)
         pod_mock.assert_awaited_once()
+
+    def test_shortcut_scrape_round_trip(self) -> None:
+        with TestClient(make_app()) as client:
+            response = client.get(
+                '/api/v1/service/channel/shortcut_by_value',
+                params={'publisher_channel_id': PUBLISHER_CHANNEL_ID},
+            )
+            self.assertEqual(response.status_code, 200)
+            shortcut = response.json()['shortcut']
+            self.assertEqual(
+                shortcut, shortcut_for(f's:{PUBLISHER_CHANNEL_ID}')
+            )
+
+            lookup = client.get(
+                '/api/v1/service/channel/shortcut',
+                params={'shortcut': shortcut},
+            )
+            self.assertEqual(lookup.status_code, 200)
+            body = lookup.json()
+            self.assertEqual(body['source'], 'scrape')
+            self.assertEqual(body['origin'], str(ORIGIN_SCRAPE_EXCHANGE))
+            self.assertEqual(
+                body['publisher_channel_id'], PUBLISHER_CHANNEL_ID
+            )
+            self.assertIsNone(body['channel_id'])
+
+            missing = client.get(
+                '/api/v1/service/channel/shortcut',
+                params={'shortcut': 'does-not-exist'},
+            )
+            self.assertEqual(missing.status_code, 404)
+
+            raw: Redis = Redis.from_url(dragonfly_store_url())
+            try:
+                raw.set('channel_shortcuts:malformed', 'x:nope')
+            finally:
+                raw.close()
+            malformed = client.get(
+                '/api/v1/service/channel/shortcut',
+                params={'shortcut': 'malformed'},
+            )
+            self.assertEqual(malformed.status_code, 400)
+
+            for params in (
+                {},
+                {'member_id': str(MEMBER_ID)},
+                {'channel_id': str(POD_CHANNEL_ID)},
+                {
+                    'publisher_channel_id': PUBLISHER_CHANNEL_ID,
+                    'member_id': str(MEMBER_ID),
+                    'channel_id': str(POD_CHANNEL_ID),
+                },
+            ):
+                invalid = client.get(
+                    '/api/v1/service/channel/shortcut_by_value',
+                    params=params,
+                )
+                self.assertEqual(invalid.status_code, 400)
+
+    def test_shortcut_pod_round_trip(self) -> None:
+        with TestClient(make_app()) as client:
+            response = client.get(
+                '/api/v1/service/channel/shortcut_by_value',
+                params={
+                    'member_id': str(MEMBER_ID),
+                    'channel_id': str(POD_CHANNEL_ID),
+                },
+            )
+            self.assertEqual(response.status_code, 200)
+            shortcut = response.json()['shortcut']
+            self.assertEqual(
+                shortcut,
+                shortcut_for(f'p:{MEMBER_ID}:{POD_CHANNEL_ID}'),
+            )
+
+            lookup = client.get(
+                '/api/v1/service/channel/shortcut',
+                params={'shortcut': shortcut},
+            )
+            self.assertEqual(lookup.status_code, 200)
+            body = lookup.json()
+            self.assertEqual(body['source'], 'pod')
+            self.assertEqual(body['origin'], str(MEMBER_ID))
+            self.assertIsNone(body['publisher_channel_id'])
+            self.assertEqual(body['channel_id'], str(POD_CHANNEL_ID))
+
+    def test_reaction_on_scrape_video(self) -> None:
+        body: dict[str, str] = {
+            'member_id': str(ORIGIN_SCRAPE_EXCHANGE),
+            'asset_id': str(video_asset_id(VIDEO_ID)),
+            'asset_url': f'https://www.youtube.com/watch?v={VIDEO_ID}',
+            'asset_class': 'public_assets',
+            'relation': 'like',
+        }
+        with TestClient(make_app()) as client:
+            valid = client.post(
+                '/api/v1/lite/assetreaction', json=body
+            )
+            self.assertEqual(valid.status_code, 201)
+
+            invalid_payloads: list[dict[str, str]] = [
+                body | {'asset_class': 'private_assets'},
+                body | {'asset_url': 'https://example.com/x'},
+                body | {
+                    'asset_id': str(video_asset_id(OTHER_VIDEO_ID))
+                },
+            ]
+            for payload in invalid_payloads:
+                with self.subTest(payload=payload):
+                    invalid = client.post(
+                        '/api/v1/lite/assetreaction', json=payload
+                    )
+                    self.assertEqual(invalid.status_code, 422)
 
 
 if __name__ == '__main__':

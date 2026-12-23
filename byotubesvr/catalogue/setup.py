@@ -19,6 +19,7 @@ from byoda import config
 from .categories import CategoryDictionary
 from .detail import DetailService
 from .manticore import ManticoreClient
+from .shortcuts import ChannelShortcuts
 from .write_queue import WriteQueue
 
 DEFAULT_SCRAPE_EXCHANGE_URL: str = 'https://scrape.exchange'
@@ -49,6 +50,7 @@ async def setup_catalogue(
     store: Redis = Redis.from_url(store_url, decode_responses=True)
     config.store = store
 
+    config.channel_shortcuts = ChannelShortcuts(store)
     config.category_dictionary = await CategoryDictionary.setup(store_url)
     config.write_queue = await WriteQueue.setup(store_url)
     config.cursor_secret = svcserver['cursor_secret'].encode()
