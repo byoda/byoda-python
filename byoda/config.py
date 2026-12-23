@@ -45,8 +45,6 @@ AssetReactionStore = TypeVar('AssetReactionStore')
 
 Secret = TypeVar('Secret')
 FastAPI = TypeVar('FastAPI')
-AssetCache = TypeVar('AssetCache')
-ChannelCache = TypeVar('ChannelCache')
 
 # Enable various debugging options in the pod, including
 # whether the OpenAPI web pages should be enabled.
@@ -103,15 +101,6 @@ meter: Meter | None = None
 # use OpenTelemetry prometheus exporter
 metrics: dict[str, Counter | Gauge] = {}
 
-
-#
-# Used by BYO.Tube Lite server:
-#
-asset_cache: AssetCache | None = None
-asset_cache_readwrite: AssetCache | None = None
-
-channel_cache: ChannelCache | None = None
-channel_cache_readwrite: ChannelCache | None = None
 
 # The PostgreSql database for BYO.Tube Lite account-level data
 lite_db: SqlStorage | None = None

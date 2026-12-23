@@ -18,9 +18,6 @@ from byoda.datamodel.config import ServerConfig
 
 from byoda.datastore.memberdb import MemberDb
 
-from byoda.datacache.asset_cache import AssetCache
-from byoda.datacache.channel_cache import ChannelCache
-
 from byoda.secrets.member_data_secret import MemberDataSecret
 
 from byoda.storage.filestorage import FileStorage
@@ -73,12 +70,6 @@ class ServiceServer(Server):
             network=self.network, service_id=service_id
         )
 
-        self.asset_cache: AssetCache | None = None
-        self.asset_cache_readwrite: AssetCache | None = None
-
-        self.channel_cache: ChannelCache | None = None
-        self.channel_cache_readwrite: ChannelCache | None = None
-
         self.dns_resolver = DnsResolver(network.name)
 
         _LOGGER.debug('Initialized service server')
@@ -120,18 +111,6 @@ class ServiceServer(Server):
         if self.member_db:
             await self.member_db.close()
 
-        if self.asset_cache:
-            await self.asset_cache.close()
-
-        if self.asset_cache_readwrite:
-            await self.asset_cache_readwrite.close()
-
-        if self.channel_cache:
-            await self.channel_cache.close()
-
-        if self.channel_cache_readwrite:
-            await self.channel_cache_readwrite.close()
-
     async def load_network_secrets(self, storage_driver: FileStorage = None
                                    ) -> None:
         await self.network.load_network_secrets(storage_driver=storage_driver)
@@ -167,44 +146,6 @@ class ServiceServer(Server):
         )
 
         self.member_db.schema = service.schema
-
-    async def setup_asset_cache(self, connection_string: str,
-                                connection_string_readwrite: str) -> None:
-        '''
-        Sets up the asset cache for the service. The asset cache can only
-        be created after the schema has been loaded
-
-        :param connection_string: the connection string for the asset cache
-        :returns: (none)
-        :raises: ValueError
-        '''
-
-        self.asset_cache: AssetCache = await AssetCache.setup(
-            connection_string
-        )
-
-        self.asset_cache_readwrite: AssetCache = await AssetCache.setup(
-            connection_string_readwrite
-        )
-
-    async def setup_channel_cache(self, connection_string: str,
-                                  connection_string_readwrite: str) -> None:
-        '''
-        Sets up the channel cache for the service. The channel cache can only
-        be created after the schema has been loaded
-
-        :param connection_string: the connection string for the channel cache
-        :returns: (none)
-        :raises: ValueError
-        '''
-
-        self.channel_cache: ChannelCache = await ChannelCache.setup(
-            connection_string
-        )
-
-        self.channel_cache_readwrite: ChannelCache = await ChannelCache.setup(
-            connection_string_readwrite
-        )
 
     async def review_jwt(self, jwt: JWT) -> None:
         '''

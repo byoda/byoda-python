@@ -1094,7 +1094,7 @@ class UpdateListenerMember(UpdatesListener):
     async def store_asset_in_cache(self, data: dict[str, object],
                                    origin_id: str, _: str) -> bool:
         '''
-        Stores the asset in the AssetCache of the service
+        Stores the asset in the catalogue of the service
 
         :param data: the asset to store
         :param origin_id: the member_id originating the asset
