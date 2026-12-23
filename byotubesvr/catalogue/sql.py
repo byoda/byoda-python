@@ -81,11 +81,18 @@ def list_sql(
     )
 
 
-def search_sql(text: str, offset: int, num: int) -> str:
+def search_sql(
+    text: str,
+    offset: int,
+    num: int,
+    prefix_last: bool = True,
+) -> str:
     '''
     Build a full-text search query over the distributed table.
 
-    The result window is capped at SEARCH_MAX_MATCHES rows.
+    The result window is capped at SEARCH_MAX_MATCHES rows. With
+    prefix_last, a trailing wildcard is appended to the last term when
+    it has at least min_prefix_len (2) characters.
     '''
 
     if offset < 0 or num < 0:
@@ -95,8 +102,21 @@ def search_sql(text: str, offset: int, num: int) -> str:
             f'Search window {offset} + {num} exceeds '
             f'{SEARCH_MAX_MATCHES}'
         )
+    if not text or not text.strip():
+        raise ValueError('Search text must not be empty')
 
-    match: str = quote_sql_string(escape_query(text))
+    stripped: str = text.rstrip()
+    split_at: int = 0
+    for index, char in enumerate(stripped):
+        if char.isspace():
+            split_at = index + 1
+    prefix: str = stripped[:split_at]
+    last_term: str = stripped[split_at:]
+    escaped: str = escape_query(prefix) + escape_query(last_term)
+    if prefix_last and len(last_term) >= 2:
+        escaped += '*'
+
+    match: str = quote_sql_string(escaped)
     return (
         f'SELECT {_SELECT_COLUMNS} FROM {DISTRIBUTED_TABLE} '
         f"WHERE MATCH({match}) AND {LISTABLE_SQL} "

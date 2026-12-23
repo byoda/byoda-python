@@ -56,6 +56,29 @@ class ByotubeSqlTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             search_sql('a', 990, 20)
 
+    def test_search_prefix_last_term(self):
+        self.assertIn("MATCH('hel*')", search_sql('hel', 0, 10))
+        self.assertIn(
+            "MATCH('hello wor*')", search_sql('hello wor', 0, 10)
+        )
+        self.assertIn("MATCH('a')", search_sql('a', 0, 10))
+        self.assertIn(
+            "MATCH('hello x\\\\@*')", search_sql('hello x@', 0, 10)
+        )
+        self.assertIn(
+            "MATCH('hello \\\\-')", search_sql('hello -', 0, 10)
+        )
+        self.assertNotIn(
+            "MATCH('hel*')", search_sql('hel', 0, 10, prefix_last=False)
+        )
+        self.assertIn(
+            "MATCH('hel')", search_sql('hel', 0, 10, prefix_last=False)
+        )
+        with self.assertRaises(ValueError):
+            search_sql('', 0, 10)
+        with self.assertRaises(ValueError):
+            search_sql('   ', 0, 10)
+
 
 if __name__ == '__main__':
     unittest.main()
