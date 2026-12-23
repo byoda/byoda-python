@@ -50,6 +50,11 @@ if [[ "${NAME}" == "svcchannelrefreshworker" || "${NAME}" == "channel" || "${NAM
     TARGET="service-channel-refresh-worker"
 fi
 
+# BYO.Tube index writer, the only Manticore writer
+if [[ "${NAME}" == "iw" || "${NAME}" == "indexwriter" || "${NAME}" == "index-writer" ]]; then
+    TARGET="byotube-index-writer"
+fi
+
 # BYO.Tube email worker
 if [[ "${NAME}" == "e" || "${NAME}" == "email" ]]; then
     TARGET="service-email-worker"
@@ -101,7 +106,7 @@ fi
 
 echo "Using tag: ${TAG}"
 
-TARGETS="pod service service-asset-updates-worker service-asset-refresh-worker service-email-worker directory service-channel-refresh-worker byotube-service app"
+TARGETS="pod service service-asset-updates-worker service-asset-refresh-worker service-email-worker directory service-channel-refresh-worker byotube-service byotube-index-writer app"
 if echo "${TARGETS}" | grep -qw "${TARGET}"; then
     echo "Building container for byoda-${TARGET} with TAG ${TAG} using Dockerfile-${TARGET}"
 else
@@ -124,8 +129,13 @@ if [ "$?" -eq "0" ]; then
     # creation time: an image built from cache keeps its original
     # creation time, so it need not be the newest image.
     IMAGE_ID=$(${DOCKER} image inspect --format='{{.Id}}' byoda/byoda-${TARGET}:${TAG})
-    echo "Pushing image: ${IMAGE_ID}"
-    ${DOCKER} push byoda/byoda-${TARGET}:${TAG}
+    # NOPUSH=1 builds the image locally without pushing it
+    if [ -n "${NOPUSH}" ]; then
+        echo "Built image ${IMAGE_ID}, not pushing (NOPUSH is set)"
+    else
+        echo "Pushing image: ${IMAGE_ID}"
+        ${DOCKER} push byoda/byoda-${TARGET}:${TAG}
+    fi
     echo "Docker build completed"
 else
     echo "Docker build failed"

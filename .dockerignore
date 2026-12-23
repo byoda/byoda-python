@@ -17,3 +17,10 @@ tests/collateral/local
 # Native build artifacts are rebuilt inside the builder stage.
 **/target
 *.so
+
+# Local configs hold secrets; containers get theirs from a mount
+config.yml
+config.yml-*
+config-*.yml
+!config-sample.yml
+!config-directory-sample.yml

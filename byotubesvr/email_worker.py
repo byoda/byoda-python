@@ -78,7 +78,8 @@ async def main(args: list[str]) -> None:
         ['sender', 'sender_address', 'mail_type']
     )
 
-    queue = await Queue.setup(svc_config['svcserver']['message_queue'])
+    # The API puts emails on the queue in dragonfly-store
+    queue = await Queue.setup(svc_config['svcserver']['dragonfly_store_url'])
 
     while True:
         message: EmailMessage

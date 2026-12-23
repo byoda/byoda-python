@@ -1,0 +1,154 @@
+---
+# BYO.Tube app server. Runbook: byotube-server.md
+#
+#   docker compose -f byotube-compose.yml up -d
+#
+# Every byotubesvr process reads /opt/byoda/byotube/config.yml (the
+# svcserver: section). The secrets of the service live in
+# /opt/byoda/service-<service-id>, the svcserver.root_dir of that config.
+# Only byotube-api publishes a port, for the reverse proxy.
+#
+# Set BYOTUBE_DATA_DIR and BYOTUBE_ARCHIVE_DIR in .env, see the runbook.
+
+x-byotube: &byotube
+  restart: unless-stopped
+  environment:
+    - CONFIG_FILE=/opt/byoda/byotube/config.yml
+  volumes:
+    - /opt/byoda/byotube/config.yml:/opt/byoda/byotube/config.yml:ro
+    - /opt/byoda/service-${SERVICE_ID:-16384}:/opt/byoda/service-${SERVICE_ID:-16384}
+  networks:
+    - byotube
+
+secrets:
+  postgres_password:
+    file: /opt/byoda/byotube/.secrets/postgres.password
+
+networks:
+  byotube:
+    name: byotube
+
+services:
+  # The catalogue index. Settings from docs/byotube-index-benchmark.md:
+  # the open-files limit (with the default 1024, merges failed and
+  # searchd refused connections). rt_mem_limit and optimize_cutoff are
+  # table options, set by index-writer when it creates scrape_videos.
+  manticore:
+    image: manticoresearch/manticore:32.1.3
+    container_name: manticore
+    restart: unless-stopped
+    mem_limit: 16g
+    ulimits:
+      nofile:
+        soft: 1048576
+        hard: 1048576
+    volumes:
+      - ${BYOTUBE_DATA_DIR:?}/manticore:/var/lib/manticore
+    networks:
+      - byotube
+
+  # Disposable: detail caches and rate limits. Evicts, no snapshots.
+  dragonfly-cache:
+    image: docker.dragonflydb.io/dragonflydb/dragonfly:v2.2.1
+    container_name: dragonfly-cache
+    restart: unless-stopped
+    command:
+      - --jsonpathv2=false
+      - --cache_mode=true
+      # The default is one thread per core, and each needs 256 MB
+      - --proactor_threads=${DRAGONFLY_THREADS:-8}
+      - --maxmemory=8gb
+      - --dbfilename=
+    networks:
+      - byotube
+
+  # Durable: shortcuts, network links, reactions, settings, the email
+  # queue, the category dictionary, ingest checkpoints and the
+  # index-writes stream. Snapshots every 5 minutes; back up the dir.
+  # --jsonpathv2=false: the stores' JSONPath filters need the old parser.
+  dragonfly-store:
+    image: docker.dragonflydb.io/dragonflydb/dragonfly:v2.2.1
+    container_name: dragonfly-store
+    restart: unless-stopped
+    command:
+      - --jsonpathv2=false
+      - --maxmemory=4gb
+      - --proactor_threads=${DRAGONFLY_THREADS:-8}
+      - --snapshot_cron=*/5 * * * *
+      - --dir=/data
+    volumes:
+      - ${BYOTUBE_DATA_DIR:?}/dragonfly-store:/data
+    networks:
+      - byotube
+
+  # The lite account database.
+  postgres:
+    image: postgres:17-alpine
+    container_name: byotube-postgres
+    restart: unless-stopped
+    shm_size: '256m'
+    environment:
+      - POSTGRES_PASSWORD_FILE=/run/secrets/postgres_password
+      - POSTGRES_DB=byotube
+    secrets:
+      - postgres_password
+    volumes:
+      - ${BYOTUBE_DATA_DIR:?}/byotube-postgres:/var/lib/postgresql/data
+    networks:
+      - byotube
+
+  # The only Manticore writer: stream consumer, backfill and gap fill,
+  # the index-writes queue and the deduplication sweep.
+  index-writer:
+    <<: *byotube
+    image: byoda/byoda-byotube-index-writer:latest
+    container_name: byotube-index-writer
+    volumes:
+      - /opt/byoda/byotube/config.yml:/opt/byoda/byotube/config.yml:ro
+      - /opt/byoda/service-${SERVICE_ID:-16384}:/opt/byoda/service-${SERVICE_ID:-16384}
+      - ${BYOTUBE_ARCHIVE_DIR:?}:/archive:ro
+    depends_on:
+      - manticore
+      - dragonfly-cache
+      - dragonfly-store
+
+  byotube-api:
+    <<: *byotube
+    image: byoda/byoda-byotube-service:latest
+    container_name: byotube-api
+    ports:
+      # The upstream for the reverse proxy
+      - ${BYOTUBE_API_BIND:-127.0.0.1}:8020:8020
+    depends_on:
+      - index-writer
+      - postgres
+
+  pod-updates-worker:
+    <<: *byotube
+    image: byoda/byoda-service-asset-updates-worker:latest
+    container_name: byotube-pod-updates-worker
+    depends_on:
+      - dragonfly-store
+
+  pod-refresh-worker:
+    <<: *byotube
+    image: byoda/byoda-service-asset-refresh-worker:latest
+    container_name: byotube-pod-refresh-worker
+    depends_on:
+      - manticore
+      - dragonfly-store
+
+  channel-refresh-worker:
+    <<: *byotube
+    image: byoda/byoda-service-channel-refresh-worker:latest
+    container_name: byotube-channel-refresh-worker
+    depends_on:
+      - manticore
+      - dragonfly-cache
+
+  email-worker:
+    <<: *byotube
+    image: byoda/byoda-service-email-worker:latest
+    container_name: byotube-email-worker
+    depends_on:
+      - dragonfly-store

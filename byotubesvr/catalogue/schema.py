@@ -17,6 +17,10 @@ LISTABLE_SQL: str = (
     'deleted=0 AND lazy_deleted=0 AND hidden_dedup=0 AND unhealthy=0'
 )
 
+SCRAPE_RT_MEM_LIMIT: str = '1G'
+# The default is twice the core count
+SCRAPE_OPTIMIZE_CUTOFF: int = 4
+
 _TABLE_OPTIONS: str = (
     "engine='columnar' min_prefix_len='2' charset_table='non_cont' "
     "ngram_len='1' ngram_chars='cjk'"
@@ -69,10 +73,18 @@ def create_statements() -> list[str]:
     '''
 
     statements: list[str] = []
-    for table_name in TABLES.values():
+    for table, table_name in TABLES.items():
+        options: str = _TABLE_OPTIONS
+        if table == SourceTable.SCRAPE:
+            # Bigger RAM chunks keep the disk chunk count, which every
+            # query visits, low (docs/byotube-index-benchmark.md)
+            options += (
+                f" rt_mem_limit='{SCRAPE_RT_MEM_LIMIT}'"
+                f" optimize_cutoff='{SCRAPE_OPTIMIZE_CUTOFF}'"
+            )
         statements.append(
             f'CREATE TABLE IF NOT EXISTS {table_name} ({_COLUMNS}) '
-            f'{_TABLE_OPTIONS}'
+            f'{options}'
         )
     statements.append(
         f'CREATE TABLE IF NOT EXISTS {DISTRIBUTED_TABLE} '
