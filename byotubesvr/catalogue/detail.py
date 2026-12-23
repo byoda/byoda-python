@@ -113,6 +113,65 @@ async def query_pod_asset(
     return Asset.model_validate(node)
 
 
+async def query_pod_channel(
+    member_id: UUID,
+    channel_id: UUID,
+    tls_secret: Any,
+) -> Channel | None:
+    '''
+    Query a pod's data API for one channel.
+    '''
+
+    data_filter: dict[str, dict[str, object]] = {
+        'channel_id': {'eq': channel_id}
+    }
+    try:
+        resp: Any = await DataApiClient.call(
+            tls_secret.service_id,
+            'channels',
+            action=DataRequestType.QUERY,
+            secret=tls_secret,
+            network=tls_secret.network,
+            member_id=member_id,
+            data_filter=data_filter,
+            first=1,
+        )
+    except Exception as exc:
+        raise DetailUnavailable(
+            f'Data API call to member {member_id} failed: {exc}'
+        ) from exc
+
+    if resp.status_code == 404:
+        return None
+    if resp.status_code != 200:
+        raise DetailUnavailable(
+            f'Data API of member {member_id} returned {resp.status_code}'
+        )
+
+    try:
+        data: dict[str, Any] = resp.json()
+    except Exception as exc:
+        raise DetailUnavailable(
+            f'Data API of member {member_id} returned invalid JSON'
+        ) from exc
+
+    if not data:
+        return None
+
+    edges: list[Any] = data.get('edges') or []
+    if not edges:
+        return None
+
+    first_edge: Any = edges[0]
+    node: Any = (
+        first_edge.get('node') if isinstance(first_edge, dict) else None
+    )
+    if not isinstance(node, dict):
+        return None
+
+    return Channel.model_validate(node)
+
+
 def _timestamp_key(node: dict[str, Any]) -> tuple[int, int, Any]:
     value: Any = node.get('last_modified_timestamp')
     if value is None or value == '' or isinstance(value, bool):
@@ -286,6 +345,35 @@ class DetailService:
                 f'Scrape.Exchange channel fetch failed for '
                 f'{publisher_channel_id}: {exc}'
             ) from exc
+
+        await self.cache.set(key, channel.model_dump_json(), ex=self.ttl)
+        return channel
+
+    async def pod_channel(
+        self, member_id: UUID, channel_id: UUID
+    ) -> Channel | None:
+        key: str = f'detail:pod_channel:{member_id}:{channel_id}'
+
+        cached: str | None = await self._get_cached(key)
+        if cached is not None:
+            return Channel.model_validate_json(cached)
+
+        if self.pod_secret is None:
+            raise DetailUnavailable('No secret configured for pod calls')
+
+        try:
+            channel: Channel | None = await query_pod_channel(
+                member_id, channel_id, self.pod_secret
+            )
+        except DetailUnavailable:
+            raise
+        except Exception as exc:
+            raise DetailUnavailable(
+                f'Pod channel query failed for {channel_id}: {exc}'
+            ) from exc
+
+        if channel is None:
+            return None
 
         await self.cache.set(key, channel.model_dump_json(), ex=self.ttl)
         return channel

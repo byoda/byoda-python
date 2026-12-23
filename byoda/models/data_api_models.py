@@ -791,6 +791,10 @@ class ListingAsset(BaseModel):
         )
 
 
+class AssetDetailResponse(EdgeResponse[Asset]):
+    alternative_sources: list[ListingAsset] = []
+
+
 class ChannelShortcutResponse(PydanticBaseModel):
     member_id: UUID
     creator: str

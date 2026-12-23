@@ -26,10 +26,12 @@ from byoda.models.data_api_models import Asset
 from byotubesvr.catalogue.detail import DetailService
 from byotubesvr.catalogue.detail import DetailUnavailable
 from byotubesvr.catalogue.detail import query_pod_asset
+from byotubesvr.catalogue.detail import query_pod_channel
 from byotubesvr.catalogue.identity import ORIGIN_SCRAPE_EXCHANGE
 from byotubesvr.catalogue.identity import decode_video_id
 from byotubesvr.catalogue.identity import video_asset_id
 from byotubesvr.catalogue.row import IndexRow
+from byotubesvr.catalogue.scrape_mapper import channel_payload_to_channel
 from byotubesvr.catalogue.scrape_mapper import payload_to_asset
 from byotubesvr.catalogue.write_queue import WriteOp
 from byotubesvr.catalogue.writer import detail_cache_key
@@ -45,6 +47,7 @@ VIDEO_ID: str = 'dQw4w9WgXcQ'
 MEMBER_ID: UUID = UUID('11111111-1111-1111-1111-111111111111')
 ASSET_ID: UUID = UUID('22222222-2222-2222-2222-222222222222')
 CHANNEL_ID: str = 'UC22BdTgxefuvUivrjesETjg'
+POD_CHANNEL_ID: UUID = UUID('44444444-4444-4444-4444-444444444444')
 CONTENT_URL: str = (
     f'{DEFAULT_API_URL}/api/v1/data/content/youtube/video/{VIDEO_ID}'
 )
@@ -367,6 +370,86 @@ class ByotubeDetailTest(unittest.IsolatedAsyncioTestCase):
             MEMBER_ID, ASSET_ID, 'public_assets', service.pod_secret
         )
         self.assertIn(detail_cache_key(ASSET_ID), cache.data)
+
+    async def test_pod_channel_cached(self) -> None:
+        channel = channel_payload_to_channel(channel_payload())
+        http_client = FakeHttpClient()
+        service, cache, _, _, _ = self._make_service(http_client)
+        service.pod_secret = Mock()
+
+        mocked = AsyncMock(return_value=channel)
+        with patch(
+            'byotubesvr.catalogue.detail.query_pod_channel', new=mocked
+        ):
+            first = await service.pod_channel(MEMBER_ID, POD_CHANNEL_ID)
+            second = await service.pod_channel(MEMBER_ID, POD_CHANNEL_ID)
+
+        self.assertIsNotNone(first)
+        self.assertEqual(first.title, channel.title)
+        self.assertEqual(second, first)
+        mocked.assert_awaited_once_with(
+            MEMBER_ID, POD_CHANNEL_ID, service.pod_secret
+        )
+        self.assertIn(
+            f'detail:pod_channel:{MEMBER_ID}:{POD_CHANNEL_ID}', cache.data
+        )
+
+    async def test_query_pod_channel_calls_data_api(self) -> None:
+        channel = channel_payload_to_channel(channel_payload())
+        resp = Mock()
+        resp.status_code = 200
+        resp.json.return_value = {
+            'total_count': 1,
+            'edges': [
+                {
+                    'cursor': 'c0',
+                    'node': channel.model_dump(mode='json'),
+                }
+            ],
+        }
+        secret = Mock()
+        secret.service_id = 123
+        secret.network = 'byoda.net'
+        call = AsyncMock(return_value=resp)
+        with patch(
+            'byotubesvr.catalogue.detail.DataApiClient.call', new=call
+        ):
+            result = await query_pod_channel(
+                MEMBER_ID, POD_CHANNEL_ID, secret
+            )
+
+        self.assertIsNotNone(result)
+        self.assertEqual(result.title, channel.title)
+        kwargs = call.await_args.kwargs
+        self.assertEqual(kwargs['action'], DataRequestType.QUERY)
+        self.assertEqual(kwargs['first'], 1)
+        self.assertEqual(
+            kwargs['data_filter'], {'channel_id': {'eq': POD_CHANNEL_ID}}
+        )
+        self.assertEqual(call.await_args.args[1], 'channels')
+
+    async def test_query_pod_channel_failures(self) -> None:
+        secret = Mock()
+        secret.service_id = 123
+        secret.network = 'byoda.net'
+
+        for status, expected in ((404, None), (503, DetailUnavailable)):
+            resp = Mock()
+            resp.status_code = status
+            call = AsyncMock(return_value=resp)
+            with patch(
+                'byotubesvr.catalogue.detail.DataApiClient.call', new=call
+            ):
+                if expected is None:
+                    result = await query_pod_channel(
+                        MEMBER_ID, POD_CHANNEL_ID, secret
+                    )
+                    self.assertIsNone(result)
+                else:
+                    with self.assertRaises(DetailUnavailable):
+                        await query_pod_channel(
+                            MEMBER_ID, POD_CHANNEL_ID, secret
+                        )
 
     async def test_query_pod_asset_calls_data_api(self) -> None:
         asset = payload_to_asset(video_payload())

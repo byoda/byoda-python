@@ -30,9 +30,6 @@ from byoda.datamodel.network import Network
 from byoda.storage.filestorage import FileStorage
 from byoda.storage.message_queue import Queue
 
-from byoda.datacache.asset_cache import AssetCache
-from byoda.datacache.channel_cache import ChannelCache
-
 from byoda.secrets.service_secret import ServiceSecret
 from byoda.secrets.networkrootca_secret import NetworkRootCaSecret
 
@@ -47,6 +44,9 @@ from byoda.util.logger import Logger as ByodaLogger
 from byoda import config
 
 from .database.sql import SqlStorage
+
+from .catalogue.setup import setup_catalogue
+from .catalogue.setup import teardown_catalogue
 
 from .database.settings_store import SettingsStore
 from .database.network_link_store import NetworkLinkStore
@@ -104,32 +104,17 @@ async def lifespan(app: FastAPI) -> AsyncGenerator:
     for cls in [LiteAccountSqlModel]:
         await cls.create_table(lite_db)
 
-    config.asset_cache = await AssetCache.setup(
-        svc_config['svcserver']['asset_cache']
-    )
-    redis_rw_url: str = svc_config['svcserver']['asset_cache_readwrite']
-    config.asset_cache_readwrite = await AssetCache.setup(redis_rw_url)
+    store_url: str = svc_config['svcserver']['dragonfly_store_url']
+    cache_url: str = svc_config['svcserver']['dragonfly_cache_url']
 
-    config.channel_cache = await ChannelCache.setup(
-        svc_config['svcserver']['channel_cache']
-    )
-    redis_rw_url: str = svc_config['svcserver']['channel_cache_readwrite']
-    config.channel_cache_readwrite = await ChannelCache.setup(redis_rw_url)
+    config.email_queue = await Queue.setup(store_url)
 
-    config.email_queue = await Queue.setup(redis_rw_url)
-
-    config.network_link_store = NetworkLinkStore(
-        svc_config['svcserver']['lite_store']
-    )
-    config.asset_reaction_store = AssetReactionStore(
-        svc_config['svcserver']['lite_store']
-    )
-    config.settings_store = SettingsStore(
-        svc_config['svcserver']['lite_store']
-    )
+    config.network_link_store = NetworkLinkStore(store_url)
+    config.asset_reaction_store = AssetReactionStore(store_url)
+    config.settings_store = SettingsStore(store_url)
 
     redis_connection: redis.Redis = redis.from_url(
-        redis_rw_url, encoding='utf-8'
+        cache_url, encoding='utf-8'
     )
     await FastAPILimiter.init(
         redis=redis_connection, prefix='ratelimits'
@@ -164,6 +149,10 @@ async def lifespan(app: FastAPI) -> AsyncGenerator:
     )
     config.service_secret = service_secret
 
+    await setup_catalogue(
+        svc_config['svcserver'], pod_secret=service_secret
+    )
+
     storage_driver: FileStorage = FileStorage(network.root_dir)
 
     config.server = Server(network)
@@ -175,6 +164,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator:
     yield
 
     _LOGGER.info('Shutting down server')
+    await teardown_catalogue()
 
 
 config_file: str = os.environ.get('CONFIG_FILE', 'config-byotube.yml')
