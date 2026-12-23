@@ -22,7 +22,9 @@ from byoda.data_import.scrape_exchange_youtube import ENV_API_URL
 from byoda.data_import.scrape_exchange_youtube import ENV_SCHEMA_OWNER
 from byoda.data_import.scrape_exchange_youtube import ENV_SCHEMA_VERSION
 from byoda.data_import.scrape_exchange_youtube import VIDEO_ENTITY
-from byoda.data_import.scrape_exchange_youtube import ScrapeExchangeYouTubeClient
+from byoda.data_import.scrape_exchange_youtube import (
+    ScrapeExchangeYouTubeClient,
+)
 from byoda.data_import.scrape_exchange_youtube import channel_from_payload
 from byoda.data_import.scrape_exchange_youtube import normalize_youtube_channel
 from byoda.data_import.scrape_exchange_youtube import validate_payload
@@ -221,11 +223,16 @@ class TestScrapeExchangeYouTubeClient(unittest.IsolatedAsyncioTestCase):
 
         await client.filter(VIDEO_ENTITY, platform_content_id='video-1')
 
-        self.assertEqual(http_client.posts[0][0], 'https://api.example.test/api/v1/filter')
+        self.assertEqual(
+            http_client.posts[0][0],
+            'https://api.example.test/api/v1/filter',
+        )
         self.assertEqual(http_client.posts[0][1]['schema_username'], 'owner')
         self.assertEqual(http_client.posts[0][1]['version'], '9.9.9')
 
-    async def test_iter_payloads_follows_pages_and_fetches_data_urls(self) -> None:
+    async def test_iter_payloads_follows_pages_and_fetches_data_urls(
+        self,
+    ) -> None:
         http_client = FakeHttpClient()
         http_client.post_responses.extend(
             [
@@ -270,6 +277,50 @@ class TestScrapeExchangeYouTubeClient(unittest.IsolatedAsyncioTestCase):
             ['https://data.example/1', 'https://data.example/2'],
         )
 
+    async def test_content_records_parses_edges(self) -> None:
+        http_client = FakeHttpClient()
+        url: str = (
+            f'{DEFAULT_API_URL}/api/v1/data/content/youtube/video/'
+            'dQw4w9WgXcQ'
+        )
+        http_client.get_responses[url] = FakeResponse(
+            body={
+                'total_count': 2,
+                'edges': [
+                    {'cursor': 'c1', 'node': {'item_id': 'one'}},
+                    {'cursor': 'c2', 'node': 'not-a-dict'},
+                    {'cursor': 'c3', 'node': {'item_id': 'two'}},
+                ],
+                'page_info': {
+                    'has_next_page': False,
+                    'end_cursor': None,
+                },
+            }
+        )
+        client = ScrapeExchangeYouTubeClient(client=http_client)
+
+        records = await client.content_records(VIDEO_ENTITY, 'dQw4w9WgXcQ')
+
+        self.assertEqual(records, [{'item_id': 'one'}, {'item_id': 'two'}])
+        self.assertEqual(http_client.gets, [url])
+
+    async def test_filter_sends_username(self) -> None:
+        http_client = FakeHttpClient()
+        http_client.post_responses.append(FakeResponse(body={'edges': []}))
+        client = ScrapeExchangeYouTubeClient(client=http_client)
+
+        await client.filter(
+            CHANNEL_ENTITY,
+            platform_content_id='UC22BdTgxefuvUivrjesETjg',
+            username='drand',
+        )
+
+        body = http_client.posts[0][1]
+        self.assertEqual(body['username'], 'drand')
+        self.assertEqual(
+            body['platform_content_id'], 'UC22BdTgxefuvUivrjesETjg'
+        )
+
 
 class TestScrapeExchangeYouTubeMapping(unittest.TestCase):
     def test_normalize_youtube_channel(self) -> None:
@@ -281,14 +332,18 @@ class TestScrapeExchangeYouTubeMapping(unittest.TestCase):
             'UC22BdTgxefuvUivrjesETjg',
         )
 
-    def test_channel_from_payload_maps_semantic_and_boinko_fields(self) -> None:
+    def test_channel_from_payload_maps_semantic_and_boinko_fields(
+        self,
+    ) -> None:
         channel = YouTubeChannel(name='placeholder')
 
         channel_from_payload(channel_payload(), channel)
         data = channel.as_dict()
 
         self.assertEqual(data['channel'], 'testchannel')
-        self.assertEqual(data['publisher_channel_id'], 'UC22BdTgxefuvUivrjesETjg')
+        self.assertEqual(
+            data['publisher_channel_id'], 'UC22BdTgxefuvUivrjesETjg'
+        )
         self.assertEqual(data['publisher_platform_followers'], 10)
         self.assertEqual(data['publisher_platform_videos'], 20)
         self.assertEqual(data['publisher_platform_views'], 30)

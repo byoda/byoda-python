@@ -58,6 +58,19 @@ class ScrapeExchangeValidationError(ByodaValueError):
     '''
 
 
+class ScrapeExchangeNotFound(ByodaRuntimeError):
+    '''
+    Raised when Scrape.Exchange returns 404 for a content record.
+    '''
+
+
+class ScrapeExchangeUnavailable(ByodaRuntimeError):
+    '''
+    Raised when Scrape.Exchange cannot be reached or fails with a non-404
+    error status.
+    '''
+
+
 class ScrapeExchangeYouTubeClient:
     '''
     Client for Scrape.Exchange YouTube metadata.
@@ -95,6 +108,7 @@ class ScrapeExchangeYouTubeClient:
         platform_creator_id: str | None = None,
         platform_content_id: str | None = None,
         after: str | None = None,
+        username: str | None = None,
     ) -> dict[str, object]:
         '''
         Call the Scrape.Exchange filter API.
@@ -112,6 +126,8 @@ class ScrapeExchangeYouTubeClient:
             filters['platform_content_id'] = platform_content_id
         if after:
             filters['after'] = after
+        if username:
+            filters['username'] = username
 
         url: str = f'{self.api_url}{FILTER_PATH}'
         resp: Response = await self.client.post(url, json=filters)
@@ -131,6 +147,46 @@ class ScrapeExchangeYouTubeClient:
             )
 
         return resp.json()
+
+    async def content_records(
+        self, entity: str, platform_content_id: str,
+    ) -> list[dict]:
+        '''
+        Fetch the content record nodes for a Scrape.Exchange entity.
+        '''
+
+        url: str = (
+            f'{self.api_url}/api/v1/data/content/youtube/'
+            f'{entity}/{platform_content_id}'
+        )
+        try:
+            resp: Response = await self.client.get(url)
+        except Exception as exc:
+            raise ScrapeExchangeUnavailable(
+                f'Scrape.Exchange content request failed: {exc}'
+            ) from exc
+
+        if resp.status_code == 404:
+            raise ScrapeExchangeNotFound(
+                f'Scrape.Exchange content record not found: {url}'
+            )
+        if resp.status_code >= 400:
+            raise ScrapeExchangeUnavailable(
+                f'Scrape.Exchange content request failed: '
+                f'{resp.status_code} -> {resp.text}'
+            )
+
+        body: dict[str, object] = resp.json()
+        edges: list[dict] = body.get('edges') or []
+        records: list[dict] = []
+        for edge in edges:
+            if not isinstance(edge, dict):
+                continue
+            node: object = edge.get('node')
+            if isinstance(node, dict):
+                records.append(node)
+
+        return records
 
     async def fetch_payload(self, data_url: str) -> dict[str, object]:
         '''
@@ -394,7 +450,9 @@ def video_from_payload(
         _parse_datetime(payload.get('created_timestamp'))
         or datetime.now(tz=timezone.utc)
     )
-    video.uploaded_timestamp = _parse_datetime(payload.get('uploaded_timestamp'))
+    video.uploaded_timestamp = _parse_datetime(
+        payload.get('uploaded_timestamp')
+    )
     video.published_timestamp = _parse_datetime(
         payload.get('published_timestamp')
     )
@@ -415,7 +473,9 @@ def video_from_payload(
     video.age_restricted = bool(payload.get('age_restricted') or False)
     video.is_family_safe = payload.get('is_family_safe')
     video.aspect_ratio = payload.get('aspect_ratio')
-    video.available_country_codes = payload.get('available_country_codes') or []
+    video.available_country_codes = (
+        payload.get('available_country_codes') or []
+    )
     video.duration = payload.get('duration')
     video.heatmaps = _without_nulls(payload.get('heatmaps') or [])
     video.chapters = [
