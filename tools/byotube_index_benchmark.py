@@ -28,6 +28,9 @@ _ROOT: Path = Path(__file__).resolve().parent.parent
 if str(_ROOT) not in sys.path:
     sys.path.insert(0, str(_ROOT))
 
+from byotubesvr.catalogue.backfill import (  # noqa: E402
+    PARQUET_COLUMNS as NEEDED_COLUMNS,
+)
 from byotubesvr.catalogue.categories import CategoryDictionary  # noqa: E402
 from byotubesvr.catalogue.manticore import ManticoreClient  # noqa: E402
 from byotubesvr.catalogue.row import IndexRow  # noqa: E402
@@ -53,29 +56,6 @@ DEFAULT_CONCURRENCY: int = 50
 DEFAULT_DURATION: float = 300.0
 MEMORY_INTERVAL: float = 10.0
 SORT_COL: str = 'published_ts'
-
-NEEDED_COLUMNS: tuple[str, ...] = (
-    'video_id',
-    'title',
-    'created_timestamp',
-    'published_timestamp',
-    'channel_id',
-    'channel_name',
-    'channel_handle',
-    'view_count',
-    'like_count',
-    'duration',
-    'categories',
-    'category',
-    'thumbnails',
-    'channel_thumbnail',
-    'aspect_ratio',
-    'locale',
-    'is_family_safe',
-    'age_restricted',
-    'url',
-    'embed_url',
-)
 
 _YEAR_START_MS: int = int(
     datetime(2026, 1, 1, tzinfo=timezone.utc).timestamp() * 1000
