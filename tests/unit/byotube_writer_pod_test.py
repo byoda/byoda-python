@@ -205,6 +205,27 @@ class ByotubeWriterPodTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(stored.version_ts, 11)
         self.assertEqual(stored.title, '')
 
+    async def test_ingested_ts_kept_on_update(self) -> None:
+        await self.writer.upsert_pod(
+            make_pod_row(version_ts=100, ingested_ts=1_000)
+        )
+        await self.writer.upsert_pod(
+            make_pod_row(version_ts=200, title='v2', ingested_ts=9_000)
+        )
+        stored: IndexRow = await self.get_pod(MEMBER_ID, ASSET_A)
+        self.assertEqual(stored.title, 'v2')
+        self.assertEqual(stored.ingested_ts, 1_000)
+
+        await self.writer.pod_refresh_ok(
+            MEMBER_ID,
+            ASSET_A,
+            make_pod_row(version_ts=300, title='v3', ingested_ts=9_500),
+            3_600_000,
+        )
+        stored = await self.get_pod(MEMBER_ID, ASSET_A)
+        self.assertEqual(stored.title, 'v3')
+        self.assertEqual(stored.ingested_ts, 1_000)
+
     async def test_refresh_same_version_updates_bookkeeping(
         self,
     ) -> None:

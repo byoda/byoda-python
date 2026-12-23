@@ -46,6 +46,14 @@ DRAND_USERNAME: str = 'drand'
 BOINKO_SCHEMA_USERNAME: str = 'boinko'
 
 
+def pod_channel_cache_key(member_id: UUID, channel_id: UUID) -> str:
+    '''
+    Return the dragonfly-cache key for a pod's channel detail.
+    '''
+
+    return f'detail:pod_channel:{member_id}:{channel_id}'
+
+
 class DetailUnavailable(Exception):
     '''
     Raised when a detail cannot be fetched because of a non-404 failure.
@@ -352,7 +360,7 @@ class DetailService:
     async def pod_channel(
         self, member_id: UUID, channel_id: UUID
     ) -> Channel | None:
-        key: str = f'detail:pod_channel:{member_id}:{channel_id}'
+        key: str = pod_channel_cache_key(member_id, channel_id)
 
         cached: str | None = await self._get_cached(key)
         if cached is not None:

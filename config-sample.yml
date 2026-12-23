@@ -19,7 +19,6 @@ svcserver:
   cursor_secret: 'CURSOR_SECRET'
   lite_db: 'postgresql://<user>:<password>@<hostname>:5432/<database>'
   archive_dir: '/archive'
-  asset_cache: 'redis://<hostname>:<port>:<password>'
   roles:
     - service
   service_id: SERVICE_ID

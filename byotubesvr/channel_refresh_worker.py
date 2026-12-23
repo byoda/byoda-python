@@ -1,46 +1,34 @@
 #!/usr/bin/python3
 
 '''
-Worker that performs queries against registered members of
-the service
+Worker that refreshes pod channel details into dragonfly-cache
 
 :maintainer : Steven Hessing <steven@byoda.org>
-:copyright  : Copyright 2021, 2022, 2023, 2024, 2025, 2026, 2024
+:copyright  : Copyright 2021, 2022, 2023, 2024, 2025, 2026
 :license    : GPLv3
 '''
 
 import os
 import sys
 
+from logging import Logger
+from logging import getLogger
 from uuid import UUID
-from datetime import UTC
-from datetime import datetime
 
 from anyio import run
 from anyio import sleep
-
-from httpx2 import ConnectError
-from httpx2 import HTTPError
 
 from prometheus_client import start_http_server
 from prometheus_client import Counter
 from prometheus_client import Gauge
 
-from byoda.datatypes import DataRequestType, IdType
+from redis.asyncio import Redis
 
 from byoda.datamodel.network import Network
 from byoda.datamodel.service import Service
 from byoda.datamodel.config import ServerConfig
 
-from byoda.models.data_api_models import Channel
-from byoda.models.data_api_models import EdgeResponse as Edge
-
-from byoda.datacache.channel_cache import ChannelCache
-
 from byoda.storage.filestorage import FileStorage
-
-from byoda.util.api_client.data_api_client import DataApiClient
-from byoda.util.api_client.api_client import HttpResponse
 
 from byoda.util.paths import Paths
 
@@ -50,27 +38,118 @@ from byoda.util.logger import Logger as ByodaLogger
 
 from byoda import config
 
-
-# Time out waiting for a channel from the list of channels to
-# get info from the pod
-MAX_WAIT: int = 15 * 60
-
-# Max time to wait before trying to refresh the next channel
-MEMBER_PROCESS_INTERVAL: int = 8 * 60 * 60
-
-CACHE_STALE_THRESHOLD: int = 4 * 60 * 60
-
-ASSET_CLASS: str = 'channels'
+from byotubesvr.catalogue.detail import DetailUnavailable
+from byotubesvr.catalogue.detail import pod_channel_cache_key
+from byotubesvr.catalogue.detail import query_pod_channel
+from byotubesvr.catalogue.manticore import ManticoreClient
+from byotubesvr.catalogue.row import SourceTable
+from byotubesvr.catalogue.schema import TABLES
 
 PROMETHEUS_EXPORTER_PORT: int = 5000
+
+# How often to refresh every pod channel
+REFRESH_INTERVAL_SECONDS: int = 3600
+
+CHANNEL_CACHE_TTL_SECONDS: int = 3600
+
+CHANNEL_QUERY_LIMIT: int = 10000
+
+POD_CHANNELS_SQL: str = (
+    f'SELECT origin, channel_id FROM {TABLES[SourceTable.POD]} '
+    'WHERE deleted=0 '
+    f'LIMIT {CHANNEL_QUERY_LIMIT} '
+    f'OPTION max_matches={CHANNEL_QUERY_LIMIT}'
+)
+
+_LOGGER: Logger = getLogger(__name__)
+
+
+async def channel_refresh_cycle(
+    mc: ManticoreClient,
+    cache: Redis,
+    tls_secret: any,
+) -> int:
+    '''
+    Read the pod rows from Manticore, query each distinct pod channel and
+    store its detail in dragonfly-cache. Nothing is deleted.
+    '''
+
+    results: list[dict[str, any]] = await mc.sql(POD_CHANNELS_SQL)
+    raw_rows: list[dict[str, any]] = (
+        results[0].get('data', []) if results else []
+    )
+
+    pairs: list[tuple[UUID, UUID]] = []
+    seen: set[tuple[UUID, UUID]] = set()
+    for doc in raw_rows:
+        origin_raw: object = doc.get('origin')
+        channel_raw: object = doc.get('channel_id')
+        if not channel_raw:
+            continue
+        try:
+            member_id: UUID = UUID(str(origin_raw))
+            channel_id: UUID = UUID(str(channel_raw))
+        except (ValueError, TypeError, AttributeError):
+            _LOGGER.debug(
+                'Skipping pod channel row with invalid ids',
+                extra={
+                    'origin': str(origin_raw),
+                    'channel_id': str(channel_raw),
+                }
+            )
+            continue
+        pair: tuple[UUID, UUID] = (member_id, channel_id)
+        if pair in seen:
+            continue
+        seen.add(pair)
+        pairs.append(pair)
+
+    refreshed: int = 0
+    for member_id, channel_id in pairs:
+        log_data: dict[str, str] = {
+            'member_id': str(member_id),
+            'channel_id': str(channel_id),
+        }
+        try:
+            channel = await query_pod_channel(
+                member_id, channel_id, tls_secret
+            )
+        except DetailUnavailable as exc:
+            _LOGGER.debug(
+                'Pod channel unavailable',
+                extra=log_data | {'exception': str(exc)}
+            )
+            continue
+        except Exception as exc:
+            _LOGGER.debug(
+                'Pod channel query failed',
+                extra=log_data | {'exception': str(exc)}
+            )
+            continue
+
+        if channel is None:
+            _LOGGER.debug(
+                'Pod channel not found', extra=log_data
+            )
+            continue
+
+        key: str = pod_channel_cache_key(member_id, channel_id)
+        await cache.set(
+            key,
+            channel.model_dump_json(),
+            ex=CHANNEL_CACHE_TTL_SECONDS,
+        )
+        refreshed += 1
+
+    return refreshed
 
 
 async def main() -> None:
     server: ServiceServer
-    metrics: dict[str, Counter | Gauge] = config.metrics
+    service: Service
 
     server = await setup_server()
-    service: Service = server.service
+    service = server.service
 
     log_data: dict[str, str | UUID | int | float] = {
         'service_id': service.service_id,
@@ -78,206 +157,22 @@ async def main() -> None:
     }
     _LOGGER.debug('Starting channel refresh worker', extra=log_data)
 
-    channel_cache: ChannelCache = server.channel_cache_readwrite
-
-    wait_time: float = 0.1
     while True:
-        log_data['sleeping'] = wait_time
-        if wait_time:
-            _LOGGER.debug('Sleeping', extra=log_data)
-            await sleep(wait_time)
-
         try:
-            edge: Edge[Channel] | None = \
-                await channel_cache.get_oldest_channel()
-
-            if not edge:
-                wait_time = 5
-                _LOGGER.warning(
-                    'No channel available in list of channels',
-                    extra=log_data
-                )
-                metrics['svc_channels_no_channels_available'].inc()
-                continue
-        except Exception as exc:
-            # We need to catch any exception to make sure we can try
-            # adding the member_id back to the list of member_ids in the
-            # MemberDb
-
-            _LOGGER.debug(
-                'Got exception', extra=log_data | {
-                    'exception': str(exc)
-                }
+            await channel_refresh_cycle(
+                server.manticore, server.cache, service.tls_secret
             )
-            wait_time = min(wait_time * 2, MAX_WAIT)
-            continue
-
-        if edge.origin_id_type != IdType.MEMBER:
-            continue
-
-        member_id = UUID(edge.origin_id)
-        channel: Channel = edge.node
-        log_data['channel'] = channel.channel
-        log_data['origin_id'] = edge.origin_id
-        now = int(datetime.now(tz=UTC).timestamp())
-
-        stale_in: int = 0
-        if edge.expires_at:
-            stale_at: int = edge.expires_at - CACHE_STALE_THRESHOLD
-            stale_in: int = stale_at - now
-
-        if stale_in > 0:
-            wait_time = stale_in
-            log_data['stale_in'] = stale_in
-            _LOGGER.debug('Next channel to become stale', extra=log_data)
-            metrics['svc_channels_wait_for_stale_channel'].set(wait_time)
-            await channel_cache.add_oldest_channel_back(
-                member_id, channel, host_member_id=edge.host_member_id
-            )
-            continue
-
-        metrics['svc_channels_channel_refresh_attempts'].inc()
-        _LOGGER.debug('Processing channel', extra=log_data)
-        wait_time = 0
-        try:
-            log_data['sleeping'] = wait_time
-            new_edge: Edge[Channel] = await get_channel_from_pod(edge)
-            if new_edge:
-                metrics['svc_channels_channels_refreshed'].inc()
-                _LOGGER.debug(
-                    'Adding channel back as newest channel', extra=log_data
-                )
-                await channel_cache.add_newest_channel(
-                    UUID(new_edge.origin_id), new_edge.node,
-                    host_member_id=new_edge.host_member_id,
-                )
-            else:
-                metrics['svc_channels_channel_no_longer_available'].inc()
-                _LOGGER.debug(
-                    'Did not receive a new edge for the channel',
-                    extra=log_data
-                )
-                # TODO: for now we just add the channel back. Need to
-                # have retry lists for channels that can't be renewed
-                # because of connectivity issues
-                await channel_cache.add_oldest_channel_back(
-                    member_id, channel, host_member_id=edge.host_member_id
-                )
-
-            continue
-        except Exception as exc:
-            # We need to catch any exception to make sure we can try
-            # adding the member_id back to the list of member_ids in the
-            # MemberDb
-            _LOGGER.debug(
-                'Exception', extra=log_data | {'exception': str(exc)}
-            )
-            if not wait_time:
-                wait_time = 1
-            else:
-                wait_time = min(wait_time * 2, MAX_WAIT)
-
-        try:
-            await channel_cache.add_oldest_channel_back(edge)
         except Exception as exc:
             _LOGGER.debug(
-                'Exception', extra=log_data | {'exception': str(exc)}
+                'Channel refresh cycle failed',
+                extra=log_data | {'exception': str(exc)}
             )
+        await sleep(REFRESH_INTERVAL_SECONDS)
 
 
-async def get_channel_from_pod(edge: Edge[Channel]) -> Edge[Channel] | None:
-    '''
-    Calls the data API to get the channel from the pod
-
-    :raises: RuntimeError if no connection could be made to the pod
-    '''
-    if edge.origin_id_type != IdType.MEMBER:
-        return None
-
-    service: Service = config.server.service
-    network: Network = service.network
-    metrics: dict[str, Counter | Gauge] = config.metrics
-
-    channel: Channel = edge.node
-
-    log_data: dict[str, any] = {
-        'service_id': service.service_id,
-        'network': network.name,
-        'channel': channel.channel,
-        'origin_id': edge.origin_id
-    }
-    _LOGGER.debug('Getting channel from pod', extra=log_data)
-
-    try:
-        resp: HttpResponse = await DataApiClient.call(
-            service.service_id, ASSET_CLASS, DataRequestType.QUERY,
-            member_id=UUID(edge.origin_id), network=network.name,
-            data_filter={'creator': {'eq': channel.channel}},
-        )
-
-        log_data['status_code'] = resp.status_code
-        if resp.status_code != 200:
-            log_data['http_response'] = resp.text[:128]
-            _LOGGER.error('Failed to get channel', extra=log_data)
-            return None
-
-        metrics['svc_channels_channels_fetched'].inc()
-
-        data: dict[str, any] = resp.json()
-        if not data or not isinstance(data, dict) or not data.get('edges'):
-            _LOGGER.info('No data returned for channel', extra=log_data)
-            return None
-
-        edges: list[dict[str, any]] = data.get('edges')
-        if not isinstance(edges, list) or not len(edges):
-            _LOGGER.info(
-                'No edges included in data returned for channel',
-                extra=log_data
-            )
-            return None
-
-        member_edge = next(
-            (item for item in edges
-             if item.get('origin_id_type') == IdType.MEMBER.value),
-            None,
-        )
-        if member_edge is None:
-            return None
-
-        node: dict[str, any] = member_edge.get('node')
-        if not node or not isinstance(node, dict) or 'creator' not in node:
-            _LOGGER.info(
-                'No node data returned for channel', extra=log_data
-            )
-            return None
-
-        new_creator: str = node['creator']
-        if not new_creator:
-            _LOGGER.info(
-                'No creator returned for channel', extra=log_data
-            )
-            return None
-
-        _LOGGER.debug('Preparing data structure for updated channel')
-        return Edge[Channel].model_validate(member_edge)
-    except (ConnectError, HTTPError) as exc:
-        _LOGGER.debug(
-            'Failed to get channel from pod', extra=log_data | {
-                'excepton': str(exc),
-            }
-        )
-        raise RuntimeError('Failed to download channel from the pod')
-    except Exception as exc:
-        _LOGGER.debug(
-            'Got exception', extra=log_data | {'exception': str(exc)}
-        )
-        raise RuntimeError('Failed to download channel from the pod')
-
-
-async def setup_server() -> tuple[Service, ServiceServer]:
+async def setup_server() -> ServiceServer:
     server_config = ServerConfig('svcserver', is_worker=True)
-    server_config.logfile = \
-        server_config.server_config['channel_refresh_worker_logfile']
+    server_config.logfile = '/var/log/byoda/worker-16384-refresh-channels.log'
 
     verbose: bool = \
         not server_config.debug and server_config.loglevel == 'INFO'
@@ -288,10 +183,6 @@ async def setup_server() -> tuple[Service, ServiceServer]:
         debug=server_config.debug, verbose=verbose,
         logfile=server_config.logfile, loglevel=server_config.loglevel
     )
-
-    if server_config.debug:
-        global MAX_WAIT
-        MAX_WAIT = 300
 
     network = Network(
         server_config.server_config, server_config.app_config
@@ -317,52 +208,33 @@ async def setup_server() -> tuple[Service, ServiceServer]:
     storage = FileStorage(server_config.server_config['root_dir'])
     await server.load_network_secrets(storage_driver=storage)
 
-    await server.setup_channel_cache(
-        server_config.server_config['asset_cache'],
-        server_config.server_config['asset_cache_readwrite']
+    _LOGGER.debug('Now loading service secrets')
+    await server.load_secrets(
+        password=server_config.server_config['private_key_password']
+    )
+
+    keys: dict[str, any] = server_config.server_config
+    server.manticore = await ManticoreClient.setup(keys['manticore_url'])
+    server.cache = Redis.from_url(
+        keys['dragonfly_cache_url'], decode_responses=True
     )
 
     return server
 
 
 def setup_exporter_metrics() -> None:
-    metrics: dict[str, Counter | Gauge] = config.metrics
-
-    metric: str = 'svc_channels_no_channels_available'
-    if metric not in metrics:
-        metrics[metric] = Gauge(
-            metric, 'Did not get channel from list of channels'
+    existing: dict[str, Counter | Gauge] = config.metrics or {}
+    if 'svc_channels_channels_refreshed' not in existing:
+        existing['svc_channels_channels_refreshed'] = Counter(
+            'svc_channels_channels_refreshed',
+            'Number of channels fetched from pods'
         )
-
-    metric = 'svc_channels_wait_for_stale_channel'
-    if metric not in metrics:
-        metrics[metric] = Gauge(
-            metric, 'Time before next channel becomes stale'
+    if 'svc_channels_channels_fetched' not in existing:
+        existing['svc_channels_channels_fetched'] = Counter(
+            'svc_channels_channels_fetched',
+            'Number of channels fetched from pods'
         )
-
-    metric = 'svc_channels_channel_refresh_attempts'
-    if metric not in metrics:
-        metrics[metric] = Gauge(
-            metric, 'Number of channel refresh runs'
-        )
-
-    metric = 'svc_channels_channels_fetched'
-    if metric not in metrics:
-        metrics[metric] = Counter(
-            metric, 'Number of channels fetched from pods'
-        )
-
-    metric = 'svc_channels_channels_refreshed'
-    if metric not in metrics:
-        metrics[metric] = Gauge(
-            metric, 'Channels no longer available'
-        )
-
-    metric = 'svc_channels_channel_no_longer_available'
-    if metric not in metrics:
-        metrics[metric] = Gauge(
-            metric, 'Channels no longer available'
-        )
+    config.metrics = existing
 
 
 if __name__ == '__main__':

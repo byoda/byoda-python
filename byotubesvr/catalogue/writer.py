@@ -213,6 +213,11 @@ class CatalogueWriter:
                         ):
                             stats.revived += 1
                         stats.written += 1
+                        if stored is not None and stored.ingested_ts:
+                            # ingested_ts is when the row was first written
+                            row = row.model_copy(
+                                update={'ingested_ts': stored.ingested_ts}
+                            )
                         winners.append(row)
                     else:
                         stats.stale += 1
@@ -418,6 +423,8 @@ class CatalogueWriter:
                     self._now_ms() + REFRESH_INTERVAL_MS
                 )
             else:
+                if stored.ingested_ts:
+                    fields['ingested_ts'] = stored.ingested_ts
                 fields['last_verified_ts'] = stored.last_verified_ts
                 fields['next_refresh_ts'] = stored.next_refresh_ts
                 fields['refresh_failures'] = stored.refresh_failures
@@ -538,6 +545,8 @@ class CatalogueWriter:
                 }
                 if stored is not None:
                     fields['hidden_dedup'] = stored.hidden_dedup
+                    if stored.ingested_ts:
+                        fields['ingested_ts'] = stored.ingested_ts
                 updated: IndexRow = row.model_copy(update=fields)
                 await self._manticore.replace(
                     SourceTable.POD, [updated]

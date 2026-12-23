@@ -122,6 +122,20 @@ class ByotubeWriterScrapeTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(fetched.title, row.title)
             self.assertTrue(fetched.listable())
 
+    async def test_ingested_ts_kept_on_update(self) -> None:
+        await self.writer.upsert_scrape(
+            [make_row(version_ts=100, ingested_ts=1_000)]
+        )
+        await self.writer.upsert_scrape(
+            [make_row(version_ts=200, title='new', ingested_ts=9_000)]
+        )
+        doc_id: int = decode_video_id(LOW_ID_VIDEO)
+        stored: dict[int, IndexRow] = await self.client.get(
+            SourceTable.SCRAPE, [doc_id]
+        )
+        self.assertEqual(stored[doc_id].title, 'new')
+        self.assertEqual(stored[doc_id].ingested_ts, 1_000)
+
     async def test_keyed_locks_released(self) -> None:
         video_ids: list[str] = [encode_video_id(100 + i) for i in range(10)]
         tasks = [
