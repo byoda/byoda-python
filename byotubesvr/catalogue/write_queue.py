@@ -18,8 +18,12 @@ from uuid import UUID
 from pydantic import BaseModel
 from pydantic import ValidationError
 
+from anyio import sleep
+
 from redis.asyncio import Redis
+from redis.exceptions import ConnectionError as RedisConnectionError
 from redis.exceptions import ResponseError
+from redis.exceptions import TimeoutError as RedisTimeoutError
 
 from .row import IndexRow
 from .writer import CatalogueWriter
@@ -32,6 +36,10 @@ REFRESH_BACKOFF_MS: int = 3_600_000
 
 # How long XREADGROUP blocks before the loop checks for reclaimable entries
 READ_BLOCK_MS: int = 500
+
+# How long consume() waits before reading again after dragonfly-store did
+# not answer in time or dropped the connection
+READ_RETRY_SECONDS: float = 1.0
 READ_COUNT: int = 100
 CLAIM_COUNT: int = 100
 
@@ -126,15 +134,27 @@ class WriteQueue:
         reclaim_idle_ms: int = 60_000,
     ) -> None:
         while True:
-            await self._reclaim(consumer, reclaim_idle_ms, handler)
+            try:
+                await self._reclaim(consumer, reclaim_idle_ms, handler)
 
-            messages: list[Any] | None = await self._client.xreadgroup(
-                self._group,
-                consumer,
-                {self._stream: '>'},
-                count=READ_COUNT,
-                block=READ_BLOCK_MS,
-            )
+                messages: list[Any] | None = (
+                    await self._client.xreadgroup(
+                        self._group,
+                        consumer,
+                        {self._stream: '>'},
+                        count=READ_COUNT,
+                        block=READ_BLOCK_MS,
+                    )
+                )
+            except (RedisTimeoutError, RedisConnectionError) as exc:
+                # Unacked entries stay pending and are read again
+                _LOGGER.warning(
+                    'Reading the index-writes stream failed, retrying',
+                    extra={'exception': str(exc)},
+                )
+                await sleep(READ_RETRY_SECONDS)
+                continue
+
             if not messages:
                 continue
 

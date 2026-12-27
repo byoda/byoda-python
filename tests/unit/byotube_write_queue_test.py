@@ -13,10 +13,12 @@ import unittest
 from typing import Any
 from unittest.mock import AsyncMock
 from unittest.mock import Mock
+from unittest.mock import patch
 from uuid import UUID
 from uuid import uuid4
 
 from redis.asyncio import Redis
+from redis.exceptions import TimeoutError as RedisTimeoutError
 
 from byotubesvr.catalogue.identity import ORIGIN_SCRAPE_EXCHANGE
 from byotubesvr.catalogue.identity import decode_video_id
@@ -359,6 +361,41 @@ class ByotubeWriteQueueTest(unittest.IsolatedAsyncioTestCase):
             return pending['pending'] == 0
 
         await wait_until(acked)
+
+    async def test_read_timeouts_keep_consuming(self) -> None:
+        await self._setup_queue()
+        real_xreadgroup = self.queue._client.xreadgroup
+        calls: list[int] = []
+
+        async def flaky_xreadgroup(*args: Any, **kwargs: Any) -> Any:
+            calls.append(1)
+            if len(calls) <= 2:
+                raise RedisTimeoutError(
+                    'Timeout reading from dragonfly-store:6379'
+                )
+            return await real_xreadgroup(*args, **kwargs)
+
+        self.queue._client.xreadgroup = flaky_xreadgroup
+        received: list[WriteRequest] = []
+        handled = asyncio.Event()
+
+        async def handler(request: WriteRequest) -> None:
+            received.append(request)
+            handled.set()
+
+        with patch(
+            'byotubesvr.catalogue.write_queue.READ_RETRY_SECONDS', 0.01
+        ):
+            self.tasks.append(asyncio.create_task(
+                self.queue.consume(handler, 'test-consumer')
+            ))
+            await self.queue.put(WriteRequest(
+                op=WriteOp.SCRAPE_LAZY_DELETE, video_id=VIDEO_ID
+            ))
+            await asyncio.wait_for(handled.wait(), timeout=2.0)
+
+        self.assertGreaterEqual(len(calls), 3)
+        self.assertEqual(received[0].video_id, VIDEO_ID)
 
     @staticmethod
     async def _nonempty(fetcher) -> bool:
