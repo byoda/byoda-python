@@ -362,20 +362,28 @@ class ByotubeWriteQueueTest(unittest.IsolatedAsyncioTestCase):
 
         await wait_until(acked)
 
-    async def test_read_timeouts_keep_consuming(self) -> None:
+    async def test_read_timeouts_back_off(self) -> None:
         await self._setup_queue()
         real_xreadgroup = self.queue._client.xreadgroup
         calls: list[int] = []
+        # Reads 1-7 time out, read 8 succeeds, reads 9 and 10 time out
+        failing_calls: set[int] = {1, 2, 3, 4, 5, 6, 7, 9, 10}
 
         async def flaky_xreadgroup(*args: Any, **kwargs: Any) -> Any:
             calls.append(1)
-            if len(calls) <= 2:
+            if len(calls) in failing_calls:
                 raise RedisTimeoutError(
                     'Timeout reading from dragonfly-store:6379'
                 )
             return await real_xreadgroup(*args, **kwargs)
 
         self.queue._client.xreadgroup = flaky_xreadgroup
+        waits: list[float] = []
+
+        async def fake_sleep(seconds: float) -> None:
+            waits.append(seconds)
+            await asyncio.sleep(0)
+
         received: list[WriteRequest] = []
         handled = asyncio.Event()
 
@@ -383,18 +391,21 @@ class ByotubeWriteQueueTest(unittest.IsolatedAsyncioTestCase):
             received.append(request)
             handled.set()
 
-        with patch(
-            'byotubesvr.catalogue.write_queue.READ_RETRY_SECONDS', 0.01
-        ):
+        await self.queue.put(WriteRequest(
+            op=WriteOp.SCRAPE_LAZY_DELETE, video_id=VIDEO_ID
+        ))
+        with patch('byotubesvr.catalogue.write_queue.sleep', fake_sleep):
             self.tasks.append(asyncio.create_task(
                 self.queue.consume(handler, 'test-consumer')
             ))
-            await self.queue.put(WriteRequest(
-                op=WriteOp.SCRAPE_LAZY_DELETE, video_id=VIDEO_ID
-            ))
             await asyncio.wait_for(handled.wait(), timeout=2.0)
 
-        self.assertGreaterEqual(len(calls), 3)
+            async def all_failures_seen() -> bool:
+                return len(waits) >= 9
+
+            await wait_until(all_failures_seen, timeout=5.0)
+
+        self.assertEqual(waits, [1, 2, 4, 8, 16, 30, 30, 1, 2])
         self.assertEqual(received[0].video_id, VIDEO_ID)
 
     @staticmethod

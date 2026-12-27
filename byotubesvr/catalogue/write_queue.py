@@ -38,8 +38,11 @@ REFRESH_BACKOFF_MS: int = 3_600_000
 READ_BLOCK_MS: int = 500
 
 # How long consume() waits before reading again after dragonfly-store did
-# not answer in time or dropped the connection
+# not answer in time or dropped the connection. The wait doubles with each
+# failure in a row up to READ_RETRY_MAX_SECONDS, and resets after a read
+# succeeds.
 READ_RETRY_SECONDS: float = 1.0
+READ_RETRY_MAX_SECONDS: float = 30.0
 READ_COUNT: int = 100
 CLAIM_COUNT: int = 100
 
@@ -133,6 +136,7 @@ class WriteQueue:
         consumer: str,
         reclaim_idle_ms: int = 60_000,
     ) -> None:
+        retry_seconds: float = READ_RETRY_SECONDS
         while True:
             try:
                 await self._reclaim(consumer, reclaim_idle_ms, handler)
@@ -150,10 +154,18 @@ class WriteQueue:
                 # Unacked entries stay pending and are read again
                 _LOGGER.warning(
                     'Reading the index-writes stream failed, retrying',
-                    extra={'exception': str(exc)},
+                    extra={
+                        'exception': str(exc),
+                        'retry_seconds': retry_seconds,
+                    },
                 )
-                await sleep(READ_RETRY_SECONDS)
+                await sleep(retry_seconds)
+                retry_seconds = min(
+                    retry_seconds * 2, READ_RETRY_MAX_SECONDS
+                )
                 continue
+
+            retry_seconds = READ_RETRY_SECONDS
 
             if not messages:
                 continue
