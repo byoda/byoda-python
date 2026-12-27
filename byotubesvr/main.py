@@ -17,8 +17,6 @@ from yaml import safe_load as yaml_safe_loader
 
 from fastapi import FastAPI
 
-from fastapi_limiter import FastAPILimiter
-
 import redis.asyncio as redis
 
 from cryptography import x509
@@ -44,6 +42,8 @@ from byoda.util.logger import Logger as ByodaLogger
 from byoda import config
 
 from .database.sql import SqlStorage
+
+from .ratelimit import setup_rate_limits
 
 from .catalogue.setup import setup_catalogue
 from .catalogue.setup import teardown_catalogue
@@ -116,9 +116,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator:
     redis_connection: redis.Redis = redis.from_url(
         cache_url, encoding='utf-8'
     )
-    await FastAPILimiter.init(
-        redis=redis_connection, prefix='ratelimits'
-    )
+    await setup_rate_limits(redis_connection)
 
     secret: dict[str, str] = svc_config['svcserver']['jwt_asym_secrets'][0]
     with open(secret['cert_file'], 'rb') as file_desc:
