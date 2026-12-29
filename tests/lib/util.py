@@ -51,6 +51,26 @@ def get_member_tls_headers(member_id: UUID, network: str | Network,
     return member_headers
 
 
+async def call_data_api_raw(
+    service_id: int, class_name: str,
+    action: DataRequestType = DataRequestType.QUERY,
+    first: int | None = None, after: str | None = None, depth: int = 0,
+    fields: set[str] | None = None, data_filter: DataFilterType | None = None,
+    data: dict[str, object] | None = None, auth_header: str = None,
+    app: FastAPI = None, internal: bool = True, member: Member | None = None,
+    remote_member_id: UUID | None = None, *, raise_for_error: bool = False,
+) -> HttpResponse:
+    """Call the Data API and return its HTTP response."""
+    return await DataApiClient.call(
+        service_id=service_id, class_name=class_name, action=action,
+        first=first, after=after, depth=depth, fields=fields,
+        data_filter=data_filter, data=data,
+        member_id=member.member_id if member else None,
+        remote_member_id=remote_member_id, headers=auth_header,
+        app=app, internal=internal, raise_for_error=raise_for_error,
+    )
+
+
 async def call_data_api(service_id: int, class_name: str,
                         action: DataRequestType = DataRequestType.QUERY,
                         first: int | None = None, after: str | None = None,
@@ -81,16 +101,10 @@ async def call_data_api(service_id: int, class_name: str,
     :raises:
     '''
 
-    member_id: UUID | None = None
-    if member:
-        member_id = member.member_id
-
-    resp: HttpResponse = await DataApiClient.call(
-        service_id=service_id, class_name=class_name, action=action,
-        first=first, after=after, depth=depth, fields=fields,
-        data_filter=data_filter, data=data, member_id=member_id,
-        remote_member_id=remote_member_id,
-        headers=auth_header, app=app, internal=internal
+    resp = await call_data_api_raw(
+        service_id, class_name, action, first, after, depth, fields,
+        data_filter, data, auth_header, app, internal, member,
+        remote_member_id, raise_for_error=True,
     )
 
     if test and expect_success:

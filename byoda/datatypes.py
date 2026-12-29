@@ -425,6 +425,7 @@ class DataRequestType(Enum):
     QUERY               = 'query'
     MUTATE              = 'mutate'      # mutate an object
     APPEND              = 'append'
+    UPSERT              = 'upsert'
     UPDATE              = 'update'      # mutate an object in an array
     DELETE              = 'delete'
     COUNTER             = 'counter'

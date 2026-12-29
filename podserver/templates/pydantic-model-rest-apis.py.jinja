@@ -24,19 +24,23 @@ from fastapi import HTTPException
 from fastapi import WebSocket
 from fastapi import WebSocketException
 from fastapi import status as WebSocketStatus
+from fastapi.responses import JSONResponse
 
 from starlette.websockets import WebSocketDisconnect
 from websockets.exceptions import ConnectionClosedError
 
+from byoda.datamodel.data_proxy import DataProxy
 from byoda.datamodel.memberdata import MemberData
+from byoda.datamodel.table import UpsertDenied
 
-from byoda.datatypes import DataOperationType
+from byoda.datatypes import DataOperationType, DataRequestType
 
 # Note we define our own BaseModel class so we can set global
 # configuration options
 from byoda.models.data_api_models import QueryModel
 from byoda.models.data_api_models import MutateModel        # noqa: F401
 from byoda.models.data_api_models import AppendModel
+from byoda.models.data_api_models import UpsertModel, UpsertResponse
 from byoda.models.data_api_models import UpdateModel
 from byoda.models.data_api_models import DeleteModel
 from byoda.models.data_api_models import CounterModel
@@ -45,7 +49,7 @@ from byoda.models.data_api_models import PageInfoResponse
 from byoda.models.data_api_models import EdgeResponse
 from byoda.models.data_api_models import QueryResponseModel
 
-from byoda.exceptions import ByodaValueError
+from byoda.exceptions import ByodaDuplicateKeyError, ByodaValueError
 
 from podserver.dependencies.pod_api_request_auth import AuthDep
 from podserver.dependencies.pod_api_request_auth import AuthWsDep
@@ -58,6 +62,7 @@ from byoda import config
 from podserver.codegen.pydantic_service_{{ data_class.service_id}}_{{ data_class.version }} import (
     {{ data_class.referenced_class.name }} as object_class,
     {{ data_class.referenced_class.name }}_update_input as update_input,
+    {{ data_class.referenced_class.name }}_upsert_input as upsert_input,
 )
 {% else %}
 from podserver.codegen.pydantic_service_{{ data_class.service_id}}_{{ data_class.version }} import (
@@ -225,7 +230,7 @@ async def {{ data_class.name }}_append_{{ data_class.service_id }}_{{ data_class
     log_data['auth_result'] = result
     if not result:
         _LOGGER.debug('Authentication failed', extra=log_data)
-        raise HTTPException(status_code=400, detail='Authentication failed')
+        raise HTTPException(status_code=403, detail='Authentication failed')
 
     _LOGGER.debug('Received authenticated append request', extra=log_data)
 
@@ -239,10 +244,71 @@ async def {{ data_class.name }}_append_{{ data_class.service_id }}_{{ data_class
             append.origin_class_name,
             log_data=log_data
         )
+    except ByodaDuplicateKeyError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     except ByodaValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
 
     return object_count
+
+
+@router.post('/upsert', response_model=UpsertResponse)
+async def {{ data_class.name }}_upsert_{{ data_class.service_id }}_{{ data_class.version }}(
+        request: Request, auth: AuthDep, upsert: UpsertModel[upsert_input]
+        ) -> UpsertResponse | JSONResponse:
+    service_id = {{ data_class.service_id }}
+    class_name = '{{ data_class.name }}'
+    member = await config.server.account.get_membership(service_id)
+    data_class = member.schema.data_classes[class_name]
+    if not data_class.key_fields:
+        raise HTTPException(
+            status_code=400, detail='upsert requires a primary key',
+        )
+
+    proxy = (
+        upsert.remote_member_id is not None
+        and upsert.remote_member_id != member.member_id
+    )
+    depth = 1 if proxy else 0
+    allow_insert = await auth.review_data_request(
+        service_id, class_name, DataOperationType.APPEND, depth,
+    )
+    allow_update = await auth.authorize_data_request(
+        DataOperationType.UPDATE, class_name, service_id, depth,
+    )
+    if not (allow_insert or allow_update):
+        raise HTTPException(
+            status_code=403, detail='Upsert requires append or update permission',
+        )
+
+    host = request.headers.get('x-forwarded-for', request.client.host)
+    log_data = {
+        'action': 'upsert',
+        'data_class': class_name,
+        'service_id': service_id,
+        'remote_addr': host,
+        'query_id': upsert.query_id,
+        'remote_member_id': upsert.remote_member_id,
+        'auth_id': auth.id,
+        'auth_id_type': auth.id_type,
+    }
+    try:
+        if proxy:
+            status, body = await DataProxy(member).proxy_write(
+                DataRequestType.UPSERT, class_name, upsert,
+            )
+            return JSONResponse(status_code=status, content=body)
+
+        return await MemberData.upsert(
+            member, data_class, upsert.data.model_dump(exclude_none=True),
+            upsert.query_id, host, auth, allow_insert, allow_update, log_data,
+        )
+    except UpsertDenied as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except ByodaDuplicateKeyError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except (ByodaValueError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 @router.post('/update')
@@ -270,7 +336,7 @@ async def {{ data_class.name }}_update_{{ data_class.service_id }}_{{ data_class
     log_data['auth_result'] = result
     if not result:
         _LOGGER.debug('Authentication status', extra=log_data)
-        raise HTTPException(status_code=400, detail='Authentication failed')
+        raise HTTPException(status_code=403, detail='Authentication failed')
 
     try:
         object_count: int = await MemberData.update(
@@ -308,7 +374,7 @@ async def {{ data_class.name }}_delete_{{ data_class.service_id }}_{{ data_class
     log_data['result'] = result
     if not result:
         _LOGGER.debug('Authentication status', extra=log_data)
-        raise HTTPException(status_code=400, detail='Authentication failed')
+        raise HTTPException(status_code=403, detail='Authentication failed')
 
     host: str = request.client.host
     try:

@@ -311,6 +311,18 @@ class AppendModel(BaseModel, Generic[TypeX]):
     )
 
 
+class UpsertModel(BaseModel, Generic[TypeX]):
+    data: TypeX
+    query_id: UUID | None = None
+    depth: int = 0
+    remote_member_id: UUID | None = None
+
+
+class UpsertResponse(BaseModel):
+    count: int
+    created: bool
+
+
 class ProxyAppendModel(BaseModel, Generic[TypeX]):
     data: TypeX
     data_class: str

@@ -17,3 +17,14 @@ class {{ data_class.name }}_update_input(BaseModel):
 {% for field in data_class.fields.values() if not field.is_primary_key %}
     {{ field.name }}: {{ field.python_type }} | None = Field(default=None, description="{{ field.description }}")
 {% endfor %}
+
+
+class {{ data_class.name }}_upsert_input(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+{% for field in data_class.fields.values() %}
+{%     if field.is_primary_key %}
+    {{ field.name }}: {{ field.python_type }} = Field(description="{{ field.description }}")
+{%     else %}
+    {{ field.name }}: {{ field.python_type }} | None = Field(default=None, description="{{ field.description }}")
+{%     endif %}
+{% endfor %}

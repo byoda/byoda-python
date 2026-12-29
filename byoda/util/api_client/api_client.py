@@ -32,6 +32,7 @@ from ssl import create_default_context
 from httpx2 import Client as SyncHttpClient
 from httpx2 import AsyncClient as AsyncHttpClient
 from httpx2 import Response as HttpResponse
+from httpx2 import ASGITransport
 from httpx2 import RequestError
 from httpx2 import TransportError
 
@@ -245,10 +246,7 @@ class ApiClient:
                 raise ValueError(
                     'Can not use FastAPI app for HTTP calls in non-debug mode'
                 )
-            self.session = AsyncHttpClient(
-                app=app,
-                verify=create_ssl_context(self.ca_filepath, self.cert)
-            )
+            self.session = AsyncHttpClient(transport=ASGITransport(app=app))
             return
 
         if self.pool in config.client_pools:

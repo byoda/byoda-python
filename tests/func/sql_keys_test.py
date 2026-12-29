@@ -217,7 +217,7 @@ class SqlKeysTests:
                 self.assertEqual(response.status_code, 200, response.text)
                 self.assertEqual(response.json(), 1)
                 response = await self.post_append(client, 'test_votes')
-                self.assertEqual(response.status_code, 400, response.text)
+                self.assertEqual(response.status_code, 403, response.text)
                 self.assertEqual(
                     response.json()['detail'], 'Authentication failed'
                 )

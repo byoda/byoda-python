@@ -54,6 +54,7 @@ from byoda.datamodel.selector import Selector, SelectorKind
 from byoda.datamodel.table import Table
 from byoda.datamodel.table import ResultData
 from byoda.datamodel.table import QueryResult
+from byoda.datamodel.table import RowChange
 
 from byoda.datamodel.data_proxy import DataProxy
 
@@ -73,6 +74,7 @@ from byoda.datatypes import MARKER_DATA_LOGS
 
 from byoda.models.data_api_models import QueryModel
 from byoda.models.data_api_models import AppendModel
+from byoda.models.data_api_models import UpsertResponse
 
 from byoda.datacache.counter_cache import CounterCache
 
@@ -1159,6 +1161,41 @@ class MemberData(dict):
                 DataFilterSet(data_filter, data_class=data_class)
             )
         return selector, origin_scope
+
+    @staticmethod
+    @TRACER.start_as_current_span('MemberData.upsert')
+    async def upsert(member: Member, data_class: SchemaDataArray,
+                     data: dict[str, object], query_id: UUID | None,
+                     remote_addr: str, auth: RequestAuth,
+                     allow_insert: bool, allow_update: bool,
+                     log_data: dict[str, object]) -> UpsertResponse:
+        """Upsert one row using the authenticated caller as its origin."""
+        await member.data.add_log_entry(
+            remote_addr, auth, DataRequestType.UPSERT, 'REST Data',
+            data_class.name, query_id=query_id,
+        )
+        change = await MemberData.upsert_data(
+            config.server, member, data_class, data, Origin.from_auth(auth),
+            allow_insert, allow_update, log_data,
+        )
+        return UpsertResponse(count=1, created=change.created)
+
+    @staticmethod
+    async def upsert_data(server: PodServer, member: Member,
+                          data_class: SchemaDataArray, data: dict[str, object],
+                          origin: Origin, allow_insert: bool,
+                          allow_update: bool,
+                          log_data: dict[str, object]) -> RowChange:
+        """Insert or patch one local row in the class's store."""
+        _LOGGER.debug('Upserting data', extra=log_data)
+        store = (
+            server.cache_store if data_class.cache_only else server.data_store
+        )
+        return await store.upsert(
+            member.member_id, data_class, data, origin, origin_class_name=None,
+            allow_insert=allow_insert, allow_update=allow_update,
+            required_fields=set(data_class.referenced_class.required_fields),
+        )
 
     @staticmethod
     @TRACER.start_as_current_span('MemberData.update')
