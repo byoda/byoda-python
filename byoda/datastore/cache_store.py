@@ -33,7 +33,8 @@ from byoda.datamodel.datafilter import DataFilterSet
 from byoda.datamodel.sqltable import SqlTable
 
 from byoda.datamodel.table import Table
-from byoda.datamodel.table import QueryResult
+from byoda.datamodel.origin import Origin
+from byoda.datamodel.table import QueryResult, RowChange
 
 from byoda.datamodel.table import META_ID_COLUMN
 from byoda.datamodel.table import META_ID_TYPE_COLUMN
@@ -249,6 +250,28 @@ class CacheStore:
         )
 
         return result
+
+    @TRACER.start_as_current_span('CacheStore.append_row')
+    async def append_row(self, member_id: UUID, data_class: SchemaDataArray,
+                         data: dict[str, object], cursor: str | None,
+                         origin_id: UUID | int | str | None,
+                         origin_id_type: IdType | None,
+                         origin_class_name: str | None,
+                         ) -> RowChange:
+        return await self.backend.append_row(
+            member_id, data_class.name, data, cursor, origin_id,
+            origin_id_type, origin_class_name,
+        )
+
+    @TRACER.start_as_current_span('CacheStore.upsert')
+    async def upsert(self, member_id: UUID, data_class: SchemaDataArray,
+                     data: dict, origin: Origin, origin_class_name: str | None,
+                     allow_insert: bool, allow_update: bool,
+                     required_fields: set[str]) -> RowChange:
+        return await self.backend.upsert(
+            member_id, data_class.name, data, origin, origin_class_name,
+            allow_insert, allow_update, required_fields,
+        )
 
     @TRACER.start_as_current_span('CacheStore.delete')
     async def delete(self, member_id: UUID, class_name: str,

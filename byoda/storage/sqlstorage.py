@@ -19,8 +19,9 @@ from logging import getLogger
 
 from byoda.datamodel.sqltable import SqlTable
 from byoda.datamodel.datafilter import DataFilterSet
+from byoda.datamodel.origin import Origin
 from byoda.datamodel.table import Table
-from byoda.datamodel.table import QueryResult
+from byoda.datamodel.table import QueryResult, RowChange
 from byoda.datamodel.dataclass import SchemaDataArray
 from byoda.datamodel.dataclass import SchemaDataObject
 
@@ -352,23 +353,20 @@ class Sql(ABC):
                      data: dict[str, object], cursor: str,
                      origin_id: UUID, origin_id_type: IdType,
                      origin_class_name: str | None) -> int:
-        '''
-        Execute the append on the SqlTable for the member_id and key
+        """Append a row and return the affected row count."""
+        await self.append_row(
+            member_id, class_name, data, cursor, origin_id, origin_id_type,
+            origin_class_name,
+        )
+        return 1
 
-        :param member_id: member_id for the member DB to execute the command on
-        :param class_name: the name of the data_class that we need to append to
-        :param data: k/v pairs for data to be stored in the table
-        :param cursor: pagination cursor calculated for the data
-        :returns: the number of rows added to the table
-        '''
-
-        if member_id not in self.member_sql_tables:
-            raise ValueError(f'No tables found for member {member_id}')
-
-        if class_name not in self.member_sql_tables[member_id]:
-            raise ValueError(f'No table available for {class_name}')
-
-        sql_table: SqlTable = self.member_sql_tables[member_id][class_name]
+    async def append_row(self, member_id: UUID, class_name: str,
+                         data: dict[str, object], cursor: str | None,
+                         origin_id: UUID | int | str | None,
+                         origin_id_type: IdType | None,
+                         origin_class_name: str | None) -> RowChange:
+        """Append a row and return its stored data and metadata."""
+        sql_table = self.get_table(member_id, class_name)
 
         if cursor is None:
             cursor = Table.get_cursor_hash(
@@ -377,6 +375,16 @@ class Sql(ABC):
 
         return await sql_table.append(
             data, cursor, origin_id, origin_id_type, origin_class_name
+        )
+
+    async def upsert(self, member_id: UUID, class_name: str, data: dict,
+                     origin: Origin, origin_class_name: str | None,
+                     allow_insert: bool, allow_update: bool,
+                     required_fields: set[str]) -> RowChange:
+        sql_table = self.get_table(member_id, class_name)
+        return await sql_table.upsert(
+            data, origin, origin_class_name, allow_insert, allow_update,
+            required_fields,
         )
 
     async def delete(self, member_id: UUID, class_name: str,

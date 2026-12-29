@@ -15,8 +15,17 @@ from logging import Logger
 from logging import getLogger
 from datetime import datetime
 from collections import namedtuple
+from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 from byoda.datamodel.datafilter import DataFilterSet
+from byoda.datamodel.origin import Origin
+from byoda.datatypes import DataOperationType
+from byoda.exceptions import ByodaException, ByodaValueError
+
+if TYPE_CHECKING:
+    from byoda.datamodel.sqltable import ArraySqlTable
+
 _LOGGER: Logger = getLogger(__name__)
 
 # These are columns we add to all tables to track
@@ -62,6 +71,57 @@ ResultData = dict[str, object]
 
 QueryResult = namedtuple('QueryResult', ['data', 'metadata'])
 QueryResults = list[QueryResult]
+
+
+@dataclass
+class RowMeta:
+    origin: Origin | None
+    cursor: str
+    origin_class_name: str | None
+
+
+@dataclass
+class RowChange:
+    rowid: int
+    old: dict | None
+    new: dict | None
+    old_meta: RowMeta | None
+    new_meta: RowMeta | None
+
+    @property
+    def created(self) -> bool:
+        return self.old is None and self.new is not None
+
+
+def row_to_change_side(
+    table: 'ArraySqlTable', row: dict,
+) -> tuple[dict, RowMeta]:
+    """Split stored data from metadata and restore schema field names."""
+    data = {
+        table.get_field_name(column): value
+        for column, value in row.items()
+        if column != 'rowid'
+        and column not in META_COLUMNS and column not in CACHE_COLUMNS
+    }
+    id_type = row.get(META_ID_TYPE_COLUMN)
+    origin_id = row.get(META_ID_COLUMN)
+    origin = (
+        Origin.from_columns(id_type, origin_id)
+        if id_type is not None and origin_id is not None else None
+    )
+    return data, RowMeta(
+        origin, row[META_CURSOR_COLUMN], row.get(CACHE_ORIGIN_CLASS_COLUMN),
+    )
+
+
+class UpsertDenied(ByodaException):
+    def __init__(self, action: DataOperationType) -> None:
+        self.action: DataOperationType = action
+        super().__init__(f'Upsert requires {action.value} permission')
+
+
+class UpsertIncomplete(ByodaValueError):
+    """An upsert insert is missing required fields."""
 
 
 class Table:

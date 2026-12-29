@@ -21,7 +21,9 @@ from logging import getLogger
 
 import orjson
 
-from byoda.datamodel.table import QueryResult
+from byoda.datamodel.table import QueryResult, RowChange, Table
+from byoda.datamodel.table import UpsertDenied, UpsertIncomplete
+from byoda.datamodel.table import row_to_change_side
 
 from byoda.datamodel.table import META_COLUMNS
 from byoda.datamodel.table import META_CURSOR_COLUMN
@@ -34,18 +36,17 @@ from byoda.datamodel.table import CACHE_ORIGIN_CLASS_COLUMN
 from byoda.datatypes import IdType
 from byoda.datatypes import DataType
 from byoda.datatypes import CounterFilter
+from byoda.datatypes import DataOperationType
 
 from byoda.datamodel.dataclass import SchemaDataItem
 from byoda.datamodel.dataclass import SchemaDataScalar
 from byoda.datamodel.dataclass import SchemaDataArray
 
 from byoda.datamodel.datafilter import DataFilterSet
-from byoda.datamodel.origin import canonical_id
+from byoda.datamodel.origin import Origin, canonical_id
 from byoda.datamodel.origin import canonicalise_key_values
 
-from byoda.exceptions import ByodaRuntimeError
-
-from .table import Table
+from byoda.exceptions import ByodaRuntimeError, ByodaValueError
 
 _LOGGER: Logger = getLogger(__name__)
 
@@ -1055,41 +1056,157 @@ class ArraySqlTable(SqlTable):
     async def append(self, data: dict[str, object], cursor: str,
                      origin_id: UUID | int | str | None,
                      origin_id_type: IdType | None,
-                     origin_class_name: str) -> int:
-        '''
-        Append a row to the table
+                     origin_class_name: str | None) -> RowChange:
+        """Append a row and return its stored data and metadata."""
 
-        :param data: k/v pairs for data to be stored in the table
-        :param cursor: pagination cursor calculated for the data
-        :returns: the number of rows added to the table
-        '''
-
-        data = canonicalise_key_values(self.data_class, data)
+        data = self._canonicalise_write_data(data)
+        if self.data_class.origin_key and (
+            origin_id is None or origin_id_type is None
+        ):
+            raise ByodaValueError(
+                f'An origin is required for {self.class_name}'
+            )
         if origin_id is not None and origin_id_type is not None:
             origin_id = canonical_id(origin_id)
 
-        stmt: str = f'INSERT INTO {self.storage_table_name} '
-        values: dict[str, object] = {}
-
-        values_stmt: str
-        values_data: dict[str, object]
-        values_stmt, values_data = self.sql_insert_values_clause(
+        values_stmt, values = self.sql_insert_values_clause(
             data=data, cursor=cursor,
             origin_id=origin_id, origin_id_type=origin_id_type,
             origin_class_name=origin_class_name,
         )
-
-        stmt += values_stmt
-        values |= values_data
-
-        result = await self.sql_store.execute(
-            stmt, member_id=self.member_id, data=values,
-            autocommit=True
+        stmt = (
+            f'INSERT INTO {self.storage_table_name} {values_stmt}'
+            'RETURNING rowid, *'
         )
+        async with self.sql_store.transaction(self.member_id) as txn:
+            row = await txn.execute(stmt, values, fetchall=False)
+            new, new_meta = row_to_change_side(self, row)
+            return RowChange(row['rowid'], None, new, None, new_meta)
 
-        result: int = self.sql_store.get_row_count(result)
+    def _canonicalise_write_data(self, data: dict) -> dict:
+        for field in self.data_class.key_fields:
+            if data.get(field) is None:
+                raise ByodaValueError(f'Key field {field} is required')
+        return canonicalise_key_values(self.data_class, data)
 
-        return result
+    async def upsert(self, data: dict, origin: Origin,
+                     origin_class_name: str | None, allow_insert: bool,
+                     allow_update: bool, required_fields: set[str]
+                     ) -> RowChange:
+        """Insert a complete row or patch the row matching its full key."""
+        if not self.key_columns:
+            raise ByodaValueError(
+                f'Upsert requires a key on {self.class_name}'
+            )
+
+        data = self._canonicalise_write_data({
+            name: value for name, value in data.items() if value is not None
+        })
+        origin = Origin.from_columns(origin.id_type.value, origin.id)
+        placeholder = self.sql_store.get_named_placeholder
+        key_values = {
+            self.columns[name].storage_name:
+                self.convert_to_storage_type(self.columns[name], data[name])
+            for name in self.data_class.key_fields
+        }
+        if self.data_class.origin_key:
+            key_values[META_ID_TYPE_COLUMN] = origin.id_type.value
+            key_values[META_ID_COLUMN] = origin.id
+
+        key_filter = ' AND '.join(
+            f'{column} = {placeholder(column)}' for column in self.key_columns
+        )
+        select = (
+            f'SELECT rowid, * FROM {self.storage_table_name} '
+            f'WHERE {key_filter}'
+        )
+        # PostgreSQL provides explicit row IDs and row locks. SQLite takes
+        # the write lock at BEGIN IMMEDIATE.
+        if not self.sql_store.has_rowid():
+            select += ' FOR UPDATE'
+
+        missing_fields = set(required_fields) - data.keys()
+        try_insert = allow_insert and not missing_fields
+        if try_insert:
+            # Hash the same value representations that SELECT will return.
+            stored_data = {
+                name: self.convert_to_storage_type(
+                    self.columns[name], data[name]
+                )
+                for name in self.required_fields if name in data
+            }
+            cursor = Table.get_cursor_hash(
+                stored_data, origin.id, self.required_fields
+            )
+            insert_clause, insert_values = self.sql_insert_values_clause(
+                data, cursor, origin.id, origin.id_type, origin_class_name,
+            )
+            conflict_columns = ', '.join(self.key_columns)
+            insert = (
+                f'INSERT INTO {self.storage_table_name} {insert_clause}'
+                f'ON CONFLICT ({conflict_columns}) DO NOTHING '
+                'RETURNING rowid, *'
+            )
+
+        async with self.sql_store.transaction(self.member_id) as txn:
+            # A conflicting row can disappear before SELECT locks it.
+            for _ in range(4):  # Initial attempt and up to three retries.
+                if try_insert:
+                    row = await txn.execute(
+                        insert, insert_values, fetchall=False
+                    )
+                    if row is not None:
+                        new, new_meta = row_to_change_side(self, row)
+                        return RowChange(
+                            row['rowid'], None, new, None, new_meta
+                        )
+
+                row = await txn.execute(select, key_values, fetchall=False)
+                if row is not None:
+                    break
+                if not allow_insert:
+                    raise UpsertDenied(DataOperationType.APPEND)
+                if not try_insert:
+                    missing = ', '.join(sorted(missing_fields))
+                    raise UpsertIncomplete(
+                        f'Missing required fields: {missing}'
+                    )
+            else:
+                raise ByodaRuntimeError(
+                    f'Repeatedly lost the conflicting row in {self.class_name}'
+                )
+
+            if not allow_update:
+                raise UpsertDenied(DataOperationType.UPDATE)
+
+            old, old_meta = row_to_change_side(self, row)
+            merged = old.copy()
+            values = {}
+            for name, column in self.columns.items():
+                if name in data and column.storage_name not in key_values:
+                    value = self.convert_to_storage_type(column, data[name])
+                    values[column.storage_name] = value
+                    merged[name] = value
+
+            values[META_CURSOR_COLUMN] = Table.get_cursor_hash(
+                merged, old_meta.origin.id if old_meta.origin else None,
+                self.required_fields,
+            )
+            if self.cache_only:
+                values[CACHE_EXPIRE_COLUMN] = (
+                    datetime.now(tz=UTC).timestamp() + self.expires_after
+                )
+            assignments = ', '.join(
+                f'{column} = {placeholder(column)}' for column in values
+            )
+            values['rowid'] = row['rowid']
+            update = (
+                f'UPDATE {self.storage_table_name} SET {assignments} '
+                f'WHERE rowid = {placeholder("rowid")} RETURNING rowid, *'
+            )
+            updated = await txn.execute(update, values, fetchall=False)
+            new, new_meta = row_to_change_side(self, updated)
+            return RowChange(updated['rowid'], old, new, old_meta, new_meta)
 
     async def mutate(self, data: dict, cursor: str, origin_id: UUID,
                      origin_id_type: IdType, origin_class_name: str,
