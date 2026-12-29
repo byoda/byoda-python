@@ -1025,8 +1025,9 @@ class MemberData(dict):
 
     @staticmethod
     async def append_data(server: PodServer, member: Member, class_name: str,
-                          data: dict[str, object], origin_id: UUID,
-                          origin_id_type: IdType, origin_class_name: str,
+                          data: dict[str, object], origin_id: UUID | int | None,
+                          origin_id_type: IdType | None,
+                          origin_class_name: str | None,
                           log_data: dict[str, any] = {}
                           ) -> int:
         '''
@@ -1051,6 +1052,15 @@ class MemberData(dict):
         schema: Schema = member.schema
         member_id: UUID = member.member_id
         data_class: SchemaDataArray = schema.data_classes[class_name]
+
+        for field in data_class.key_fields:
+            if data.get(field) is None:
+                raise ByodaValueError(f'Key field {field} is required')
+
+        if data_class.origin_key and (
+            origin_id is None or origin_id_type is None
+        ):
+            raise ByodaValueError(f'An origin is required for {class_name}')
 
         if origin_class_name and not data_class.cache_only:
             raise ByodaValueError(

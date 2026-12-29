@@ -10,6 +10,7 @@ Class for SQL tables generated based on data classes
 import re
 
 from copy import copy
+from hashlib import sha256
 from uuid import UUID
 from typing import Self
 from typing import TypeVar
@@ -39,6 +40,8 @@ from byoda.datamodel.dataclass import SchemaDataScalar
 from byoda.datamodel.dataclass import SchemaDataArray
 
 from byoda.datamodel.datafilter import DataFilterSet
+from byoda.datamodel.origin import canonical_id
+from byoda.datamodel.origin import canonicalise_key_values
 
 from byoda.exceptions import ByodaRuntimeError
 
@@ -64,6 +67,7 @@ class SqlTable(Table):
         'referenced_class', 'columns', 'cache_only', 'expires_after',
         'log_extra'
     ]
+    not_null_columns: frozenset[str] = frozenset()
 
     def __init__(self, data_class: SchemaDataItem, sql_store: Sql,
                  member_id: UUID) -> None:
@@ -142,13 +146,16 @@ class SqlTable(Table):
             storage_type: str = self.sql_store.get_column_type(
                 column.storage_type
             )
-            stmt += f'{column.storage_name} {storage_type}, '
+            definition = self._column_definition(
+                column.storage_name, storage_type
+            )
+            stmt += f'{definition}, '
 
         # We calculate a hash for each row, which is used for pagination
         column_name: str
         column_type: str
         for column_name, column_type in META_COLUMNS.items():
-            stmt += f'{column_name} {column_type}, '
+            stmt += f'{self._column_definition(column_name, column_type)}, '
 
         # rowids are used as cursors for pagination
         if not self.sql_store.has_rowid():
@@ -158,10 +165,13 @@ class SqlTable(Table):
         # add an 'expires' column to the table and make sure it is updated
         # every time we append or mutate data
         if self.cache_only:
-            stmt += f'{CACHE_EXPIRE_COLUMN} FLOAT8, '
+            expire_type = self.sql_store.get_column_type(
+                CACHE_COLUMNS[CACHE_EXPIRE_COLUMN]
+            )
+            stmt += f'{CACHE_EXPIRE_COLUMN} {expire_type}, '
             stmt += f'{CACHE_ORIGIN_CLASS_COLUMN} TEXT, '
 
-        stmt = stmt.rstrip(', ') + f'{self.sql_store.supports_strict()})'
+        stmt = stmt.rstrip(', ') + f'){self.sql_store.supports_strict()}'
 
         _LOGGER.debug(
             f'Conditionally creating table: {stmt}', extra=self.log_extra
@@ -169,6 +179,10 @@ class SqlTable(Table):
         await self.sql_store.execute(stmt, self.member_id)
 
         await self.reconcile_table_columns()
+
+    def _column_definition(self, name: str, storage_type: str) -> str:
+        not_null = ' NOT NULL' if name in self.not_null_columns else ''
+        return f'{name} {storage_type}{not_null}'
 
     async def reconcile_table_columns(self) -> None:
         '''
@@ -229,9 +243,12 @@ class SqlTable(Table):
 
         if not current_sql_type:
             _LOGGER.debug('Adding column', extra=self.log_extra)
+            definition = self._column_definition(
+                column.storage_name, column.storage_type
+            )
             stmt = (
                 f'ALTER TABLE {self.storage_table_name} '
-                f'ADD COLUMN {column.storage_name} {column.storage_type};'
+                f'ADD COLUMN {definition};'
             )
             await self.sql_store.execute(stmt, self.member_id)
 
@@ -261,9 +278,10 @@ class SqlTable(Table):
                         'column': column_name
                     }
                 )
+                definition = self._column_definition(column_name, column_type)
                 stmt = (
                     f'ALTER TABLE {self.storage_table_name} '
-                    f'ADD COLUMN {column_name} {column_type};'
+                    f'ADD COLUMN {definition};'
                 )
                 await self.sql_store.execute(stmt, self.member_id)
 
@@ -273,6 +291,7 @@ class SqlTable(Table):
                     f'BYODA_IDX_{self.storage_table_name}_{column_name} '
                     f'ON {self.storage_table_name}({column_name})'
                 )
+                await self.sql_store.execute(stmt, self.member_id)
                 _LOGGER.debug(
                     'Created index', extra=self.log_extra | {
                         'column_storage_name': self.storage_table_name,
@@ -792,7 +811,7 @@ class ObjectSqlTable(SqlTable):
 
 
 class ArraySqlTable(SqlTable):
-    def __init__(self, data_class: SchemaDataItem, sql_store: Sql,
+    def __init__(self, data_class: SchemaDataArray, sql_store: Sql,
                  member_id: UUID) -> None:
         '''
         Constructor for a SQL table for a top-level arrays in the schema
@@ -805,6 +824,7 @@ class ArraySqlTable(SqlTable):
 
         super().__init__(data_class, sql_store, member_id)
 
+        self.data_class = data_class
         self.columns: dict[str, SchemaDataItem] = self.referenced_class.fields
 
         for data_item in self.columns.values():
@@ -814,6 +834,37 @@ class ArraySqlTable(SqlTable):
             data_item.storage_type = self.sql_store.get_native_datatype(
                 adapted_type
             )
+
+        self.key_columns: list[str] = [
+            self.columns[name].storage_name for name in data_class.key_fields
+        ]
+        origin_columns = (
+            [META_ID_TYPE_COLUMN, META_ID_COLUMN] if data_class.origin_key
+            else []
+        )
+        self.not_null_columns = frozenset(self.key_columns + origin_columns)
+        self.key_index_name: str | None = None
+        if self.key_columns:
+            self.key_columns.extend(origin_columns)
+            prefix = f'BYODA_PK_{self.storage_table_name}'
+            name = f'{prefix}_{self.referenced_class.primary_key_name}'
+            name_bytes = name.encode('utf-8')
+            if len(name_bytes) > 63:
+                digest = sha256(name_bytes).hexdigest()[:12]
+                prefix_bytes = prefix.encode('utf-8')[:63 - len(digest) - 1]
+                prefix = prefix_bytes.decode('utf-8', 'ignore')
+                name = f'{prefix}_{digest}'
+            self.key_index_name = name
+
+    async def create(self) -> None:
+        await super().create()
+        if self.key_index_name:
+            columns = ', '.join(self.key_columns)
+            stmt = (
+                f'CREATE UNIQUE INDEX IF NOT EXISTS "{self.key_index_name}" '
+                f'ON {self.storage_table_name}({columns})'
+            )
+            await self.sql_store.execute(stmt, self.member_id)
 
     @property
     def required_fields(self) -> set[str]:
@@ -1002,7 +1053,8 @@ class ArraySqlTable(SqlTable):
         return updated_stmt
 
     async def append(self, data: dict[str, object], cursor: str,
-                     origin_id: UUID, origin_id_type: IdType,
+                     origin_id: UUID | int | str | None,
+                     origin_id_type: IdType | None,
                      origin_class_name: str) -> int:
         '''
         Append a row to the table
@@ -1011,6 +1063,10 @@ class ArraySqlTable(SqlTable):
         :param cursor: pagination cursor calculated for the data
         :returns: the number of rows added to the table
         '''
+
+        data = canonicalise_key_values(self.data_class, data)
+        if origin_id is not None and origin_id_type is not None:
+            origin_id = canonical_id(origin_id)
 
         stmt: str = f'INSERT INTO {self.storage_table_name} '
         values: dict[str, object] = {}
