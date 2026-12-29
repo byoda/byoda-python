@@ -238,7 +238,7 @@ The synthetic contract defines these:
   | `test_votes_received` | `target_type`, `target_id` | yes | `any_member` and `service`: `read`, `append`, `update`, `delete`, `subscribe` |
   | `test_append_only` | `target_type`, `target_id` | yes | `any_member`: `read`, `append` |
   | `test_update_only` | `target_type`, `target_id` | yes | `any_member`: `read`, `update` |
-  | `test_feed` | `target_type`, `target_id` | yes | `any_member`: `read`, `append`, `update`; cache-only (`"x-byoda-cache-only": true`, as the existing cache-only arrays declare it) |
+  | `test_feed` | `target_type`, `target_id` | yes | `any_member`: `read`, `append`, `update`; cache-only (`"x-byoda-properties": ["cache_only:1w"]` on the array, as the existing cache-only arrays in byotube.json declare it) |
 
   In all five arrays, `relation` (`like` or `dislike`) is **required**, and
   `relation` and `target_id` are counter fields (`x-byoda-properties`
