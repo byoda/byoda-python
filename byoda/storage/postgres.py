@@ -17,6 +17,8 @@ import os
 import shutil
 import subprocess
 
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from uuid import UUID
 from typing import Self, Tuple
 from typing import TypeVar
@@ -28,6 +30,7 @@ import orjson
 
 os.environ['PSYCOPG_IMPL'] = 'binary'
 from psycopg import connect
+from psycopg import AsyncConnection
 from psycopg import Connection
 from psycopg_pool import AsyncConnectionPool
 from psycopg.rows import dict_row
@@ -49,6 +52,7 @@ from psycopg.types.json import set_json_loads
 from byoda.datatypes import DataType
 from byoda.datatypes import CloudType
 from byoda.datatypes import AnyScalarType
+from byoda.exceptions import ByodaDuplicateKeyError
 
 from byoda.secrets.data_secret import DataSecret
 
@@ -57,6 +61,7 @@ from byoda.util.paths import Paths
 from byoda import config
 
 from .sqlstorage import Sql
+from .sqlstorage import SqlTransaction
 
 Network = TypeVar('Network')
 Account = TypeVar('Account')
@@ -75,6 +80,28 @@ PROTECTED_FILE_EXTENSION: str = '.prot'
 # pg_dump and pg_restore always use the 'byoda' database, so the
 # encryption context of a backup does not depend on the connection string
 BACKUP_ENCRYPTION_CONTEXT: str = 'postgres-backup:byoda'
+
+
+class _PostgresTransaction:
+    def __init__(self, conn: AsyncConnection) -> None:
+        self._conn = conn
+
+    async def execute(self, command: str,
+                      data: dict[str, AnyScalarType] | None = None,
+                      fetchall: bool | None = None
+                      ) -> int | dict | list[dict] | None:
+        try:
+            async with self._conn.cursor(row_factory=dict_row) as cursor:
+                await cursor.execute(command, data)
+                if fetchall is None:
+                    return cursor.rowcount
+                if fetchall is False:
+                    return await cursor.fetchone()
+                return await cursor.fetchall()
+        except UniqueViolation as exc:
+            raise ByodaDuplicateKeyError(str(exc)) from exc
+        except CheckViolation as exc:
+            raise ValueError(exc) from exc
 
 
 class PostgresStorage(Sql):
@@ -320,7 +347,9 @@ class PostgresStorage(Sql):
         try:
             async with self.pool.connection() as conn:
                 result: AsyncCursor[dict] = await conn.execute(command, data)
-        except (CheckViolation, UniqueViolation) as exc:
+        except UniqueViolation as exc:
+            raise ByodaDuplicateKeyError(str(exc)) from exc
+        except CheckViolation as exc:
             raise ValueError(exc)
         except Exception as exc:
             _LOGGER.debug(f'SQL command failed for DB {self.connection_string}: {exc}')
@@ -332,6 +361,19 @@ class PostgresStorage(Sql):
             return await result.fetchone()
 
         return await result.fetchall()
+
+    @override
+    @asynccontextmanager
+    async def transaction(
+        self, member_id: UUID,
+    ) -> AsyncIterator[SqlTransaction]:
+        # Membership tables share the same database and connection pool.
+        try:
+            async with self.pool.connection() as conn, conn.transaction():
+                yield _PostgresTransaction(conn)
+        except UniqueViolation as exc:
+            # A deferred constraint may fail when the transaction commits.
+            raise ByodaDuplicateKeyError(str(exc)) from exc
 
     async def backup_datastore(self, server: PodServer) -> None:
         '''

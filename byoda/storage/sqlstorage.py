@@ -8,8 +8,10 @@ implementations should derive from this class
 :license    : GPLv3
 '''
 
-from uuid import UUID
+from abc import ABC, abstractmethod
+from typing import AsyncContextManager, Protocol
 from typing import TypeVar
+from uuid import UUID
 from datetime import UTC
 from datetime import datetime
 from logging import Logger
@@ -22,6 +24,7 @@ from byoda.datamodel.table import QueryResult
 from byoda.datamodel.dataclass import SchemaDataArray
 from byoda.datamodel.dataclass import SchemaDataObject
 
+from byoda.datatypes import AnyScalarType
 from byoda.datatypes import MemberInfo
 from byoda.datatypes import MemberStatus
 
@@ -37,7 +40,20 @@ FileStorage = TypeVar('FileStorage')
 _LOGGER: Logger = getLogger(__name__)
 
 
-class Sql:
+class SqlTransaction(Protocol):
+    async def execute(self, command: str,
+                      data: dict[str, AnyScalarType] | None = None,
+                      fetchall: bool | None = None
+                      ) -> int | dict | list[dict] | None:
+        '''Execute SQL on the transaction's connection.
+
+        Return the affected row count by default, one row dict (or None)
+        for fetchall=False, or a list of row dicts for fetchall=True.
+        '''
+        ...
+
+
+class Sql(ABC):
     def __init__(self) -> None:
         self.account_db_file: str | None = None
         self.member_db_files: dict[str, str] = {}
@@ -45,6 +61,13 @@ class Sql:
 
         self.account_sql_table: SqlTable | None = None
         self.member_sql_tables: dict[UUID, dict[str, SqlTable]] = {}
+
+    @abstractmethod
+    def transaction(
+        self, member_id: UUID,
+    ) -> AsyncContextManager[SqlTransaction]:
+        '''Open a transaction that rolls back if the context raises.'''
+        ...
 
     def database_filepath(self, member_id: UUID = None) -> str:
         if not member_id:
