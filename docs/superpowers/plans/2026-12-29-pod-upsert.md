@@ -86,6 +86,12 @@ psycopg 3 against PostgreSQL 17, aiosqlite, Redis, unittest.
     `test_string_filter`, auth_test `test_cert` and `test_jwt`, querycache
     `test_query_cache`).
   - `pubsub_test.py` can hang; run it alone with `timeout 180`.
+- **Legacy functional suites.** The older `tests/func/pod_rest_*`,
+  `pod_counters_test.py` and `memberdb_test.py` suites need a directory
+  server at `dir.test.net` and don't run locally. Where a task says to
+  rerun or update one of them, make the code change, but verify the
+  behaviour with the `setup_upsert_pod` suites instead, and note in the
+  results that the legacy suite wasn't run. (Decision, 2026-12-29.)
 - **Functional fixture.** Tasks 3 to 11 run against the fixture contract
   from Task 3, `tests/collateral/upsert-test.json`, never against the
   reaction classes that Task 12 introduces.
