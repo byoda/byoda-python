@@ -37,6 +37,7 @@ class TestOrigin(unittest.TestCase):
             ('app', UUID(UPPER_UUID), UPPER_UUID.lower()),
             ('service', '016384', '16384'),
             ('network', 'BYODA.Example', 'byoda.example'),
+            ('network', 'byoda.example.', 'byoda.example'),
         )
         for target_type, value, expected in cases:
             with self.subTest(target_type=target_type):
@@ -47,6 +48,7 @@ class TestOrigin(unittest.TestCase):
         for target_type, value in (
             ('unknown', UPPER_UUID), ('member', '16384'), ('app', 16384),
             ('service', UPPER_UUID), ('service', '1.5'),
+            ('service', '-5'), ('service', '+16384'), ('service', -5),
             ('network', 'https://byoda.example'), ('network', 16384),
         ):
             with self.subTest(target_type=target_type, value=value):

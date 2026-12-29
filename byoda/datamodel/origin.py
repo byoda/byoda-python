@@ -20,7 +20,7 @@ TARGET_TYPE_TO_ID_TYPE: dict[str, IdType] = {
     'app': IdType.APP,
 }
 
-_DECIMAL_ID = re.compile(r'[+-]?[0-9]+')
+_DECIMAL_ID = re.compile(r'[0-9]+', re.ASCII)
 _DOMAIN_LABEL = r'[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?'
 _DOMAIN_NAME = re.compile(
     rf'{_DOMAIN_LABEL}(?:\.{_DOMAIN_LABEL})*\.?', re.ASCII | re.IGNORECASE
@@ -36,7 +36,7 @@ def _parse_uuid(value: UUID | int | str) -> UUID:
 
 
 def _canonical_service_id(value: UUID | int | str) -> str:
-    if isinstance(value, int) and not isinstance(value, bool):
+    if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
         return str(int(value))
     if isinstance(value, str) and _DECIMAL_ID.fullmatch(value):
         return str(int(value, 10))
@@ -58,7 +58,7 @@ def canonical_target_id(target_type: str, value: str | UUID | int) -> str:
     if target_type == 'network':
         if (isinstance(value, str) and len(value.rstrip('.')) <= 253
                 and _DOMAIN_NAME.fullmatch(value)):
-            return value.lower()
+            return value.rstrip('.').lower()
         raise ValueError(f'Invalid network domain: {value!r}')
 
     id_type = (TARGET_TYPE_TO_ID_TYPE.get(target_type)
