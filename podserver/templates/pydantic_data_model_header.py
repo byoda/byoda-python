@@ -11,7 +11,7 @@ Imports for the pydantic data models we generate
 from uuid import UUID
 from datetime import datetime
 
-from pydantic import Field
+from pydantic import ConfigDict, Field
 
 # We define our own BaseModel that inherits from pydantic's BaseModel
 # so that we can add our own custom fields and methods to it.

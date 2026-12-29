@@ -39,7 +39,6 @@ from byoda.datatypes import IngestStatus
 from byoda.datastore.data_store import DataStore
 
 from byoda.storage.filestorage import FileStorage
-from byoda.storage.postgres import PostgresStorage
 
 from byoda.exceptions import ByodaException, ByodaRuntimeError, ByodaValueError
 
@@ -299,14 +298,11 @@ class YouTubeChannel:
         data_filter: DataFilterSet = DataFilterSet(
             {'channel': {'eq': self.name}}
         )
-        channel_data: dict[str, any] = self.as_dict()
-        cursor: str = table.get_cursor_hash(channel_data, member.member_id)
-
         rows: list[QueryResult] | None = await table.query(
             data_filters=data_filter
         )
         if rows:
-            await self._update_channel_stats(table, cursor, data_filter)
+            await self._update_channel_stats(table, data_filter)
             return
 
         self.channel_id = self.channel_id or uuid4()
@@ -345,17 +341,14 @@ class YouTubeChannel:
         )
         _LOGGER.debug('Created channel in the data store', extra=log_data)
 
-    async def _update_channel_stats(self, table: ArraySqlTable, cursor: str,
+    async def _update_channel_stats(self, table: ArraySqlTable,
                                     data_filter: DataFilterSet) -> None:
         data: dict[str, any] = {
             'publisher_platform_followers': self.subscriber_count,
             'publisher_platform_views': self.view_count,
             'publisher_platform_videos': self.video_count,
         }
-        await table.update(
-            data, cursor, data_filter, None, None, None,
-            placeholder_function=PostgresStorage.get_named_placeholder
-        )
+        await table.update(data=data, selector=data_filter)
 
         log_data: dict[str, str] = {'channel': self.name} | data
         _LOGGER.info(

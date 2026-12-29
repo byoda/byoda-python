@@ -273,7 +273,7 @@ class TestDirectoryApis(unittest.IsolatedAsyncioTestCase):
         # Test 4: update the asset
         async with create_task_group() as tg:
             test = 4
-            ASSET['data']['asset_type'] = 'post'
+            patch = {'data': {'asset_type': 'post'}}
             data_filter = {
                 'asset_id': {'eq': asset_id}
             }
@@ -284,7 +284,7 @@ class TestDirectoryApis(unittest.IsolatedAsyncioTestCase):
             await sleep(SLEEP_INTERVAL)
             tg.start_soon(
                 call_api, self, member, class_name,
-                DataRequestType.UPDATE, ASSET, auth_header, data_filter
+                DataRequestType.UPDATE, patch, auth_header, data_filter
             )
 
         # Test 5: mutate the asset

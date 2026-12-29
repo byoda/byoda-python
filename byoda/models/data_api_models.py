@@ -29,7 +29,7 @@ from pydantic import model_validator
 
 from byoda.datatypes import IdType
 from byoda.datatypes import Currency
-from byoda.datatypes import DataFilterType, FlatDataFilterType
+from byoda.datatypes import AnyScalarType, DataFilterType, FlatDataFilterType
 from byoda.datamodel.filter_expression import (
     validate_filter_structure,
     validate_single_filter,
@@ -323,23 +323,26 @@ class MutateModel(BaseModel, Generic[TypeX]):
     data: TypeX
 
 
-class UpdateModel(BaseModel, Generic[TypeX]):
-    filter: RequiredSingleFilter = Field(
-        description='filter to select what data to update'
-    )
+class WriteSelectionModel(BaseModel):
+    filter: RequiredSingleFilter | None = None
+    key: dict[str, AnyScalarType] | None = None
     query_id: UUID | None = None
     depth: int = 0
     remote_member_id: UUID | None = None
+
+    @model_validator(mode='after')
+    def require_one_selector(self):
+        if (self.filter is None) == (self.key is None):
+            raise ValueError('Specify exactly one of filter and key')
+        return self
+
+
+class UpdateModel(WriteSelectionModel, Generic[TypeX]):
     data: TypeX
 
 
-class DeleteModel(BaseModel):
-    filter: RequiredSingleFilter = Field(
-        description='filter to select what data to delete'
-    )
-    query_id: UUID | None = None
-    depth: int = 0
-    remote_member_id: UUID | None = None
+class DeleteModel(WriteSelectionModel):
+    pass
 
 
 class CounterModel(BaseModel):

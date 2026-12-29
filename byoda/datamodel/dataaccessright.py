@@ -15,7 +15,7 @@ from logging import getLogger
 
 from byoda.datatypes import RightsEntityType
 from byoda.datatypes import DataOperationType
-from byoda.datatypes import NetworkLink
+from byoda.datatypes import IdType, NetworkLink
 
 from byoda import config
 
@@ -393,7 +393,8 @@ class ServiceDataAccessRight(DataAccessRight):
             )
             return False
 
-        if service_id == auth.service_id:
+        if (auth is not None and auth.id_type == IdType.SERVICE
+                and service_id == auth.service_id):
             _LOGGER.debug(
                 'Authorization success for request from the service: '
                 f'{auth.service_id}', extra=log_extra
@@ -402,7 +403,7 @@ class ServiceDataAccessRight(DataAccessRight):
 
         _LOGGER.debug(
             'Authorization failed for request from the service: '
-            f'{auth.service_id}', extra=log_extra
+            f'{auth.service_id if auth else None}', extra=log_extra
         )
         return False
 

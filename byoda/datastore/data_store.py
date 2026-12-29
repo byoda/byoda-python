@@ -29,6 +29,7 @@ from byoda.datamodel.datafilter import DataFilterSet
 from byoda.datamodel.dataclass import SchemaDataArray
 from byoda.datamodel.dataclass import SchemaDataObject
 from byoda.datamodel.origin import Origin
+from byoda.datamodel.selector import Selector
 from byoda.datamodel.table import QueryResult, RowChange
 
 from byoda.datatypes import IdType
@@ -267,15 +268,21 @@ class DataStore:
             allow_insert, allow_update, required_fields,
         )
 
-    @TRACER.start_as_current_span('Data_Store.delete')
-    async def delete(self, member_id: UUID, class_name: str,
-                     data_filter_set: DataFilterSet = None) -> int:
-        '''
-        Deletes data in the class matching the data filters
-        '''
+    @TRACER.start_as_current_span('DataStore.update')
+    async def update(self, member_id: UUID, class_name: str,
+                     data: dict, selector: Selector | DataFilterSet,
+                     origin_scope: Origin | None = None) -> list[RowChange]:
+        return await self.backend.update(
+            member_id, class_name, data=data, selector=selector,
+            origin_scope=origin_scope,
+        )
 
+    @TRACER.start_as_current_span('DataStore.delete')
+    async def delete(self, member_id: UUID, class_name: str,
+                     selector: Selector | DataFilterSet,
+                     origin_scope: Origin | None = None) -> list[RowChange]:
         return await self.backend.delete(
-            member_id, class_name, data_filter_set
+            member_id, class_name, selector=selector, origin_scope=origin_scope
         )
 
     async def close(self) -> None:

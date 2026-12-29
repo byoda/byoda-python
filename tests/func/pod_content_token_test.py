@@ -40,7 +40,6 @@ from byoda.datatypes import IdType
 
 from byoda.datastore.data_store import DataStore
 
-from byoda.storage.postgres import PostgresStorage
 
 from byoda.servers.pod_server import PodServer
 
@@ -184,8 +183,7 @@ class TestDirectoryApis(unittest.IsolatedAsyncioTestCase):
         # self.assertTrue('content_token' in data)
 
         await key_table.delete(
-            DataFilterSet({'key_id': {'eq': key_id}}),
-            placeholder_function=PostgresStorage.get_named_placeholder
+            selector=DataFilterSet({'key_id': {'eq': key_id}}),
         )
 
     async def test_restricted_content_keys_table(self) -> None:
@@ -207,8 +205,7 @@ class TestDirectoryApis(unittest.IsolatedAsyncioTestCase):
             }
         )
         await table.delete(
-            data_filters=data_filters,
-            placeholder_function=PostgresStorage.get_named_placeholder
+            selector=data_filters,
         )
 
         first_content_key: ContentKey = await ContentKey.create(
@@ -307,8 +304,7 @@ class TestDirectoryApis(unittest.IsolatedAsyncioTestCase):
             }
         )
         await table.delete(
-            data_filters=data_filters,
-            placeholder_function=PostgresStorage.get_named_placeholder
+            selector=data_filters,
         )
 
         content_key: ContentKey = await ContentKey.create(

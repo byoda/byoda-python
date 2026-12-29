@@ -37,7 +37,6 @@ from byoda.datamodel.monetization import Monetizations
 from byoda.datatypes import IdType
 from byoda.datatypes import MonetizationType
 
-from byoda.storage.postgres import PostgresStorage
 
 from byoda.datastore.data_store import DataStore
 
@@ -199,9 +198,7 @@ class TestDirectoryApis(unittest.IsolatedAsyncioTestCase):
             expect_success=True
         )
         await key_table.delete(
-            DataFilterSet({'key_id': {'eq': key_id}}),
-            placeholder_function=PostgresStorage.get_named_placeholder
-
+            selector=DataFilterSet({'key_id': {'eq': key_id}}),
         )
 
     async def monetization_test(self, member_id: UUID,

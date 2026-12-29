@@ -231,7 +231,6 @@ class TestRestDataCacheApis(unittest.IsolatedAsyncioTestCase):
         }
         data: dict[str, str] = {
             'data': {
-                'asset_id': asset_id,
                 'asset_type': 'video',
                 'created_timestamp': str(
                     datetime.now(tz=timezone.utc).isoformat()

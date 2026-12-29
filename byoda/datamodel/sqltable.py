@@ -45,13 +45,13 @@ from byoda.datamodel.dataclass import SchemaDataArray
 from byoda.datamodel.datafilter import DataFilterSet
 from byoda.datamodel.origin import Origin, canonical_id
 from byoda.datamodel.origin import canonicalise_key_values
+from byoda.datamodel.selector import Selector, SelectorKind
 
 from byoda.exceptions import ByodaRuntimeError, ByodaValueError
 
 _LOGGER: Logger = getLogger(__name__)
 
 Sql = TypeVar('Sql')
-SqlCursor = TypeVar('SqlCursor')
 SqlConnection = TypeVar('SqlConnection')
 
 RX_SQL_SAFE_VALUE: re.Pattern[str] = re.compile(r'^[a-zA-Z0-9_]+$')
@@ -460,74 +460,6 @@ class SqlTable(Table):
                     raise
 
         return value
-
-    def sql_update_values_clause(
-        self, data: dict[str, object], cursor: str,
-        origin_id: UUID | None, origin_id_type: IdType | None,
-        origin_class_name: str | None
-    ) -> tuple[str, dict[str, object]]:
-
-        values: dict[str, object] = {}
-
-        stmt: str = ''
-
-        column: SchemaDataItem
-        for column in self.columns.values():
-            value: str = data.get(column.name)
-
-            # We only include columns for which a value is available
-            # in the 'data' dict
-            if value is None:
-                continue
-
-            placeholder: str = self.sql_store.get_named_placeholder(
-                column.storage_name
-            )
-            stmt += f'{column.storage_name} = {placeholder}, '
-
-            db_value: object = self.convert_to_storage_type(column, value)
-            values[column.storage_name] = db_value
-
-        if cursor:
-            placeholder: str = self.sql_store.get_named_placeholder(
-                META_CURSOR_COLUMN
-            )
-
-            stmt += f'{META_CURSOR_COLUMN} = {placeholder}, '
-            values[META_CURSOR_COLUMN] = cursor
-
-        if origin_id and origin_id_type:
-            placeholder_id: str = self.sql_store.get_named_placeholder(
-                META_ID_COLUMN
-            )
-            placeholder_type: str = self.sql_store.get_named_placeholder(
-                META_ID_TYPE_COLUMN
-            )
-            stmt += (
-                f'{META_ID_COLUMN} = {placeholder_id}, '
-                f'{META_ID_TYPE_COLUMN} = {placeholder_type}, '
-            )
-            values[META_ID_COLUMN] = str(origin_id)
-            values[META_ID_TYPE_COLUMN] = origin_id_type.value
-
-        if self.cache_only:
-            placeholder: str = self.sql_store.get_named_placeholder(
-                CACHE_EXPIRE_COLUMN
-            )
-            stmt += f'{CACHE_EXPIRE_COLUMN} = {placeholder}, '
-            now: datetime = datetime.now(tz=UTC).timestamp()
-            values[CACHE_EXPIRE_COLUMN] = int(now + self.expires_after)
-
-            if origin_class_name is not None:
-                placeholder: str = self.sql_store.get_named_placeholder(
-                    CACHE_ORIGIN_CLASS_COLUMN
-                )
-                stmt += f'{CACHE_ORIGIN_CLASS_COLUMN} = {placeholder}, '
-                values[CACHE_ORIGIN_CLASS_COLUMN] = origin_class_name
-
-        stmt = stmt.rstrip(', ') + ' '
-
-        return stmt, values
 
     def sql_insert_values_clause(
         self, data: dict[str, object], cursor: str, origin_id: UUID | None,
@@ -1217,105 +1149,127 @@ class ArraySqlTable(SqlTable):
 
         :param data: k/v pairs for data to be stored in the table
         :param data_filters: filters to select the rows to update
-        :param origin_id: the ID of the source for the data
-        :param origin_id_type: the type of ID of the source for the data
-        :returns: the number of rows mutated to the table
+        :returns: the number of rows mutated in the table
         '''
 
-        return await self.update(
-            data, cursor, data_filters, origin_id, origin_id_type,
-            origin_class_name,
-            placeholder_function=self.sql_store.get_named_placeholder
-        )
+        return len(await self.update(data=data, selector=data_filters))
 
-    async def update(self, data: dict, cursor: str,
-                     data_filters: DataFilterSet,
-                     origin_id: UUID | None, origin_id_type: IdType | None,
-                     origin_class_name: str | None,
-                     placeholder_function: callable) -> int:
-        '''
-        updates ones or more records
+    def _capture_statement(
+        self, selector: Selector | DataFilterSet, origin_scope: Origin | None,
+    ) -> tuple[str, dict]:
+        if isinstance(selector, DataFilterSet):
+            selector = Selector.from_filter(selector)
 
-        :param data: k/v pairs for data to be stored in the table
-        :param cursor: pagination cursor calculated for the data
-        :param data_filters: filters to select the rows to update
-        :param origin_id: the ID of the source for the data
-        :param origin_id_type: the type of ID of the source for the data
-        :param origin_class_name: the class that the data was sourced from
-        :returns: the number of rows mutated to the table
-        '''
-
-        if data_filters is None:
-            raise ValueError('This operation requires one comparison')
-        data_filters.require_single()
-
-        stmt: str = f'UPDATE {self.storage_table_name} SET '
-        values: dict[str, object] = {}
-
-        values_clause: str
-        values_data: dict[str, object]
-        values_clause, values_data = self.sql_update_values_clause(
-            data=data, cursor=cursor,
-            origin_id=origin_id, origin_id_type=origin_id_type,
-            origin_class_name=origin_class_name
-        )
-        stmt += values_clause
-        values |= values_data
-
-        where_clause: str
-        filter_data: str
-        where_clause, filter_data = self.sql_where_clause(
-            data_filters, placeholder_function=placeholder_function
-        )
-        if where_clause:
-            stmt += where_clause
-            values |= filter_data
+        placeholder = self.sql_store.get_named_placeholder
+        if selector is None:
+            raise ValueError('This operation requires a selector')
+        if selector.kind == SelectorKind.FILTER:
+            selector.filter.require_single()
+            expression, values = selector.filter.sql_expression(placeholder)
         else:
-            raise ByodaRuntimeError(
-                'Must specify one or more filters when updating data'
-            )
-
-        result: SqlCursor | int = await self.sql_store.execute(
-            stmt, member_id=self.member_id, data=values,
-            autocommit=True
-        )
-        return self.sql_store.get_row_count(result)
-
-    async def delete(self, data_filters: DataFilterSet,
-                     placeholder_function: callable) -> int:
-        '''
-        Deletes one or more records based on the provided filters
-        '''
-
-        if data_filters is None:
-            raise ValueError('This operation requires one comparison')
-        data_filters.require_single()
-
-        stmt: str = f'DELETE FROM {self.storage_table_name} '
-        values: dict[str, object] = {}
-
-        if data_filters:
-            where_clause: str
-            filter_data: str
-            where_clause, filter_data = self.sql_where_clause(
-                data_filters, placeholder_function=placeholder_function
-            )
-            if not filter_data:
-                raise ByodaRuntimeError(
-                    'Must specify a value for a data filter to delete data'
+            values = {}
+            for name, value in selector.key.items():
+                column = self.columns[name]
+                values[column.storage_name] = self.convert_to_storage_type(
+                    column, value
                 )
-            stmt += where_clause
-            values |= filter_data
-        else:
-            raise ByodaRuntimeError(
-                'Must specify a data filter to delete data'
+            expression = ' AND '.join(
+                f'{name} = {placeholder(name)}' for name in values
             )
 
-        result: SqlCursor = await self.sql_store.execute(
-            stmt, member_id=self.member_id, data=values, autocommit=True
+        predicates = [f'({expression})']
+        for origin, prefix in ((origin_scope, 'scope'),
+                               (selector.key_origin, 'key_origin')):
+            if origin is not None:
+                type_param = f'{prefix}_type'
+                id_param = f'{prefix}_id'
+                predicates.extend((
+                    f'{META_ID_TYPE_COLUMN} = {placeholder(type_param)}',
+                    f'{META_ID_COLUMN} = {placeholder(id_param)}',
+                ))
+                values[type_param] = origin.id_type.value
+                values[id_param] = origin.id
+
+        where = ' AND '.join(predicates)
+        stmt = (
+            f'SELECT rowid, * FROM {self.storage_table_name} WHERE {where} '
+            'ORDER BY rowid'
+        )
+        if not self.sql_store.has_rowid():
+            stmt += ' FOR UPDATE'
+        return stmt, values
+
+    async def update(self, data: dict, selector: Selector | DataFilterSet,
+                     origin_scope: Origin | None = None) -> list[RowChange]:
+        """Capture the matching rows and patch each one in the transaction."""
+        select, select_values = self._capture_statement(selector, origin_scope)
+        placeholder = self.sql_store.get_named_placeholder
+        patch = {
+            name: self.convert_to_storage_type(column, data[name])
+            for name, column in self.columns.items()
+            if data.get(name) is not None
+            and column.storage_name not in self.key_columns
+        }
+        values = {
+            self.columns[name].storage_name: value
+            for name, value in patch.items()
+        }
+        if self.cache_only:
+            values[CACHE_EXPIRE_COLUMN] = (
+                datetime.now(tz=UTC).timestamp() + self.expires_after
+            )
+        assignments = ', '.join(
+            f'{column} = {placeholder(column)}'
+            for column in (*values, META_CURSOR_COLUMN)
+        )
+        update = (
+            f'UPDATE {self.storage_table_name} SET {assignments} '
+            f'WHERE rowid = {placeholder("rowid")} RETURNING rowid, *'
         )
 
-        return self.sql_store.get_row_count(result)
+        cursor_fields = list(self.columns)
+        changes = []
+        async with self.sql_store.transaction(self.member_id) as txn:
+            rows = await txn.execute(select, select_values, fetchall=True)
+            for row in rows:
+                old, old_meta = row_to_change_side(self, row)
+                values[META_CURSOR_COLUMN] = Table.get_cursor_hash(
+                    old | patch,
+                    old_meta.origin.id if old_meta.origin else None,
+                    cursor_fields,
+                )
+                values['rowid'] = row['rowid']
+                updated = await txn.execute(update, values, fetchall=False)
+                new, new_meta = row_to_change_side(self, updated)
+                changes.append(
+                    RowChange(row['rowid'], old, new, old_meta, new_meta)
+                )
+        return changes
+
+    async def delete(self, selector: Selector | DataFilterSet,
+                     origin_scope: Origin | None = None) -> list[RowChange]:
+        """Delete only the rows captured and locked by the transaction."""
+        select, values = self._capture_statement(selector, origin_scope)
+        placeholder = self.sql_store.get_named_placeholder
+        async with self.sql_store.transaction(self.member_id) as txn:
+            captured = await txn.execute(select, values, fetchall=True)
+            if not captured:
+                return []
+
+            ids = {f'row_{i}': row['rowid'] for i, row in enumerate(captured)}
+            in_clause = ', '.join(placeholder(name) for name in ids)
+            stmt = (
+                f'DELETE FROM {self.storage_table_name} '
+                f'WHERE rowid IN ({in_clause}) RETURNING rowid, *'
+            )
+            rows = await txn.execute(stmt, ids, fetchall=True)
+            changes = []
+            for row in rows:
+                old, old_meta = row_to_change_side(self, row)
+                changes.append(
+                    RowChange(row['rowid'], old, None, old_meta, None)
+                )
+        return changes
 
     async def expire(self, timestamp: int | float | datetime | None = None
                      ) -> int:

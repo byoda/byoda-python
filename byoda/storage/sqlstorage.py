@@ -20,6 +20,7 @@ from logging import getLogger
 from byoda.datamodel.sqltable import SqlTable
 from byoda.datamodel.datafilter import DataFilterSet
 from byoda.datamodel.origin import Origin
+from byoda.datamodel.selector import Selector
 from byoda.datamodel.table import Table
 from byoda.datamodel.table import QueryResult, RowChange
 from byoda.datamodel.dataclass import SchemaDataArray
@@ -387,15 +388,18 @@ class Sql(ABC):
             required_fields,
         )
 
-    async def delete(self, member_id: UUID, class_name: str,
-                     data_filter_set: DataFilterSet = None) -> int:
-        '''
-        Execute the delete on the SqlTable for the member_id and class
-        '''
+    async def update(self, member_id: UUID, class_name: str,
+                     data: dict, selector: Selector | DataFilterSet,
+                     origin_scope: Origin | None = None) -> list[RowChange]:
+        return await self.get_table(member_id, class_name).update(
+            data=data, selector=selector, origin_scope=origin_scope
+        )
 
-        sql_table: SqlTable = self.member_sql_tables[member_id][class_name]
-        return await sql_table.delete(
-            data_filter_set, sql_table.sql_store.get_named_placeholder
+    async def delete(self, member_id: UUID, class_name: str,
+                     selector: Selector | DataFilterSet,
+                     origin_scope: Origin | None = None) -> list[RowChange]:
+        return await self.get_table(member_id, class_name).delete(
+            selector=selector, origin_scope=origin_scope
         )
 
     async def read(self, member: Member, class_name: str,

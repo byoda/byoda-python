@@ -34,6 +34,7 @@ from byoda.datamodel.sqltable import SqlTable
 
 from byoda.datamodel.table import Table
 from byoda.datamodel.origin import Origin
+from byoda.datamodel.selector import Selector
 from byoda.datamodel.table import QueryResult, RowChange
 
 from byoda.datamodel.table import META_ID_COLUMN
@@ -273,11 +274,21 @@ class CacheStore:
             allow_insert, allow_update, required_fields,
         )
 
+    @TRACER.start_as_current_span('CacheStore.update')
+    async def update(self, member_id: UUID, class_name: str,
+                     data: dict, selector: Selector | DataFilterSet,
+                     origin_scope: Origin | None = None) -> list[RowChange]:
+        return await self.backend.update(
+            member_id, class_name, data=data, selector=selector,
+            origin_scope=origin_scope,
+        )
+
     @TRACER.start_as_current_span('CacheStore.delete')
     async def delete(self, member_id: UUID, class_name: str,
-                     data_filter_set: DataFilterSet = None) -> int:
+                     selector: Selector | DataFilterSet,
+                     origin_scope: Origin | None = None) -> list[RowChange]:
         return await self.backend.delete(
-            member_id, class_name, data_filter_set
+            member_id, class_name, selector=selector, origin_scope=origin_scope
         )
 
     async def close(self) -> None:
@@ -347,10 +358,15 @@ class CacheStore:
         member_id: UUID = member.member_id
         tls_secret: Secret = member.tls_secret
 
+        origin_scope = (
+            Origin.from_columns(origin_id_type.value, origin_id)
+            if data_class.origin_key else None
+        )
+
         query_results: list[QueryResult]
         for origin_class_name, query_results in stale_items.items():
             stale_data: dict[str, object]
-            for stale_data, _ in query_results:
+            for stale_data, metadata in query_results:
                 filter_items: DataFilterType = {}
 
                 ref_class: SchemaDataObject = data_class.referenced_class
@@ -373,11 +389,8 @@ class CacheStore:
                     predicates[0] if len(predicates) == 1
                     else {'$and': predicates}
                 )
-                stale_cursor = Table.get_cursor_hash(
-                    stale_data, origin_id, required_fields
-                )
                 local_filter = DataFilterSet(
-                    {'cursor': {'eq': stale_cursor}}, is_meta_filter=True
+                    {'cursor': {'eq': metadata['cursor']}}, is_meta_filter=True
                 )
 
                 try:
@@ -414,7 +427,8 @@ class CacheStore:
                     )
 
                     await MemberData.delete_data(
-                        server, member, data_class, local_filter
+                        server, member, data_class, local_filter,
+                        origin_scope=origin_scope,
                     )
 
                     continue
@@ -425,23 +439,20 @@ class CacheStore:
                         'odd, deleting stale item'
                     )
                     await MemberData.delete_data(
-                        server, member, data_class, local_filter
+                        server, member, data_class, local_filter,
+                        origin_scope=origin_scope,
                     )
                     continue
 
                 edges: list[dict[str, object]] = request_data['edges']
                 renewed_data: dict[str, object] = edges[0]['node']
-                cursor: str = Table.get_cursor_hash(
-                    renewed_data, origin_id, required_fields
-                )
-                result: int = await self.mutate(
-                    member_id, data_class.name, renewed_data, cursor,
-                    origin_id=origin_id, origin_id_type=origin_id_type,
-                    origin_class_name=origin_class_name,
-                    data_filter_set=local_filter
+                changes = await self.update(
+                    member_id, data_class.name, data=renewed_data,
+                    selector=Selector.from_filter(local_filter),
+                    origin_scope=origin_scope,
                 )
 
-                return result
+                return len(changes)
 
     async def _get_refreshable_data(self, member_id: UUID, class_name: str,
                                     timestamp: int | float | datetime
