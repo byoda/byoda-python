@@ -27,7 +27,7 @@ from pydantic.functional_validators import BeforeValidator
 from pydantic import BaseModel as PydanticBaseModel
 from pydantic import model_validator
 
-from byoda.datatypes import IdType
+from byoda.datatypes import IdType, PubSubMessageAction
 from byoda.datatypes import Currency
 from byoda.datatypes import AnyScalarType, DataFilterType, FlatDataFilterType
 from byoda.datamodel.filter_expression import (
@@ -437,7 +437,7 @@ class UpdatesResponseModel(BaseModel):
         default=None,
         description='The query ID of the original Updates API request'
     )
-    origin_id: UUID = Field(
+    origin_id: str = Field(
         description='The ID of the entity that originated the data'
     )
     origin_id_type: IdType = Field(
@@ -450,10 +450,9 @@ class UpdatesResponseModel(BaseModel):
         default=0,
         description='The number of hops the update response has traveled'
     )
-    filter: SingleFilter | None = Field(
-        default=None,
-        description='The filter from the original Updates API request'
-    )
+    action: PubSubMessageAction = PubSubMessageAction.APPEND
+    key: dict | None = None
+    old_counters: dict | None = None
 
 
 # Fixed-configuration class for servers that don't create dataclasses

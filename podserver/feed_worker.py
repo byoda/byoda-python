@@ -11,7 +11,6 @@ Listen for updates of pods in the network and store them in the local pod
 import os
 import sys
 
-from uuid import UUID
 from datetime import UTC
 from datetime import datetime
 from logging import Logger
@@ -224,7 +223,7 @@ async def get_feed_updates(server: PodServer, pubsub: PubSubNng,
     '''
 
     last_updated = 0
-    following: dict[UUID, set[str]] = {}
+    following: dict[str, set[str]] = {}
     while True:
         try:
             messages: list[PubSubMessage] = await pubsub.recv()
@@ -233,7 +232,7 @@ async def get_feed_updates(server: PodServer, pubsub: PubSubNng,
                     await member.data.load_network_links()
 
                 for link in network_links:
-                    following[link.member_id] = link.annotations
+                    following[str(link.member_id)] = link.annotations
 
             message: PubSubMessage
             for message in messages:

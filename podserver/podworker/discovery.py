@@ -439,6 +439,9 @@ def review_message(message: PubSubMessage, relations: list[str]
             origin_id=message.origin_id,
             origin_id_type=message.origin_id_type,
             cursor=message.cursor,
+            action=message.action,
+            key=message.key,
+            old_counters=message.old_counters,
             node=link_data
         )
         link = NetworkLink(**resp.node)

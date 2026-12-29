@@ -59,9 +59,6 @@ from byoda.datamodel.table import RowChange
 from byoda.datamodel.data_proxy import DataProxy
 
 
-from byoda.datamodel.pubsub_message import PubSubDataAppendMessage
-from byoda.datamodel.pubsub_message import PubSubDataMutateMessage
-from byoda.datamodel.pubsub_message import PubSubDataDeleteMessage
 from byoda.datamodel.pubsub_message import PubSubDataMessage
 
 from byoda.datatypes import IdType
@@ -735,17 +732,9 @@ class MemberData(dict):
 
             message: PubSubDataMessage
             for message in messages or []:
-                data: dict[str, object]
-                # We run the data through the filters but the filters
-                # work on and return arrays
-                filtered_items: list[dict]
-                if isinstance(message.node, int):
-                    filtered_items = [message.node]
-                else:
-                    filtered_items: list[dict] = DataFilterSet.filter(
-                        updates_filter, [message.node],
-                        data_class.referenced_class
-                    )
+                filtered_items = DataFilterSet.filter(
+                    updates_filter, [message.node], data_class.referenced_class
+                )
                 _LOGGER.debug(
                     'Still have items after filtering',
                     extra=log_data | {'filtered_items': len(filtered_items)}
@@ -754,10 +743,12 @@ class MemberData(dict):
                     data = {
                         'node': item,
                         'cursor': message.cursor,
-                        'filter': message.filter,
+                        'action': message.action.value,
                         'origin_id': message.origin_id,
                         'origin_id_type': message.origin_id_type,
                         'origin_class_name': message.origin_class_name,
+                        'key': message.key,
+                        'old_counters': message.old_counters,
                         'query_id': query_id,
                         'hops': 0,
                     }
@@ -1029,7 +1020,8 @@ class MemberData(dict):
 
     @staticmethod
     async def append_data(server: PodServer, member: Member, class_name: str,
-                          data: dict[str, object], origin_id: UUID | int | None,
+                          data: dict[str, object],
+                          origin_id: UUID | int | str | None,
                           origin_id_type: IdType | None,
                           origin_class_name: str | None,
                           log_data: dict[str, any] = {}
@@ -1088,7 +1080,7 @@ class MemberData(dict):
                 'Using cache for read-only class', extra=log_data
             )
             cache_store: CacheStore = server.cache_store
-            object_count: int = await cache_store.append(
+            change = await cache_store.append_row(
                 member_id, data_class, data, cursor=cursor,
                 origin_id=origin_id, origin_id_type=origin_id_type,
                 origin_class_name=origin_class_name
@@ -1096,7 +1088,7 @@ class MemberData(dict):
             table: Table = cache_store.get_table(member_id, class_name)
         else:
             data_store: DataStore = server.data_store
-            object_count = await data_store.append(
+            change = await data_store.append_row(
                 member_id, data_class, data, cursor=cursor,
                 origin_id=origin_id, origin_id_type=origin_id_type,
             )
@@ -1107,7 +1099,7 @@ class MemberData(dict):
                 'Not performing pubsub updates for test cases',
                 extra=log_data
             )
-            return object_count
+            return 1
 
         # Update the counter for the top-level array
         counter_cache: CounterCache = member.counter_cache
@@ -1122,22 +1114,20 @@ class MemberData(dict):
         for key in keys:
             await counter_cache.update(key, 1, table, None)
 
-        message: PubSubDataAppendMessage = PubSubDataAppendMessage.create(
-            data, data_class, origin_id, origin_id_type, origin_class_name,
-            cursor
-        )
-        pubsub_class: PubSub = data_class.pubsub_class
-        # pubsub_class is None if this function was called by something other
-        # than the byoda app server
-        if pubsub_class:
-            await pubsub_class.send(message)
-        else:
-            _LOGGER.debug(
-                'Not sending PubSubAppend message as there is no pubsub '
-                'instance', extra=log_data
-            )
+        await MemberData._publish_changes(data_class, [change])
+        return 1
 
-        return object_count
+    @staticmethod
+    async def _publish_changes(data_class: SchemaDataArray,
+                               changes: list[RowChange]) -> None:
+        # Task 9 will call _apply_counter_changes before publishing.
+        if (config.debug and config.disable_pubsub
+                or not data_class.pubsub_class):
+            return
+
+        for change in changes:
+            message = PubSubDataMessage.from_change(change, data_class)
+            await data_class.pubsub_class.send(message)
 
     @staticmethod
     def _write_selector(data_class: SchemaDataArray, member: Member,
@@ -1191,11 +1181,13 @@ class MemberData(dict):
         store = (
             server.cache_store if data_class.cache_only else server.data_store
         )
-        return await store.upsert(
+        change = await store.upsert(
             member.member_id, data_class, data, origin, origin_class_name=None,
             allow_insert=allow_insert, allow_update=allow_update,
             required_fields=set(data_class.referenced_class.required_fields),
         )
+        await MemberData._publish_changes(data_class, [change])
+        return change
 
     @staticmethod
     @TRACER.start_as_current_span('MemberData.update')
@@ -1225,7 +1217,6 @@ class MemberData(dict):
         return await MemberData.update_data(
             server, member, data_class, data, selector,
             origin_scope=origin_scope, log_data=log_data,
-            origin_id=auth.id, origin_id_type=auth.id_type,
         )
 
     @staticmethod
@@ -1233,10 +1224,8 @@ class MemberData(dict):
                           data_class: SchemaDataArray, data: dict[str, object],
                           selector: Selector | DataFilterSet, *,
                           origin_scope: Origin | None = None,
-                          origin_id: UUID | int | None = None,
-                          origin_id_type: IdType | None = None,
                           log_data: dict[str, any] = {}) -> int:
-        """Patch the selected rows and publish the existing mutation signal."""
+        """Patch the selected rows and publish each committed change."""
         if isinstance(selector, DataFilterSet):
             selector = Selector.from_filter(selector)
         if selector.kind == SelectorKind.FILTER:
@@ -1260,20 +1249,7 @@ class MemberData(dict):
             'Saving fields of data after mutation',
             extra=log_data | {'fields': len(patch)}
         )
-        if changes and data_class.pubsub_class:
-            message_data = patch
-            if len(changes) == 1:
-                message_data = patch | {
-                    field: changes[0].new[field]
-                    for field in data_class.key_fields
-                }
-            message = PubSubDataMutateMessage.create(
-                message_data, data_class, selector.filter,
-                origin_id=origin_id, origin_id_type=origin_id_type,
-                cursor=changes[0].new_meta.cursor,
-            )
-            await data_class.pubsub_class.send(message)
-
+        await MemberData._publish_changes(data_class, changes)
         return object_count
 
     @staticmethod
@@ -1388,14 +1364,7 @@ class MemberData(dict):
                 counter_cache, table
         )
 
-        message: PubSubDataDeleteMessage = PubSubDataDeleteMessage.create(
-            data_class, data_filter
-        )
-        pubsub_class: PubSub = data_class.pubsub_class
-        # pubsub_class is None if this function was called by something other
-        # than the byoda app server
-        if pubsub_class:
-            await pubsub_class.send(message)
+        await MemberData._publish_changes(data_class, changes)
 
         return object_count
 

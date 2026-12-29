@@ -26,7 +26,6 @@ from byoda.datamodel.pubsub_message import PubSubDataAppendMessage
 from byoda.datamodel.pubsub_message import PubSubDataDeleteMessage
 
 from byoda.datamodel.schema import Schema
-from byoda.datamodel.datafilter import DataFilterSet
 from byoda.datamodel.dataclass import SchemaDataItem
 from byoda.datamodel.pubsub_message import PubSubDataMessage
 
@@ -159,22 +158,25 @@ class TestPubSub(unittest.IsolatedAsyncioTestCase):
 
         data_class: SchemaDataItem = schema.data_classes[MARKER_NETWORK_LINKS]
 
-        test_filter: DataFilterSet = DataFilterSet(
-            {'name': {'eq': 'name'}}
-        )
+        test_data = {
+            'member_id': get_test_uuid(),
+            'relation': 'friend',
+            'created_timestamp': datetime.now(tz=timezone.utc),
+        }
 
         pub: PubSub = PubSub.setup('test', data_class, schema, is_sender=True)
 
         sub: PubSub = PubSub.setup('test', data_class, schema, is_sender=False)
 
         message: PubSubDataDeleteMessage = PubSubDataDeleteMessage.create(
-            data_class, test_filter
+            test_data, data_class
         )
         await pub.send(message)
         values: list[PubSubDataDeleteMessage] = await sub.recv()
 
         value: PubSubDataDeleteMessage = values[0]
         self.assertEqual(value.class_name, data_class.name)
+        self.assertEqual(value.node, test_data)
 
     async def test_one_sender_two_receivers(self) -> None:
         _LOGGER.debug('test_one_sender_two_receivers')

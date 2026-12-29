@@ -40,6 +40,7 @@ from byoda.models.data_api_models import UpdatesResponseModel
 from byoda.models.data_api_models import QueryResponseModel
 
 from byoda.datatypes import IdType
+from byoda.datatypes import PubSubMessageAction
 from byoda.datatypes import DataRequestType
 from byoda.datatypes import IngestStatus
 
@@ -312,7 +313,7 @@ class UpdatesListener:
             'Storing imported asset in cache', extra=log_extra
         )
         result: bool = await self.store_asset_in_cache(
-            edge.node, edge.origin, edge.cursor
+            edge.node, str(edge.origin), edge.cursor
         )
         if result:
             if metrics:
@@ -406,7 +407,8 @@ class UpdatesListener:
                     self.log_extra['origin_id'] = edge.origin_id
                     self.log_extra['origin_id_type'] = edge.origin_id_type
 
-                    if edge.origin_id_type != IdType.MEMBER:
+                    if (edge.origin_id_type != IdType.MEMBER
+                            or edge.action == PubSubMessageAction.DELETE):
                         _LOGGER.debug('Ignoring data', extra=self.log_extra)
                         continue
 
@@ -821,8 +823,9 @@ class UpdateListenerService(UpdatesListener):
 
         metrics: dict[str, Counter | Gauge] = config.metrics
         try:
+            member_id = UUID(origin_id)
             result: bool = await self.asset_cache.add_newest_asset(
-                origin_id, data
+                member_id, data
             )
             if metrics:
                 if result:
@@ -845,7 +848,7 @@ class UpdateListenerService(UpdatesListener):
             return False
 
         self.channel_cache.append_channel(
-            origin_id, {'creator': data['creator']}
+            member_id, {'creator': data['creator']}
         )
         return True
 
