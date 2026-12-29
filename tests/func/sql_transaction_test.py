@@ -107,7 +107,10 @@ class SqlTransactionTests:
 class TestPostgresTransaction(SqlTransactionTests,
                               unittest.IsolatedAsyncioTestCase):
     async def create_store(self) -> PostgresStorage:
-        store = PostgresStorage(postgres_connection_string(), None, None)
+        connection_string = postgres_connection_string()
+        # The test container starts without the pod database.
+        PostgresStorage._create_database(connection_string)
+        store = PostgresStorage(connection_string, None, None)
         store.pool = await store._connect()
         return store
 
