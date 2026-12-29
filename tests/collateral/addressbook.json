@@ -127,6 +127,7 @@
                 }
             },
             "network_invites": {
+                "x-byoda-origin-key": true,
                 "x-byoda-accesscontrol": {
                     "member": {
                         "permissions": ["read", "update", "delete", "append", "subscribe"]
@@ -141,6 +142,7 @@
                 }
             },
             "network_links_inbound": {
+                "x-byoda-origin-key": true,
                 "x-byoda-accesscontrol": {
                     "member": {
                         "permissions": ["read", "update", "delete", "append", "subscribe"]
@@ -209,6 +211,7 @@
                 }
             },
             "asset_reactions_received": {
+                "x-byoda-origin-key": true,
                 "x-byoda-accesscontrol": {
                     "member": {
                         "permissions": ["read", "update", "delete", "append", "subscribe"]
@@ -485,6 +488,7 @@
                 "required": ["created_timestamp", "member_id", "relation"]
             },
             "messages": {
+                "x-byoda-origin-key": true,
                 "x-byoda-accesscontrol": {
                     "member": {
                         "permissions": ["read", "update", "delete", "append", "subscribe"]

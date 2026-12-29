@@ -50,6 +50,9 @@ MARKER_OBSOLETE: str = 'x-byoda-obsolete'
 # The property used to specify access controls for data classes
 MARKER_ACCESS_CONTROL: str = 'x-byoda-accesscontrol'
 
+# Include the authenticated origin in an array's key
+MARKER_ORIGIN_KEY: str = 'x-byoda-origin-key'
+
 # How many records should a Data query return by default
 DEFAULT_QUERY_SIZE: int = 40
 

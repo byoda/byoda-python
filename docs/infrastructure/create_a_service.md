@@ -109,6 +109,7 @@ IF the type is "array" then the following keys are supported:
 
 - description: Required field. What the data stored in this property is used for
 - #accesscontrol: Optional field. See below for more information
+- `x-byoda-origin-key`: Set to `true` to include the authenticated writer's ID and ID type in the array's key. This is required for arrays at the root and in `$defs` that grant `append`, `update` or `delete` to any entity other than `member`. Member-only arrays may also set it. Fields named `id`, `id_type` or `cursor` are reserved on marked arrays.
 - items: must be an object with a key with one of these two values:
   - type: must be "string" or "integer"
   - $ref: a string that must match one of the classes defined under $defs (see below)
@@ -119,14 +120,16 @@ A data structure under $defs must have the following keys:
 - $schema: Must be set to "https://json-schema.org/draft-07/schema#"
 - description: What the data stored in this class is used for
 - type: must be "object"
-- #properties: optional field with a list of strings. Each string must be one of the supported values:
-  - primary_key: use this field to match nested objects to this object. Only one field in an object can have this property set
-  - index: maintain an index for this field
-  - counter: maintain counters for this field. Only supported for fields of type UUID and string
 - properties: must be a dict with as keys the different properties of the class. Each property must have keys:
   - description: What the data stored in this property is used for
   - type: must be a scalar, ie. "string" or "number" or an array.
   - format: any value for this key is used for data validation but is not translated into the Data API
+
+Each field can also have an optional `x-byoda-properties` list with these values.
+
+- `primary_key` marks a required scalar field other than a floating-point `number`. Several fields in an object may carry this marker. Together they form the compound key used for upserts.
+- `index` maintains an index for the field.
+- `counter` maintains counters for fields of type UUID and string.
 
 There are some data structures that the BYODA pod uses for various purposes. These data structures are required to be present in your service schema with the corresponding fields and data types.
 Several data structures are required to be defined directly under the root of the JSON Schema. These can be copied
