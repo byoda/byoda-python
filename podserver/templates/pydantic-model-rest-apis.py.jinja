@@ -265,7 +265,7 @@ async def {{ data_class.name }}_append_{{ data_class.service_id }}_{{ data_class
         return await MemberData.append(
             service_id, class_name, append.query_id, append.depth,
             append.remote_member_id, append.data.model_dump(), host, auth,
-            append.origin_class_name, log_data=log_data,
+            origin_class_name=append.origin_class_name, log_data=log_data,
         )
     except ByodaDuplicateKeyError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc

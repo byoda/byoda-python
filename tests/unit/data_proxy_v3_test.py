@@ -790,6 +790,15 @@ class TestDataProxyWrites(unittest.IsolatedAsyncioTestCase):
         self.member.data.add_log_entry.assert_awaited_once()
         self.transport.assert_not_called()
 
+    async def test_local_append_passes_origin_class_name(self):
+        self.local_append.return_value = 1
+        response = await self.post_append(
+            MEMBER_ID, depth=0, origin_class_name='source'
+        )
+        self.assertEqual(response.status_code, 200)
+        args = self.local_append.await_args.args
+        self.assertEqual(args[6], 'source')
+
 
 if __name__ == '__main__':
     unittest.main()
