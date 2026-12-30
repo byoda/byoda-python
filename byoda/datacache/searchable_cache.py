@@ -475,7 +475,8 @@ class SearchableCache:
 
         log_data['asset_id'] = asset_id
 
-        asset_edge = self._with_typed_origin(asset_edge)
+        # Update in place: callers read the stored cursor from asset_edge.
+        asset_edge.update(self._with_typed_origin(asset_edge))
         member_id: UUID | str | None = asset_edge.get('origin_id')
         if (not member_id
                 or asset_edge.get('origin_id_type') != IdType.MEMBER.value):
