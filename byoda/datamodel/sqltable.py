@@ -9,7 +9,6 @@ Class for SQL tables generated based on data classes
 
 import re
 
-from copy import copy
 from hashlib import sha256
 from uuid import UUID
 from typing import Self
@@ -33,7 +32,7 @@ from byoda.datamodel.table import CACHE_COLUMNS
 from byoda.datamodel.table import CACHE_EXPIRE_COLUMN
 from byoda.datamodel.table import CACHE_ORIGIN_CLASS_COLUMN
 
-from byoda.datatypes import IdType
+from byoda.datatypes import IdType, PagingMode
 from byoda.datatypes import DataType
 from byoda.datatypes import CounterFilter
 from byoda.datatypes import DataOperationType
@@ -43,7 +42,7 @@ from byoda.datamodel.dataclass import SchemaDataScalar
 from byoda.datamodel.dataclass import SchemaDataArray
 
 from byoda.datamodel.datafilter import DataFilterSet
-from byoda.datamodel.origin import Origin, canonical_id
+from byoda.datamodel.origin import Origin
 from byoda.datamodel.origin import canonicalise_key_values
 from byoda.datamodel.selector import Selector, SelectorKind
 
@@ -383,7 +382,7 @@ class SqlTable(Table):
             if (column_name in META_COLUMNS
                     or column_name == 'rowid'
                     or column_name in CACHE_COLUMNS):
-                if value:
+                if value is not None:
                     meta[column_name] = value
                 continue
 
@@ -460,6 +459,13 @@ class SqlTable(Table):
                     raise
 
         return value
+
+    def get_cursor_hash(self, data: dict, origin: Origin | None) -> str:
+        """Hash the values as they will be stored in this table."""
+        return Table.get_cursor_hash({
+            name: self.convert_to_storage_type(column, data[name])
+            for name, column in self.columns.items() if name in data
+        }, origin)
 
     def sql_insert_values_clause(
         self, data: dict[str, object], cursor: str, origin_id: UUID | None,
@@ -609,26 +615,12 @@ class ObjectSqlTable(SqlTable):
 
         return required_fields
 
-    def get_cursor_hash(self, data: dict[str, object], origin_member_id: UUID
-                        ) -> str:
-        '''
-        Returns the cursor for the data. The cursor can be used
-        to select the data from the table
-
-        :param data: the data for the object
-        :param origin_member_id: the member_id of the member that provided
-        the data
-        :returns: str
-        '''
-
-        return Table.get_cursor_hash(
-            data, origin_member_id, self.required_fields
-        )
-
     async def query(self, data_filter_set: DataFilterSet = None,
                     first: int = None, after: int = None,
                     fields: set[str] | None = None,
                     meta_filters: DataFilterSet | None = None,
+                    paging: PagingMode = PagingMode.CURSOR,
+                    after_rowid: int | None = None,
                     ) -> list[QueryResult] | None:
         '''
         Get the data from the table. As this is an object table,
@@ -636,7 +628,7 @@ class ObjectSqlTable(SqlTable):
 
         :param data_filter_set: filters to apply to the SQL query
         :param first: number of objects to return
-        :param after: offset to start returning objects from
+        :param after: content cursor to start returning objects after
 
         :returns: list of tuples of the data and its metadata
         '''
@@ -660,14 +652,22 @@ class ObjectSqlTable(SqlTable):
 
         query_fields = query_fields.rstrip(', ')
 
-        if not query_fields:
+        if query_fields:
+            query_fields += ', ' + ', '.join(META_COLUMNS)
+        else:
             query_fields = '*'
 
         stmt: str = (
             f'SELECT rowid, {query_fields} FROM {self.storage_table_name} '
         )
+        parameters = None
+        if paging == PagingMode.ROWID and after_rowid is not None:
+            placeholder = self.sql_store.get_named_placeholder('after_rowid')
+            stmt += f'WHERE rowid > {placeholder}'
+            parameters = {'after_rowid': after_rowid}
+
         rows = await self.sql_store.execute(
-            stmt, member_id=self.member_id, data=None,
+            stmt, member_id=self.member_id, data=parameters,
             autocommit=False, fetchall=True
         )
 
@@ -810,17 +810,6 @@ class ArraySqlTable(SqlTable):
 
         return self.referenced_class.required_fields
 
-    def get_cursor_hash(self, data: dict[str, object], origin_memeber_id: UUID
-                        ) -> str:
-        '''
-        Returhs the cursor (hash) for the required fields of the data
-        '''
-
-        if not self.referenced_class:
-            raise ValueError('This array does not reference objects')
-
-        return self.referenced_class.get_cursor_hash(data, origin_memeber_id)
-
     def counter_storage_value(self, field: str, value: object) -> object:
         """Use the stored representation without rounding a comparison."""
         column = self.columns[field]
@@ -868,6 +857,8 @@ class ArraySqlTable(SqlTable):
                     first: int = None, after: str = None,
                     fields: set[str] | None = None,
                     meta_filters: DataFilterSet | None = None,
+                    paging: PagingMode = PagingMode.CURSOR,
+                    after_rowid: int | None = None,
                     ) -> list[QueryResult] | None:
         '''
         Get one of more rows from the table normalized to the
@@ -875,9 +866,11 @@ class ArraySqlTable(SqlTable):
 
         :param data_filter_set: filters to apply to the SQL query
         :param first: number of objects to return
-        :param after: offset to start returning objects from
+        :param after: content cursor to start returning objects after
         :param fields: fields to include in the response
         :param meta_filters: filters to apply to the metadata
+        :param paging: pagination boundary type
+        :param after_rowid: optional row ID boundary for ROWID pagination
         :returns: list of tuples of the data and its metadata
         '''
 
@@ -891,7 +884,9 @@ class ArraySqlTable(SqlTable):
 
         query_fields = query_fields.rstrip(', ')
 
-        if not query_fields:
+        if query_fields:
+            query_fields += ', ' + ', '.join(META_COLUMNS)
+        else:
             query_fields = '*'
 
         stmt: str = (
@@ -911,10 +906,11 @@ class ArraySqlTable(SqlTable):
         if expressions:
             stmt += 'WHERE ' + ' AND '.join(expressions)
 
-        if after:
+        if after or (paging == PagingMode.ROWID and after_rowid is not None):
             try:
                 stmt = await self._add_cursor_to_query(
-                    stmt, placeholders, after, bool(expressions)
+                    stmt, placeholders, after, bool(expressions),
+                    paging=paging, after_rowid=after_rowid,
                 )
             except FileNotFoundError:
                 # Cursor was not found in the table
@@ -953,54 +949,35 @@ class ArraySqlTable(SqlTable):
         return results
 
     async def _add_cursor_to_query(self, stmt: str,
-                                   placeholders: dict[str, object], after: str,
-                                   has_where: bool) -> str:
-        '''
-        Adds to SQL query to return rows after the specified cursor. Updates
-        provided 'placeholders' dict with value for the 'rowid' meta-column
-
-        :param stmt: SQL statement to add the cursor to
-        :param placeholders: placeholders for the SQL statement
-        :param after: cursor to return rows after
-        :param has_where: whether the statement already has a WHERE clause
-        :returns: the updated SQL statement
-        '''
-
-        cursor_stmt: str = stmt
-        if has_where:
-            cursor_stmt += ' AND '
-        else:
-            cursor_stmt += 'WHERE '
-
-        placeholder: str = self.sql_store.get_named_placeholder('cursor')
-        cursor_stmt += f'cursor = {placeholder} LIMIT 1'
-        cursor_placeholders: dict[str, str] = copy(placeholders)
-        cursor_placeholders['cursor'] = after
-
-        rows = await self.sql_store.execute(
-            cursor_stmt, member_id=self.member_id,
-            data=cursor_placeholders, autocommit=False, fetchall=True
-        )
-
-        updated_stmt: str = stmt
-        if rows:
-            if has_where:
-                updated_stmt += ' AND '
-            else:
-                updated_stmt += 'WHERE '
-
-            placeholder: str = self.sql_store.get_named_placeholder('rowid')
-            updated_stmt += f'rowid > {placeholder} '
-            placeholders['rowid'] = rows[0]['rowid']
-        else:
-            _LOGGER.debug(
-                f'Cursor {after} not found in table {self.storage_table_name}'
+                                   placeholders: dict[str, object],
+                                   after: str | None, has_where: bool,
+                                   paging: PagingMode = PagingMode.CURSOR,
+                                   after_rowid: int | None = None) -> str:
+        """Apply the row-ID boundary, resolving a content cursor if needed."""
+        conjunction = ' AND ' if has_where else ' WHERE '
+        if paging != PagingMode.ROWID or after_rowid is None:
+            placeholder = self.sql_store.get_named_placeholder('cursor')
+            cursor_stmt = (
+                f'{stmt}{conjunction}cursor = {placeholder} '
+                'ORDER BY rowid ASC LIMIT 1'
             )
-            raise FileNotFoundError('Cursor not fonund in table')
+            rows = await self.sql_store.execute(
+                cursor_stmt, member_id=self.member_id,
+                data=placeholders | {'cursor': after},
+                autocommit=False, fetchall=True,
+            )
+            if not rows:
+                _LOGGER.debug(
+                    f'Cursor {after} not found in {self.storage_table_name}'
+                )
+                raise FileNotFoundError('Cursor not found in table')
+            after_rowid = rows[0]['rowid']
 
-        return updated_stmt
+        placeholder = self.sql_store.get_named_placeholder('after_rowid')
+        placeholders['after_rowid'] = after_rowid
+        return f'{stmt}{conjunction}rowid > {placeholder}'
 
-    async def append(self, data: dict[str, object], cursor: str,
+    async def append(self, data: dict[str, object], cursor: str | None,
                      origin_id: UUID | int | str | None,
                      origin_id_type: IdType | None,
                      origin_class_name: str | None) -> RowChange:
@@ -1013,8 +990,12 @@ class ArraySqlTable(SqlTable):
             raise ByodaValueError(
                 f'An origin is required for {self.class_name}'
             )
+        origin = None
         if origin_id is not None and origin_id_type is not None:
-            origin_id = canonical_id(origin_id)
+            origin = Origin.from_columns(origin_id_type.value, origin_id)
+            origin_id = origin.id
+        if cursor is None:
+            cursor = self.get_cursor_hash(data, origin)
 
         values_stmt, values = self.sql_insert_values_clause(
             data=data, cursor=cursor,
@@ -1075,16 +1056,7 @@ class ArraySqlTable(SqlTable):
         missing_fields = set(required_fields) - data.keys()
         try_insert = allow_insert and not missing_fields
         if try_insert:
-            # Hash the same value representations that SELECT will return.
-            stored_data = {
-                name: self.convert_to_storage_type(
-                    self.columns[name], data[name]
-                )
-                for name in self.required_fields if name in data
-            }
-            cursor = Table.get_cursor_hash(
-                stored_data, origin.id, self.required_fields
-            )
+            cursor = self.get_cursor_hash(data, origin)
             insert_clause, insert_values = self.sql_insert_values_clause(
                 data, cursor, origin.id, origin.id_type, origin_class_name,
             )
@@ -1136,8 +1108,7 @@ class ArraySqlTable(SqlTable):
                     merged[name] = value
 
             values[META_CURSOR_COLUMN] = Table.get_cursor_hash(
-                merged, old_meta.origin.id if old_meta.origin else None,
-                self.required_fields,
+                merged, old_meta.origin
             )
             if self.cache_only:
                 values[CACHE_EXPIRE_COLUMN] = (
@@ -1242,16 +1213,13 @@ class ArraySqlTable(SqlTable):
             f'WHERE rowid = {placeholder("rowid")} RETURNING rowid, *'
         )
 
-        cursor_fields = list(self.columns)
         changes = []
         async with self.sql_store.transaction(self.member_id) as txn:
             rows = await txn.execute(select, select_values, fetchall=True)
             for row in rows:
                 old, old_meta = row_to_change_side(self, row)
                 values[META_CURSOR_COLUMN] = Table.get_cursor_hash(
-                    old | patch,
-                    old_meta.origin.id if old_meta.origin else None,
-                    cursor_fields,
+                    old | patch, old_meta.origin,
                 )
                 values['rowid'] = row['rowid']
                 updated = await txn.execute(update, values, fetchall=False)

@@ -37,7 +37,7 @@ class SqlUpsertTests:
             'target_type': 'member',
             'target_id': str(uuid4()),
             'relation': 'like',
-            'score': 1,
+            'score': 1.0,
         }
         self.key = {
             name: self.data[name] for name in ('target_type', 'target_id')
@@ -146,15 +146,10 @@ class SqlUpsertTests:
         self.assertEqual(await self.rows(), [])
 
     async def test_cursor_from_merged_row(self) -> None:
-        table = self.store('test_votes').get_table(
-            self.member.member_id, 'test_votes'
-        )
         created = await self.upsert(self.data)
         self.assertEqual(
             created.new_meta.cursor,
-            Table.get_cursor_hash(
-                self.data, self.origin.id, table.required_fields
-            ),
+            Table.get_cursor_hash(self.data, self.origin),
         )
         updated = await self.upsert(
             self.key | {'relation': 'dislike'}, origin=self.remote,
@@ -162,9 +157,7 @@ class SqlUpsertTests:
         merged = self.data | {'relation': 'dislike'}
         self.assertEqual(
             updated.new_meta.cursor,
-            Table.get_cursor_hash(
-                merged, self.origin.id, table.required_fields
-            ),
+            Table.get_cursor_hash(merged, self.origin),
         )
 
     async def test_concurrent_first_upserts(self) -> None:
@@ -203,7 +196,11 @@ class SqlUpsertTests:
             self.key | {'score': 2}, name, origin_class_name='other',
         )
         self.assertNotIn('expires', updated.new)
-        self.assertEqual(updated.new_meta, created.new_meta)
+        self.assertEqual(updated.new_meta.origin, created.new_meta.origin)
+        self.assertEqual(
+            updated.new_meta.origin_class_name, created.new_meta.origin_class_name
+        )
+        self.assertNotEqual(updated.new_meta.cursor, created.new_meta.cursor)
         row, = await self.rows(name)
         self.assertGreaterEqual(row['expires'], before + table.expires_after)
         self.assertEqual(row['origin_class_name'], 'source')

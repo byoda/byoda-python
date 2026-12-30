@@ -137,10 +137,7 @@ class TestDirectoryApis(unittest.IsolatedAsyncioTestCase):
                 BurstMonetization()
             ).as_dict()
         }
-        asset_cursor: str = SqlTable.get_cursor_hash(
-            asset, None, list(asset.keys())
-        )
-        await asset_table.append(asset, asset_cursor, None, None, None)
+        await asset_table.append(asset, None, None, None, None)
 
         config.server.whitelist_dir = TEST_DIR
 
@@ -155,9 +152,8 @@ class TestDirectoryApis(unittest.IsolatedAsyncioTestCase):
         key_table: SqlTable = data_store.get_table(
             member.member_id, RESTRICTED_CONTENT_KEYS_TABLE
         )
-        cursor: str = SqlTable.get_cursor_hash(data, None, list(data.keys()))
         await key_table.append(
-            data, cursor, origin_id=None, origin_id_type=None,
+            data, None, origin_id=None, origin_id_type=None,
             origin_class_name=None
         )
 

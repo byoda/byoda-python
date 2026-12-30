@@ -139,9 +139,8 @@ class TestDirectoryApis(unittest.IsolatedAsyncioTestCase):
             'not_before': datetime.now(tz=timezone.utc) - timedelta(days=1)
         }
 
-        cursor: str = Table.get_cursor_hash(data, None, list(data.keys()))
         await key_table.append(
-            data, cursor, origin_id=None, origin_id_type=None,
+            data, None, origin_id=None, origin_id_type=None,
             origin_class_name=None
         )
 

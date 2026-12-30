@@ -18,7 +18,6 @@ from enum import Enum
 from copy import copy
 from uuid import UUID
 from typing import Self
-from hashlib import sha256
 from typing import TypeVar
 
 from datetime import datetime
@@ -29,6 +28,7 @@ from logging import getLogger
 from urllib.parse import urlparse
 from urllib.parse import ParseResult
 
+from byoda.datamodel.origin import Origin
 from byoda.datatypes import RightsEntityType
 from byoda.datatypes import DataOperationType
 from byoda.datatypes import DataType
@@ -598,27 +598,11 @@ class SchemaDataObject(SchemaDataItem):
 
         return data
 
-    def get_cursor_hash(self, data: dict, origin_id: UUID | str | None) -> str:
-        '''
-        Helper function to generate cursors for objects based on the
-        stringified values of the required fields of object
+    def get_cursor_hash(self, data: dict, origin: Origin | None) -> str:
+        """Hash the complete object and its origin."""
+        from byoda.datamodel.table import Table
 
-        :param data: the data to generate the cursor for
-        :param origin_id: the origin ID to include in the cursor
-        :returns: the cursor
-        '''
-
-        hash_gen: bytes = sha256()
-        for field_name in self.required_fields:
-            value: bytes = str(data.get(field_name, '')).encode('utf-8')
-            hash_gen.update(value)
-
-        if origin_id:
-            hash_gen.update(str(origin_id).encode('utf-8'))
-
-        cursor: str = hash_gen.hexdigest()
-
-        return cursor[0:8]
+        return Table.get_cursor_hash(data, origin)
 
     async def authorize_access(self, operation: DataOperationType,
                                auth: RequestAuth, service_id: int, depth: int
@@ -808,23 +792,12 @@ class SchemaDataArray(SchemaDataItem):
 
         return result
 
-    def get_cursor_hash(self, data: dict[str, object], origin_member_id: UUID
-                        ) -> str:
-        '''
-        Creates a hash of the required fields in the data that. This cursor
-        is used for pagination of data in the array
-
-        :param data: the data to create the cursor for
-        :param origin_member_id: the member ID of the member that stores the
-        data
-        :returns: the cursor hash
-        :raises: ValueError
-        '''
-
+    def get_cursor_hash(self, data: dict, origin: Origin | None) -> str:
+        """Hash the complete array item and its origin."""
         if not self.referenced_class:
             raise ValueError('This class does not reference objects')
 
-        return self.referenced_class.get_cursor_hash(data, origin_member_id)
+        return self.referenced_class.get_cursor_hash(data, origin)
 
     async def authorize_access(self, operation: DataOperationType,
                                auth: RequestAuth, service_id: int, depth: int

@@ -142,7 +142,8 @@ class TestRestDataApis(unittest.IsolatedAsyncioTestCase):
         self.assertIsNotNone(data)
         self.assertEqual(data['total_count'], 1)
         edge = data['edges'][0]
-        self.assertEqual(edge['origin'], str(member_id))
+        self.assertEqual(edge['origin_id'], str(member_id))
+        self.assertEqual(edge['host_member_id'], str(member_id))
         node = edge['node']
         self.assertEqual(node['sender_id'], str(member_id))
 
@@ -240,8 +241,8 @@ class TestRestDataApis(unittest.IsolatedAsyncioTestCase):
             remote_member_id=DATHES_POD_MEMBER_ID
         )
         self.assertIsNotNone(result)
-        origins: set[str] = set([edge['origin'] for edge in result['edges']])
-        self.assertNotIn(member_id, origins)
+        hosts = {edge['host_member_id'] for edge in result['edges']}
+        self.assertNotIn(str(member_id), hosts)
 
         await call_data_api(
             BYOTUBE_SERVICE_ID, 'public_assets', action=DataRequestType.APPEND,

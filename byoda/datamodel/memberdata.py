@@ -62,7 +62,7 @@ from byoda.datamodel.data_proxy import DataProxy
 
 from byoda.datamodel.pubsub_message import PubSubDataMessage
 
-from byoda.datatypes import IdType
+from byoda.datatypes import IdType, PagingMode
 from byoda.datatypes import DataType
 from byoda.datatypes import DataRequestType
 from byoda.datatypes import NetworkLink
@@ -375,17 +375,10 @@ class MemberData(dict):
 
         member: Member = self.member
 
-        required_fields: list[str] = await MemberData.get_required_field_names(
-            member.service_id, class_name
-        )
-        cursor: str = Table.get_cursor_hash(
-            data, member.member_id, required_fields
-        )
-
         schema: Schema = member.schema
         data_class: SchemaDataArray = schema.data_classes[MARKER_DATA_LOGS]
         await data_store.append(
-            self.member.member_id, data_class, data, cursor,
+            self.member.member_id, data_class, data, None,
             auth.id, auth.id_type
         )
 
@@ -467,6 +460,13 @@ class MemberData(dict):
         account: Account = server.account
         member: Member = await account.get_membership(service_id)
 
+        paging = PagingMode.CURSOR
+        if depth == 0 and origin_member_id in (None, member.member_id):
+            paging = PagingMode.ROWID
+        after_rowid = query.after_rowid
+        if after_rowid is not None and paging == PagingMode.CURSOR:
+            raise ByodaValueError('after_rowid requires a single-pod query')
+
         # We want to know who send us the query so that if we have to
         # proxy, we don't proxy the message back to the sender
         sending_member_id: UUID = auth.member_id
@@ -493,7 +493,7 @@ class MemberData(dict):
                 )
 
             timestamp = timestamp.replace(tzinfo=timezone.utc)
-            if timestamp - datetime.now(timezone.utc) > QUERY_EXPIRATION:
+            if abs(timestamp - datetime.now(timezone.utc)) > QUERY_EXPIRATION:
                 _LOGGER.debug(
                     f'TTL of {RECURSIVE_QUERY_TTL} seconds expired, '
                     'not proxying this request', extra=log_data
@@ -553,17 +553,8 @@ class MemberData(dict):
                 await MemberData._get_data_from_pods_recursively(
                     member, class_name, query, sending_member_id, log_data
                 )
-            data_item: dict[str, object]
             for data_item in remote_data:
-                modeled_data: dict[str, object] = class_ref.model_validate(
-                    data_item['node']
-                )
-                edge_data: any = edge_class_ref(
-                    cursor=data_item['cursor'], origin=data_item['origin'],
-                    node=data_item['node']
-                )
-
-                all_data.append(edge_data)
+                all_data.append(edge_class_ref.model_validate(data_item))
 
             if remote_member_id:
                 # Recursive queries specifying remote_member_id should
@@ -574,14 +565,15 @@ class MemberData(dict):
                 )
                 return all_data
 
-        # We ask for 'query.first + 1' as we want to know if there are
-        # more items available for pagination
+        # Request one extra row to detect whether another page exists.
+        limit = first + 1 if first is not None else None
         with TRACER.start_as_current_span('MemberData.get from cache store'):
             if data_class.cache_only:
                 cache_store: CacheStore = server.cache_store
                 data: list[QueryResult] = await cache_store.query(
                     member.member_id, data_class, filter_set,
-                    first + 1, after, fields
+                    limit, after, fields,
+                    paging=paging, after_rowid=after_rowid,
                 ) or []
                 log_data['items_retrieved'] = len(data)
                 _LOGGER.debug(
@@ -591,7 +583,8 @@ class MemberData(dict):
                 data_store: DataStore = server.data_store
                 data: list[QueryResult] = await data_store.query(
                     member.member_id, data_class, filter_set,
-                    first + 1, after, fields
+                    limit, after, fields,
+                    paging=paging, after_rowid=after_rowid,
                 ) or []
                 log_data['items_retrieved'] = len(data)
                 _LOGGER.debug(
@@ -599,9 +592,6 @@ class MemberData(dict):
                 )
 
         with TRACER.start_as_current_span('MemberData.get collect'):
-            # TODO: see how we can return metadata for the retrieved data
-            # even if we have retrieved recursive data that does not
-            # include metadata
             data_item: ResultData
             for data_item, meta_data in data:
                 modeled_data: dict[str, object] = class_ref.model_validate(
@@ -610,8 +600,16 @@ class MemberData(dict):
                 # results for queries for 'objects' may not have a cursor
                 cursor: str = meta_data.get('cursor', '')
                 log_data['cursor'] = cursor
+                if meta_data.get('id_type') and meta_data.get('id'):
+                    origin = Origin.from_columns(
+                        meta_data['id_type'], meta_data['id']
+                    )
+                else:
+                    origin = Origin(IdType.MEMBER, str(member.member_id))
                 edge_data = edge_class_ref(
-                    cursor=cursor, origin=member.member_id, node=modeled_data
+                    cursor=cursor, rowid=meta_data.get('rowid'),
+                    origin_id=origin.id, origin_id_type=origin.id_type,
+                    host_member_id=member.member_id, node=modeled_data,
                 )
                 all_data.append(edge_data)
                 _LOGGER.debug('Adding item to results', extra=log_data)
@@ -1070,22 +1068,13 @@ class MemberData(dict):
 
         _LOGGER.debug('Appending data', extra=log_data)
 
-        required_field_names: list[str] = \
-            await MemberData.get_required_field_names(
-                member.service_id, class_name
-            )
-
-        cursor: str = Table.get_cursor_hash(
-            data, member_id, required_field_names
-        )
-
         if data_class.cache_only:
             _LOGGER.debug(
                 'Using cache for read-only class', extra=log_data
             )
             cache_store: CacheStore = server.cache_store
             change = await cache_store.append_row(
-                member_id, data_class, data, cursor=cursor,
+                member_id, data_class, data, cursor=None,
                 origin_id=origin_id, origin_id_type=origin_id_type,
                 origin_class_name=origin_class_name
             )
@@ -1093,7 +1082,7 @@ class MemberData(dict):
         else:
             data_store: DataStore = server.data_store
             change = await data_store.append_row(
-                member_id, data_class, data, cursor=cursor,
+                member_id, data_class, data, cursor=None,
                 origin_id=origin_id, origin_id_type=origin_id_type,
             )
             table: Table = data_store.get_table(member_id, class_name)

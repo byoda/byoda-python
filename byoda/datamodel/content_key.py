@@ -215,15 +215,8 @@ class ContentKey:
 
             table = self.table
 
-        required_fields: list[str] = [
-            field.name for field in table.columns.values()
-            if field.required
-        ]
-        data: dict[str, object] = self.as_dict()
-        cursor: str = Table.get_cursor_hash(data, None, required_fields)
-
         await table.append(
-            self.as_dict(), cursor, origin_id=None, origin_id_type=None,
+            self.as_dict(), None, origin_id=None, origin_id_type=None,
             origin_class_name=None
         )
 

@@ -31,11 +31,11 @@ from websockets.exceptions import ConnectionClosedOK
 from prometheus_client import Counter
 from prometheus_client import Gauge
 
-from byoda.datamodel.memberdata import EdgeResponse as Edge
 
 from byoda.datamodel.network import Network
 from byoda.datamodel.member import Member
 
+from byoda.models.data_api_models import EdgeResponse as Edge
 from byoda.models.data_api_models import UpdatesResponseModel
 from byoda.models.data_api_models import QueryResponseModel
 
@@ -262,6 +262,9 @@ class UpdatesListener:
 
     async def _process_asset_edge(self, edge: Edge, log_extra: dict[str, any],
                                   metrics: dict[str, object]) -> bool:
+        if edge.origin_id_type != IdType.MEMBER:
+            return False
+
         creator: str | None = edge.node.get('creator')
         ingest_status: str | None = edge.node.get('ingest_status')
 
@@ -313,7 +316,7 @@ class UpdatesListener:
             'Storing imported asset in cache', extra=log_extra
         )
         result: bool = await self.store_asset_in_cache(
-            edge.node, str(edge.origin), edge.cursor
+            edge.node, edge.origin_id, edge.cursor
         )
         if result:
             if metrics:
@@ -343,7 +346,6 @@ class UpdatesListener:
         :returns: (none)
         :raises: RuntimeError if we give up trying to connect to the remote
         '''
-
         _LOGGER.debug('Initiating listening to updates', extra=self.log_extra)
 
         task_group.start_soon(self.get_updates)
@@ -825,7 +827,7 @@ class UpdateListenerService(UpdatesListener):
         try:
             member_id = UUID(origin_id)
             result: bool = await self.asset_cache.add_newest_asset(
-                member_id, data
+                member_id, data, host_member_id=self.remote_member_id
             )
             if metrics:
                 if result:

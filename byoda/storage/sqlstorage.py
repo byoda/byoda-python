@@ -30,7 +30,7 @@ from byoda.datatypes import AnyScalarType
 from byoda.datatypes import MemberInfo
 from byoda.datatypes import MemberStatus
 
-from byoda.datatypes import IdType
+from byoda.datatypes import IdType, PagingMode
 
 Member = TypeVar('Member')
 Schema = TypeVar('Schema')
@@ -297,7 +297,9 @@ class Sql(ABC):
                     filters: DataFilterSet = None,
                     first: int = None, after: str = None,
                     fields: set[str] | None = None,
-                    meta_filters: DataFilterSet | None = None
+                    meta_filters: DataFilterSet | None = None,
+                    paging: PagingMode = PagingMode.CURSOR,
+                    after_rowid: int | None = None
                     ) -> list[QueryResult] | None:
         '''
         Execute the query on the SqlTable for the member_id and class_name
@@ -306,17 +308,18 @@ class Sql(ABC):
         :param class_name: the name of the data_class that we query from
         :param filters: filters to apply to the query
         :param first: number of records to return
-        :param after: pagination cursor
+        :param after: content cursor to return records after
         :param fields: fields to include in the response
         :param meta_filters: filters to apply to the metadata
-        'parent' data class
+        :param paging: pagination boundary type
+        :param after_rowid: optional row ID boundary for ROWID pagination
         '''
 
         sql_table: SqlTable = self.get_table(member_id, class_name)
 
         return await sql_table.query(
             filters, first=first, after=after, fields=fields,
-            meta_filters=meta_filters
+            meta_filters=meta_filters, paging=paging, after_rowid=after_rowid
         )
 
     async def mutate(self, member_id: UUID, class_name: str,
@@ -368,11 +371,6 @@ class Sql(ABC):
                          origin_class_name: str | None) -> RowChange:
         """Append a row and return its stored data and metadata."""
         sql_table = self.get_table(member_id, class_name)
-
-        if cursor is None:
-            cursor = Table.get_cursor_hash(
-                data, member_id, sql_table.required_fields
-            )
 
         return await sql_table.append(
             data, cursor, origin_id, origin_id_type, origin_class_name

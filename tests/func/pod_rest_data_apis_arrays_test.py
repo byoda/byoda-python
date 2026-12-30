@@ -545,6 +545,18 @@ class TestRestDataApis(unittest.IsolatedAsyncioTestCase):
                 action=DataRequestType.QUERY, first=batch_size,
                 auth_header=member_auth_header, app=APP
             )
+        end_rowid: int = first_batch['page_info']['end_rowid']
+        self.assertEqual(end_rowid, first_batch['edges'][-1]['rowid'])
+        rowid_batch = await call_data_api(
+            service_id, class_name, test=self,
+            action=DataRequestType.QUERY, first=batch_size,
+            data={'after_rowid': end_rowid},
+            auth_header=member_auth_header, app=APP,
+        )
+        self.assertEqual(
+            rowid_batch['edges'], all_data['edges'][batch_size:2 * batch_size]
+        )
+
         after: str = first_batch['page_info']['end_cursor']
         self.assertEqual(after, all_data['edges'][19]['cursor'])
 
@@ -582,7 +594,13 @@ class TestRestDataApis(unittest.IsolatedAsyncioTestCase):
         )
 
         self.assertEqual(len(fields_batch['edges']), batch_size)
-        for edge in fields_batch['edges'] or []:
+        for edge, full in zip(fields_batch['edges'], rowid_batch['edges']):
+            for field in ('rowid', 'cursor', 'origin_id', 'origin_id_type',
+                          'host_member_id'):
+                self.assertEqual(edge[field], full[field])
+            self.assertEqual(edge['origin_id'], edge['host_member_id'])
+            self.assertEqual(edge['origin_id_type'], IdType.MEMBER.value)
+
             node: str = edge['node']
 
             # requested field

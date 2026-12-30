@@ -8,7 +8,7 @@ Non-specific data types
 
 # flake8: noqa=E221
 
-from enum import Enum
+from enum import Enum, StrEnum
 from uuid import UUID
 from typing import Self
 from typing_extensions import TypeAliasType
@@ -115,6 +115,11 @@ class ClaimStatus(Enum):
     ACCEPTED    = 'accepted'     # when claim is accepted
     WITHDRAWN   = 'withdrawn'    # when previously accepted claim is withdrawn
     REJECTED    = 'rejected'     # when a submitted claim is rejected
+
+
+class PagingMode(StrEnum):
+    CURSOR = 'cursor'
+    ROWID = 'rowid'
 
 
 class IdType(Enum):

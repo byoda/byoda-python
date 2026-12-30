@@ -103,11 +103,6 @@ def check_fields(v: set[str]) -> FieldValidationInfo:
     return v
 
 
-def check_hash(v: str) -> FieldValidationInfo:
-    assert v is None or len(v) == 0 or len(v) == 8
-    return v
-
-
 def check_relations(v: str) -> FieldValidationInfo:
     assert len(v or []) <= MAX_RELATIONS_QUERY_COUNT
     for relation in v or []:
@@ -172,8 +167,12 @@ class QueryModel(BaseModel):
             description='number of records to return'
         )
 
-    after: Annotated[str | None, AfterValidator(check_hash)] = Field(
+    after: str | None = Field(
         default=None, description='cursor to return records after'
+    )
+
+    after_rowid: int | None = Field(
+        default=None, description='row ID to return records after on one pod'
     )
 
     depth: Annotated[int, AfterValidator(check_positive)] = Field(
@@ -191,7 +190,7 @@ class QueryModel(BaseModel):
     )
 
     timestamp: datetime | None = Field(
-        default=datetime.now(tz=timezone.utc),
+        default_factory=lambda: datetime.now(tz=timezone.utc),
         description=(
             'timestamp of query, used for expiring queries that are too old'
         )
@@ -267,7 +266,7 @@ class ProxyQueryModel(BaseModel):
             description='number of records to return'
         )
 
-    after: Annotated[str | None, AfterValidator(check_hash)] = Field(
+    after: str | None = Field(
         default=None, description='cursor to return records after'
     )
 
@@ -281,14 +280,18 @@ TypeX = TypeVar('TypeX')
 
 class EdgeResponse(BaseModel, Generic[TypeX]):
     cursor: str
-    origin: UUID
+    origin_id: str
+    origin_id_type: IdType
+    host_member_id: UUID
     node: TypeX
+    rowid: int | None = None
     expires_at: int | None = None
 
 
 class PageInfoResponse(BaseModel):
     has_next_page: bool
     end_cursor: str | None
+    end_rowid: int | None = None
 
 
 class QueryResponseModel(BaseModel):

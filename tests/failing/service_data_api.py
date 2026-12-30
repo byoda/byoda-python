@@ -227,7 +227,7 @@ class TestAccountManager(unittest.IsolatedAsyncioTestCase):
             )
             self.assertEqual(resp.status_code, 200)
             data = resp.json()
-            self.assertEqual(data['origin'], str(test_uuids[0]))
+            self.assertEqual(data['origin_id'], str(test_uuids[0]))
             self.assertEqual(
                 data['node']['asset_id'], all_assets[0]['asset_id']
             )
@@ -264,7 +264,7 @@ class TestAccountManager(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(resp.status_code, 200)
             data = resp.json()
             self.assertEqual(data['cursor'], cursor)
-            self.assertEqual(data['origin'], str(test_uuids[0]))
+            self.assertEqual(data['origin_id'], str(test_uuids[0]))
             self.assertEqual(
                 data['node']['asset_id'], all_assets[0]['asset_id']
             )
@@ -439,13 +439,13 @@ class TestAccountManager(unittest.IsolatedAsyncioTestCase):
         self.assertIsNotNone(edge)
 
         channel: Channel = edge.node
-        cursor = ChannelCache.get_cursor(edge.origin, channel.creator)
+        cursor = ChannelCache.get_cursor(UUID(edge.origin_id), channel.creator)
         result: int = await channel_cache.client.sismember(
             set_key, cursor
         )
         self.assertFalse(result)
 
-        await channel_cache.add_oldest_channel_back(edge.origin, channel)
+        await channel_cache.add_oldest_channel_back(UUID(edge.origin_id), channel)
         result = await channel_cache.client.sismember(
             set_key, cursor
         )
@@ -457,7 +457,7 @@ class TestAccountManager(unittest.IsolatedAsyncioTestCase):
         async with AsyncClient(app=config.app) as client:
             resp: HttpResponse = await client.get(
                 api_url,
-                params={'member_id': edge.origin, 'creator': channel.creator},
+                params={'member_id': edge.origin_id, 'creator': channel.creator},
             )
             self.assertEqual(resp.status_code, 200)
             data = resp.json()

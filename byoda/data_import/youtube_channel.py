@@ -307,7 +307,6 @@ class YouTubeChannel:
 
         self.channel_id = self.channel_id or uuid4()
         channel_data: dict[str, any] = self.as_dict()
-        cursor: str = table.get_cursor_hash(channel_data, member.member_id)
 
         log_data['channel_id'] = str(self.channel_id)
         _LOGGER.debug(
@@ -336,7 +335,7 @@ class YouTubeChannel:
         rmtree(dirpath, ignore_errors=True)
 
         await table.append(
-            channel_data, cursor, origin_id=None,
+            channel_data, None, origin_id=None,
             origin_id_type=None, origin_class_name=None
         )
         _LOGGER.debug('Created channel in the data store', extra=log_data)

@@ -287,6 +287,19 @@ class TestRestDataApis(unittest.IsolatedAsyncioTestCase):
             action=DataRequestType.QUERY, first=50, depth=1,
             relations=['friend'], auth_header=member_auth_header
         )
+        # Legacy-only. Verify real forwarding between the local and Azure pods.
+        self.assertIsNone(recursive_data['page_info']['end_rowid'])
+        remote_edges = [
+            edge for edge in recursive_data['edges']
+            if edge['host_member_id'] == str(AZURE_POD_MEMBER_ID)
+        ]
+        self.assertTrue(remote_edges)
+        for edge in remote_edges:
+            self.assertTrue(edge['origin_id'])
+            self.assertTrue(edge['origin_id_type'])
+            self.assertTrue(edge['cursor'])
+            self.assertIsInstance(edge['rowid'], int)
+
         azure_assets_found: int = recursive_data['total_count']
         self.assertGreaterEqual(azure_assets_found, 3)
         self.assertGreaterEqual(

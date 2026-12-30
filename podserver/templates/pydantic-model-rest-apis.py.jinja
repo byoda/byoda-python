@@ -110,6 +110,7 @@ async def {{ data_class.name }}_query_{{ data_class.service_id }}_{{ data_class.
         'query_id': query.query_id,
         'first': query.first,
         'after': query.after,
+        'after_rowid': query.after_rowid,
         'depth': query.depth,
         'relations': query.relations,
         'data_filter': str(query.filter),
@@ -145,6 +146,7 @@ async def {{ data_class.name }}_query_{{ data_class.service_id }}_{{ data_class.
         raise HTTPException(status_code=400, detail=str(exc))
 
     end_cursor: str | None = None
+    end_rowid: int | None = None
     has_next_page: bool = False
     if data:
         if query.first and len(data) > query.first:
@@ -152,9 +154,16 @@ async def {{ data_class.name }}_query_{{ data_class.service_id }}_{{ data_class.
             has_next_page = True
 
     if data:
-        end_cursor = data[-1].cursor
+        last_edge = data[-1]
+        end_cursor = last_edge.cursor
+        if query.depth == 0 and query.origin_member_id in (
+            None, last_edge.host_member_id
+        ):
+            end_rowid = last_edge.rowid
 
-    page = PageInfoResponse(has_next_page=has_next_page, end_cursor=end_cursor)
+    page = PageInfoResponse(
+        has_next_page=has_next_page, end_cursor=end_cursor, end_rowid=end_rowid,
+    )
     resp: QueryResponseModel = QueryResponseModel(
         total_count=len(data), edges=data, page_info=page
     )

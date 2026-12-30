@@ -9,14 +9,15 @@ SQL will be supported
 :license    : GPLv3
 '''
 
-from uuid import UUID
-from hashlib import sha1
+from hashlib import sha256
 from logging import Logger
 from logging import getLogger
 from datetime import datetime
 from collections import namedtuple
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
+
+import orjson
 
 from byoda.datamodel.datafilter import DataFilterSet
 from byoda.datamodel.origin import Origin
@@ -195,29 +196,26 @@ class Table:
         raise NotImplementedError
 
     @staticmethod
-    def get_cursor_hash(data: dict, origin_id: UUID | str | None,
-                        field_names: list[str]) -> str:
-        '''
-        Helper function to generate cursors for objects based on the
-        stringified values of the required fields of object
+    def get_cursor_hash(data: dict, origin: Origin | None) -> str:
+        """Hash a complete row and its typed origin in a stable field order."""
+        digest = sha256()
 
-        :param data: the data to generate the cursor for
-        :param origin_id: the origin ID to include in the cursor
-        :param field_names: the names of the fields to include in the cursor
-        :returns: the cursor
-        '''
+        def add(value: bytes) -> None:
+            digest.update(len(value).to_bytes(8, 'big'))
+            digest.update(value)
 
-        hash_gen = sha1()
-        for field_name in field_names:
-            value: bytes = str(data.get(field_name, '')).encode('utf-8')
-            hash_gen.update(value)
-
-        if origin_id:
-            hash_gen.update(str(origin_id).encode('utf-8'))
-
-        cursor: str = hash_gen.hexdigest()
-
-        return cursor[0:8]
+        add(origin.id_type.value.encode() if origin else b'')
+        add(origin.id.encode() if origin else b'')
+        for name, value in sorted(data.items()):
+            # An omitted field and a SQL NULL represent the same value.
+            if value is None:
+                continue
+            add(name.encode())
+            if isinstance(value, bytes):
+                add(b'b' + value)
+            else:
+                add(b'j' + orjson.dumps(value, option=orjson.OPT_SORT_KEYS))
+        return digest.hexdigest()
 
     def expire(self, timestamp: datetime | None = None) -> any:
         '''

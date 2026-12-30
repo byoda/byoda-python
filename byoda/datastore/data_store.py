@@ -32,7 +32,7 @@ from byoda.datamodel.origin import Origin
 from byoda.datamodel.selector import Selector
 from byoda.datamodel.table import QueryResult, RowChange
 
-from byoda.datatypes import IdType
+from byoda.datatypes import IdType, PagingMode
 from byoda.datatypes import MemberStatus
 from byoda.datatypes import MemberInfo
 
@@ -179,7 +179,9 @@ class DataStore:
     async def query(self, member_id: UUID,
                     data_class: SchemaDataArray | SchemaDataObject,
                     filters: dict[str, dict], first: int | None = None,
-                    after: str | None = None, fields: set[str] | None = None
+                    after: str | None = None, fields: set[str] | None = None,
+                    paging: PagingMode = PagingMode.CURSOR,
+                    after_rowid: int | None = None
                     ) -> list[QueryResult] | None:
         '''
         Queries the datastore backend for data matching the specified criteria.
@@ -189,7 +191,9 @@ class DataStore:
         :param data_class: the data class for which to get data
         :param filters: the filters to be applied to the query
         :param first: the number of records to return
-        :param cursor: pagination cursor calculated for the data
+        :param after: content cursor to return records after
+        :param paging: pagination boundary type
+        :param after_rowid: optional row ID boundary for ROWID pagination
         :returns: list of tuples with for each item the data matching the
         specified criteria and the metadata for that data or None if no data
         was found
@@ -198,7 +202,7 @@ class DataStore:
 
         data: list[QueryResult] = await self.backend.query(
             member_id, data_class.name, filters, first=first, after=after,
-            fields=fields
+            fields=fields, paging=paging, after_rowid=after_rowid
         )
 
         return data

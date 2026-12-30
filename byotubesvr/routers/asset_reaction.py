@@ -19,6 +19,7 @@ from fastapi import Depends
 
 from fastapi.responses import ORJSONResponse
 
+from byoda.datatypes import IdType
 from byoda.models.data_api_models import EdgeResponse as Edge
 from byoda.models.data_api_models import PageInfoResponse
 from byoda.models.data_api_models import QueryResponseModel
@@ -135,7 +136,9 @@ async def get_asset_reactions(
             auth.lite_id, asset_reaction
         )
         edge = Edge(
-            cursor=cursor, node=asset_reaction, origin=auth.lite_id
+            cursor=cursor, node=asset_reaction,
+            origin_id=str(auth.lite_id), origin_id_type=IdType.MEMBER,
+            host_member_id=auth.lite_id,
         )
         edges.append(edge)
 

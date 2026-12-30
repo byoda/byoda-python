@@ -41,7 +41,7 @@ from byoda.datamodel.table import META_ID_COLUMN
 from byoda.datamodel.table import META_ID_TYPE_COLUMN
 from byoda.datamodel.table import CACHE_ORIGIN_CLASS_COLUMN
 
-from byoda.datatypes import IdType
+from byoda.datatypes import IdType, PagingMode
 from byoda.datatypes import DataRequestType
 from byoda.datatypes import DataFilterType
 
@@ -180,7 +180,9 @@ class CacheStore:
                     data_class: SchemaDataArray | SchemaDataObject,
                     filters: DataFilterSet, first: int = None,
                     after: str = None, fields: set[str] | None = None,
-                    meta_filters: DataFilterSet | None = None
+                    meta_filters: DataFilterSet | None = None,
+                    paging: PagingMode = PagingMode.CURSOR,
+                    after_rowid: int | None = None
                     ) -> list[QueryResult] | None:
         '''
         Queries the cache store backend for data matching the specified
@@ -190,7 +192,9 @@ class CacheStore:
         :param data_class: the data class for which to get data
         :param filters: the filters to be applied to the query
         :param first: the number of records to return
-        :param cursor: pagination cursor calculated for the data
+        :param after: content cursor to return records after
+        :param paging: pagination boundary type
+        :param after_rowid: optional row ID boundary for ROWID pagination
         :returns: list of tuples with for each item the data matching the
         specified criteria and the metadata for that data or None if no data
         was found
@@ -199,7 +203,8 @@ class CacheStore:
 
         data: list[QueryResult] = await self.backend.query(
             member_id, data_class.name, filters, first=first, after=after,
-            fields=fields, meta_filters=meta_filters
+            fields=fields, meta_filters=meta_filters, paging=paging,
+            after_rowid=after_rowid
         )
 
         return data
