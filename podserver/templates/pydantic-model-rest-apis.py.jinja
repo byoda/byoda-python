@@ -30,6 +30,7 @@ from starlette.websockets import WebSocketDisconnect
 from websockets.exceptions import ConnectionClosedError
 
 from byoda.datamodel.data_proxy import DataProxy
+from byoda.datamodel.filter_expression import flatten_counter_filter
 from byoda.datamodel.memberdata import MemberData
 from byoda.datamodel.table import UpsertDenied
 
@@ -401,16 +402,27 @@ async def {{ data_class.name }}_counter_{{ data_class.service_id }}_{{ data_clas
         host: str = websocket.headers.get('x-forwarded-for', websocket.client.host)
         _LOGGER.debug(f'Incoming websocket connection from host {host}')
 
-        resp: bytes = await websocket.receive_bytes()
-        counter_request: dict[str, str | object] = orjson.loads(resp)
-        counter_model: CounterModel = CounterModel.model_validate(
-            counter_request
-        )
-        if not counter_model.query_id:
-            counter_model.query_id = uuid4()
-
+        request = await websocket.receive()
+        if request['type'] == 'websocket.disconnect':
+            return
+        raw_request = request.get('bytes') or request.get('text') or ''
+        counter_model = CounterModel.model_validate(orjson.loads(raw_request))
         if counter_model.depth or counter_model.relations:
             raise ValueError('Recursive counters are not yet supported')
+
+        counter_fields = (
+{% if data_class.referenced_class and data_class.referenced_class.fields is defined %}
+{% for field in data_class.referenced_class.fields.values() if field.is_counter %}
+            '{{ field.name }}',
+{% endfor %}
+{% endif %}
+        )
+        if any(field not in counter_fields
+               for field in flatten_counter_filter(counter_model.filter)):
+            raise ValueError('Counter filters require counter fields')
+
+        if not counter_model.query_id:
+            counter_model.query_id = uuid4()
 
         _LOGGER.debug(
             f'Resolving counter for the {{ data_class.name }} array '
@@ -426,8 +438,7 @@ async def {{ data_class.name }}_counter_{{ data_class.service_id }}_{{ data_clas
         if not result:
             _LOGGER.debug(
                 'Authentication status for subscription for data from '
-                f'array {{ data_class.name }} of '
-                f'objects {{ data_class.referenced_class.name }}: {result}'
+                f'array {{ data_class.name }}: {result}'
             )
             raise WebSocketException(
                 code=WebSocketStatus.WS_1003_UNSUPPORTED_DATA
@@ -439,6 +450,10 @@ async def {{ data_class.name }}_counter_{{ data_class.service_id }}_{{ data_clas
             counter_model.relations, counter_model.filter,
             websocket, auth,
         )
+    except ValueError as exc:
+        _LOGGER.debug(f'Invalid counter request: {exc}')
+        await websocket.close(code=WebSocketStatus.WS_1008_POLICY_VIOLATION)
+        return
     except WebSocketDisconnect as exc:
         _LOGGER.debug(f'Websocket client {host} disconnected: {exc}')
         return

@@ -1,6 +1,5 @@
 '''
-Class CounterCache tracks the query IDs from Data API queries to prevent
-the pod from forwarding loops; executing and forwarding the same query twice
+CounterCache stores best-effort counts for arrays and filtered buckets.
 
 :maintainer : Steven Hessing <steven@byoda.org>
 :copyright  : Copyright 2021, 2022, 2023, 2024, 2025, 2026
@@ -27,6 +26,7 @@ from byoda.util.paths import Paths
 _LOGGER: Logger = getLogger(__name__)
 
 Member = TypeVar('Member')
+COUNTER_EXPIRATION = 3600
 
 
 class CounterCache:
@@ -84,17 +84,10 @@ class CounterCache:
         and values if provided.
         '''
 
-        key: str = class_name
-
-        specifiers: list = []
-        if counter_filter:
-            for field_name, value in counter_filter.items():
-                specifiers.append(f'{field_name}={str(value)}')
-
-            for specifier in sorted(specifiers):
-                key += f'_{specifier}'
-
-        return key
+        return class_name + ''.join(
+            f'_{name}={value}'
+            for name, value in sorted((counter_filter or {}).items())
+        )
 
     async def exists(self, class_name: str) -> bool:
         '''
@@ -105,51 +98,24 @@ class CounterCache:
 
     async def get(self, class_name: str,
                   counter_filter: CounterFilter | None = None,
-                  table: Table = None
-                  ) -> int:
-        '''
-        Checks whether the query_id exists in the cache. If
-        the table parameter is provided and the counter does
-        not yet exist in the cache then the counter is
-        set in the cache by reading from the table.
-
-        :param class_name: The name of the class to get the counter for
-        :param counter_filter: filter used to determine the name
-        of the key in the cache
-        :param table: if there is no value in the cache then get
-        the value by scanning the table and write the value to the
-        cache
-        '''
-
-        key: str = self.get_key_name(class_name, counter_filter)
-
-        counter: any = await self.backend.get(key)
-
-        if counter is None and table:
-            counter: any = await table.count(counter_filter)
-            await self.set(key, counter)
-
-        return counter
-
-    async def update(self, key: str, delta: int, table: Table,
-                     counter_filter: CounterFilter | None = None) -> int:
-        '''
-        Updates the counter with the delta. If no value is
-        found in the cache, the counter is set to the number
-        of items in the table.
-
-        :param delta: the delta to add to the counter, can be
-        a negative number to decrement the counter
-        :param table: instance of a class derived from Table
-        :returns: The value of the updated counter
-        '''
-
-        counter: int = await self.incr(key, delta)
-        if counter is None:
+                  table: Table | None = None) -> int | None:
+        """Read a counter, recounting a cold bucket when given its table."""
+        key = self.get_key_name(class_name, counter_filter)
+        counter = await self.backend.get(key)
+        if counter is None and table is not None:
             counter = await table.count(counter_filter)
-            await self.set(key, counter)
+            if not await self.backend.set_if_missing(
+                key, counter, COUNTER_EXPIRATION,
+            ):
+                cached = await self.backend.get(key)
+                if cached is not None:
+                    counter = cached
 
-        return counter
+        return int(counter) if counter is not None else None
+
+    async def update(self, key: str, delta: int) -> int | None:
+        """Apply a delta if the bucket is already cached."""
+        return await self.backend.incr_existing(key, delta)
 
     async def set(self, class_name: str, value: object) -> bool:
         '''

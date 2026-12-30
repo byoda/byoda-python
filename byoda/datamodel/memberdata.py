@@ -18,6 +18,7 @@ work
 :license    : GPLv3
 '''
 
+from collections import Counter
 from uuid import UUID
 from typing import TypeVar
 from logging import Logger
@@ -44,7 +45,7 @@ from byoda.datamodel.dataclass import SchemaDataArray
 from byoda.datamodel.dataclass import SchemaDataObject
 from byoda.datamodel.datafilter import DataFilterSet
 from byoda.datamodel.filter_expression import (
-    validate_counter_filter,
+    flatten_counter_filter,
     validate_filter_structure,
     validate_single_filter,
 )
@@ -786,15 +787,7 @@ class MemberData(dict):
         :returns: None
         '''
 
-        validate_counter_filter(counter_filter)
-        counter_filter = (
-            {
-                field: next(iter(condition.values()))
-                for field, condition in counter_filter.items()
-            }
-            if counter_filter
-            else None
-        )
+        filter_values = flatten_counter_filter(counter_filter)
 
         remote_addr: str = websocket.client.host
         log_data: dict[str, any] = {
@@ -821,35 +814,45 @@ class MemberData(dict):
             class_name, query_id=query_id, depth=depth, relations=relations
         )
 
-        data_class: SchemaDataItem = member.schema.data_classes[class_name]
+        data_class: SchemaDataArray = member.schema.data_classes[class_name]
+        counter_cache: CounterCache = member.counter_cache
+        store = (
+            server.cache_store if data_class.cache_only else server.data_store
+        )
+        table = store.get_table(member_id, class_name)
+
+        # PubSub normalizes node fields, while old_counters holds the stored
+        # values. Compare both in the same representation as counter keys.
+        bucket_filter = {
+            field: table.counter_storage_value(field, value)
+            for field, value in filter_values.items()
+        }
+
         sub: PubSub = PubSub.setup(
             data_class.name, data_class, member.schema, is_sender=False
         )
-
-        counter_cache: CounterCache = member.counter_cache
-        data_store: DataStore = server.data_store
-        table: Table = data_store.get_table(member.member_id, class_name)
-
-        current_counter_value: int = await counter_cache.get(
-            class_name, counter_filter, table
+        current_counter_value = await counter_cache.get(
+            class_name, bucket_filter, table=table
         )
 
         # TODO: never nest!
         while True:
-            messages: list[dict[str, any]] = await sub.recv()
+            messages: list[PubSubDataMessage] = await sub.recv()
             _LOGGER.debug(
                 'Received messages',
                 extra=log_data | {'messages': len(messages)}
             )
 
             for message in messages or []:
-                matches_filter = True
-                if counter_filter:
-                    for field_name, value in counter_filter.items():
-                        if message.node.get(field_name) != value:
-                            matches_filter = False
-
-                if not matches_filter:
+                if bucket_filter and not any(
+                    all(
+                        table.counter_storage_value(field, values.get(field))
+                        == value
+                        for field, value in bucket_filter.items()
+                    )
+                    for values in (message.node, message.old_counters)
+                    if values is not None
+                ):
                     _LOGGER.debug(
                         'Message did not match filter', extra=log_data)
                     continue
@@ -857,7 +860,7 @@ class MemberData(dict):
                 _LOGGER.debug('Message matched filter', extra=log_data)
 
                 counter_value: int = await counter_cache.get(
-                    class_name, counter_filter
+                    class_name, bucket_filter, table=table
                 )
 
                 if counter_value != current_counter_value:
@@ -875,6 +878,7 @@ class MemberData(dict):
                     text: str = orjson.dumps(data).decode('utf-8')
                     try:
                         await websocket.send_text(text)
+                        current_counter_value = counter_value
                     except (ConnectionClosedOK, ConnectionClosedError,
                             ClientDisconnected) as exc:
                         _LOGGER.debug(
@@ -1094,33 +1098,15 @@ class MemberData(dict):
             )
             table: Table = data_store.get_table(member_id, class_name)
 
-        if config.debug and config.disable_pubsub:
-            _LOGGER.debug(
-                'Not performing pubsub updates for test cases',
-                extra=log_data
-            )
-            return 1
-
-        # Update the counter for the top-level array
-        counter_cache: CounterCache = member.counter_cache
-
-        if data_class.referenced_class:
-            keys: set[str] = MemberData._get_counter_key_permutations(
-                data_class, data
-            )
-        else:
-            keys: set[str] = set([data_class.name])
-
-        for key in keys:
-            await counter_cache.update(key, 1, table, None)
-
+        await MemberData._apply_counter_changes(
+            [change], data_class, member.counter_cache, table
+        )
         await MemberData._publish_changes(data_class, [change])
         return 1
 
     @staticmethod
     async def _publish_changes(data_class: SchemaDataArray,
                                changes: list[RowChange]) -> None:
-        # Task 9 will call _apply_counter_changes before publishing.
         if (config.debug and config.disable_pubsub
                 or not data_class.pubsub_class):
             return
@@ -1186,6 +1172,10 @@ class MemberData(dict):
             allow_insert=allow_insert, allow_update=allow_update,
             required_fields=set(data_class.referenced_class.required_fields),
         )
+        table = store.get_table(member.member_id, data_class.name)
+        await MemberData._apply_counter_changes(
+            [change], data_class, member.counter_cache, table
+        )
         await MemberData._publish_changes(data_class, [change])
         return change
 
@@ -1249,6 +1239,10 @@ class MemberData(dict):
             'Saving fields of data after mutation',
             extra=log_data | {'fields': len(patch)}
         )
+        table = store.get_table(member.member_id, data_class.name)
+        await MemberData._apply_counter_changes(
+            changes, data_class, member.counter_cache, table
+        )
         await MemberData._publish_changes(data_class, changes)
         return object_count
 
@@ -1307,141 +1301,49 @@ class MemberData(dict):
         object_count = len(changes)
         table = store.get_table(member_id, data_class.name)
 
-        if config.debug and config.disable_pubsub:
-            _LOGGER.debug(
-                'Not performing pubsub updates for test-cases', extra=log_data
-            )
-            return object_count
-
-        # Update the counter for the top-level array
-        counter_cache: CounterCache = member.counter_cache
-
-        referenced_class: SchemaDataObject = data_class.referenced_class
-        if not referenced_class:
-            # Edge case for when the top-level array stores scalars instead
-            # of objects
-            return object_count
-
-        # We need to see if any of the filters are for fields that are
-        # counters and update the counters for those fields. This means that
-        # field-specific counters are only decremented if the delete Data API
-        # command specified the counter field in the filter.
-        # HACK: this means that counters will not be properly decremented if
-        # a filter was not specified for a counter field. Because of this
-        # reason, the pod_worker will have to periodically check value for
-        # the field-specific counters
-        filter_data: dict = {}
-        for field in referenced_class.fields.values():
-            if not field.is_counter:
-                continue
-
-            if selector.kind == SelectorKind.KEY:
-                if field.name in selector.key:
-                    filter_data[field.name] = selector.key[field.name]
-                continue
-
-            comparisons = data_filter.filters.get(field.name, [])
-            comparison = comparisons[0] if comparisons else None
-            filter_value = (
-                comparison.value
-                if comparison and comparison.operator == 'eq'
-                else None
-            )
-            if filter_value is not None:
-                _LOGGER.debug(
-                    'Filtering on counter field', extra=log_data | {
-                        'field': field.name, 'value': filter_value
-                    }
-                )
-                filter_data[field.name] = filter_value
-
-        if object_count == 0:
-            # No PubSub message to send as there are no changes
-            return object_count
-
-        await MemberData._update_field_counters(
-                -1 * object_count, filter_data, data_class,
-                counter_cache, table
+        await MemberData._apply_counter_changes(
+            changes, data_class, member.counter_cache, table
         )
-
         await MemberData._publish_changes(data_class, changes)
-
         return object_count
 
     @staticmethod
-    async def _update_field_counters(delta: int, data: dict,
-                                     data_class: SchemaDataArray,
-                                     counter_cache: CounterCache, table: Table
-                                     ):
-        '''
-        Update the counter cache for any fields in the SchemaDataArray that
-        are counters
+    async def _apply_counter_changes(
+        changes: list[RowChange], data_class: SchemaDataArray,
+        counter_cache: CounterCache, table: Table,
+    ) -> set[str]:
+        """Apply net deltas to live buckets. Cold buckets wait for a read."""
+        deltas: Counter[str] = Counter()
+        for change in changes:
+            if change.old is not None:
+                deltas.subtract(MemberData._get_counter_key_permutations(
+                    data_class, change.old
+                ))
+            if change.new is not None:
+                deltas.update(MemberData._get_counter_key_permutations(
+                    data_class, change.new
+                ))
 
-        :param delta: The amount to increment the counter by (can be negative)
-        :param data: the data provided in the query. Only counters for fields
-        for which data is provided can be updated.
-        :param data_class: The data class for the array for which the counters
-        should be updated
-        :param counter_cache: the cache where the key/values are stored
-        :param table: the (SQL) table that can be queried if there is no
-        existing value in the cache to start with
-        '''
-
-        # TODO: create test cases for this code
-        keys: set[str] = MemberData._get_counter_key_permutations(
-            data_class, data
-        )
-        log_data: dict[str, any] = {
-            'data_class': data_class.name,
-            'delta': delta,
-            'keys': len(keys),
-        }
-        for key in keys:
-            log_data['key'] = key
-            _LOGGER.debug('Updating counter for append', extra=log_data)
-            await counter_cache.update(key, delta, table)
+        updated: set[str] = set()
+        for key, delta in deltas.items():
+            if delta and await counter_cache.update(key, delta) is not None:
+                updated.add(key)
+        return updated
 
     @staticmethod
-    def _get_counter_key_permutations(data_class: SchemaDataArray, data: set
-                                      ) -> set[str]:
-        '''
-        Gets the different key permutations for the fields with the is_counter
-        property set to True and for which a key/value exists in the data
+    def _get_counter_key_permutations(data_class: SchemaDataArray,
+                                      data: dict) -> set[str]:
+        """Build the total key and each subset of populated counter fields."""
+        referenced_class = data_class.referenced_class
+        counter_fields = sorted(
+            field.name for field in referenced_class.fields.values()
+            if field.is_counter and data.get(field.name) is not None
+        ) if referenced_class else []
 
-        :param data_class: The data class for the array for which the keys
-        should be generated
-        :param data: the data provided in the query. Only counters for fields
-        that have a value in the data will be included in the keys
-        '''
-
-        referenced_class: SchemaDataObject = data_class.referenced_class
-        counter_fields = []
-        if referenced_class:
-            counter_fields: list[str] = [
-                field.name for field in referenced_class.fields.values()
-                if field.is_counter and (not data or data.get(field.name))
-            ]
-
-        subsets = set()
-        for index in range(1, len(counter_fields) + 1):
-            sets = iter_combinations(counter_fields, index)
-            for key in sets:
-                subsets.add(key)
-
-        keys: set[str] = set()
-        for combo in subsets:
-            value: str = data_class.name
-            for field in combo:
-                # We can only manage keys for fields that are counters
-                # if a value is provided for the field in the data.
-                # This means counters do not have to be accurate but
-                # we accept that to avoid having to query the database
-                if field in data:
-                    value += f'_{field}={data[field]}'
-
-            keys.add(value.rstrip('-'))
-
-        # We always have a key for the array
-        keys.add(data_class.name)
-
-        return keys
+        return {
+            CounterCache.get_key_name(
+                data_class.name, {field: data[field] for field in fields}
+            )
+            for size in range(len(counter_fields) + 1)
+            for fields in iter_combinations(counter_fields, size)
+        }

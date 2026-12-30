@@ -56,7 +56,7 @@ RequiredSingleFilter = Annotated[
     FlatDataFilterType, BeforeValidator(validate_required_single_filter)
 ]
 CounterFilterInput = Annotated[
-    FlatDataFilterType, BeforeValidator(validate_counter_filter)
+    DataFilterType, BeforeValidator(validate_counter_filter)
 ]
 
 DEFAULT_PAGE_LENGTH: int = 20

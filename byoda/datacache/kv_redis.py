@@ -336,6 +336,23 @@ class KVRedis(KVCache):
 
         return val
 
+    async def incr_existing(self, key: str, delta: int) -> int | None:
+        key = self.get_annotated_key(key)
+        return await self.driver.eval(
+            """
+            if redis.call('EXISTS', KEYS[1]) == 1 then
+                return redis.call('INCRBY', KEYS[1], ARGV[1])
+            end
+            return nil
+            """,
+            1, key, delta,
+        )
+
+    async def set_if_missing(self, key: str, value: int,
+                             expiration: int) -> bool:
+        key = self.get_annotated_key(key)
+        return bool(await self.driver.set(key, value, nx=True, ex=expiration))
+
     async def incr(self, key: str, amount: int = 1,
                    expiration=KVCache.DEFAULT_CACHE_EXPIRATION) -> int:
         '''

@@ -821,6 +821,17 @@ class ArraySqlTable(SqlTable):
 
         return self.referenced_class.get_cursor_hash(data, origin_memeber_id)
 
+    def counter_storage_value(self, field: str, value: object) -> object:
+        """Use the stored representation without rounding a comparison."""
+        column = self.columns[field]
+        if (column.type == DataType.INTEGER and isinstance(value, float)
+                and not value.is_integer()):
+            return value
+        stored = self.convert_to_storage_type(column, value)
+        if stored is not None and column.type == DataType.DATETIME:
+            return float(stored)
+        return stored
+
     async def count(self, counter_filter: CounterFilter) -> int:
         '''
         Gets the number of items from the array stored in the table
@@ -836,11 +847,15 @@ class ArraySqlTable(SqlTable):
 
         data: dict = {}
         if counter_filter:
-            stmt += ' WHERE'
+            conditions = []
             for field_name, value in counter_filter.items():
-                column_name: str = self.get_column_name(field_name)
-                stmt += f' {column_name} = :{column_name}'
-                data[column_name] = value
+                column_name = self.get_column_name(field_name)
+                placeholder = self.sql_store.get_named_placeholder(column_name)
+                conditions.append(f'{column_name} = {placeholder}')
+                data[column_name] = self.counter_storage_value(
+                    field_name, value
+                )
+            stmt += ' WHERE ' + ' AND '.join(conditions)
 
         rows: list[dict[str, any]] = await self.sql_store.execute(
             stmt, member_id=self.member_id, data=data, fetchall=True)

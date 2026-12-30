@@ -150,6 +150,17 @@ class KVCache(ABC):
     def get_list(self, key: str):
         raise NotImplementedError
 
+    @abstractmethod
+    async def incr_existing(self, key: str, delta: int) -> int | None:
+        """Apply a delta to a live counter without extending its expiry."""
+        raise NotImplementedError
+
+    @abstractmethod
+    async def set_if_missing(self, key: str, value: int,
+                             expiration: int) -> bool:
+        """Install a counter only when there is no live value."""
+        raise NotImplementedError
+
     async def incr(self, key: str, value: int = 1) -> int:
         raise NotImplementedError
 

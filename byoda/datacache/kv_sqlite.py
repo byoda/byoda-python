@@ -8,6 +8,8 @@ storing data about their members
 '''
 
 
+import time
+
 from copy import copy
 from uuid import UUID
 from logging import Logger
@@ -143,8 +145,9 @@ class KVSqlite(KVCache):
 
                 _LOGGER.debug(f'Getting key {key} from cache {cache_type}')
                 rows = await db_conn.execute_fetchall(
-                    f'SELECT * FROM {table_name} WHERE key = :value',
-                    {'value': str(key)}
+                    f'SELECT * FROM {table_name} WHERE key = :value '
+                    'AND expires > :now',
+                    {'value': str(key), 'now': int(time.time())}
                 )
 
         except aiosqlite.OperationalError as exc:
@@ -213,6 +216,36 @@ class KVSqlite(KVCache):
                 extra=log_data | {'exception': str(exc)}
             )
             return False
+
+    async def incr_existing(self, key: str, delta: int) -> int | None:
+        table_name = self._get_table_name()
+        async with aiosqlite.connect(self.cache_file, isolation_level=None
+                                     ) as db_conn:
+            rows = await db_conn.execute_fetchall(
+                f'UPDATE {table_name} '
+                'SET data = CAST(MAX(0, CAST(data AS INTEGER) + :delta) AS TEXT) '
+                'WHERE key = :key AND expires > :now '
+                'RETURNING CAST(data AS INTEGER)',
+                {'key': key, 'delta': delta, 'now': int(time.time())},
+            )
+        return rows[0][0] if rows else None
+
+    async def set_if_missing(self, key: str, value: int,
+                             expiration: int) -> bool:
+        table_name = self._get_table_name()
+        async with aiosqlite.connect(self.cache_file) as db_conn:
+            now = int(time.time())
+            await db_conn.execute(
+                f'DELETE FROM {table_name} WHERE key = :key AND expires <= :now',
+                {'key': key, 'now': now},
+            )
+            result = await db_conn.execute(
+                f'INSERT INTO {table_name}(key, data, expires) '
+                'VALUES (:key, :data, :expires) ON CONFLICT(key) DO NOTHING',
+                {'key': key, 'data': str(value), 'expires': now + expiration},
+            )
+            await db_conn.commit()
+            return result.rowcount == 1
 
     async def incr(self, key: str | UUID, value: int = 1,
                    expiration: int = KVCache.DEFAULT_CACHE_EXPIRATION) -> int | None:
