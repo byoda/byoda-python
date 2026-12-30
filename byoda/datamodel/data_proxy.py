@@ -244,21 +244,8 @@ class DataProxy:
 
         return targets
 
-    async def proxy_append_request(self, class_name: str, append: AppendModel
-                                   ) -> int | None:
-        """Forward a legacy append and return its count on HTTP 200."""
-        status, body = await self.proxy_write(
-            DataRequestType.APPEND, class_name, append, raise_for_error=True,
-        )
-        if status != 200:
-            _LOGGER.debug(f'Got status code {status} from remote pod')
-            return None
-
-        return body
-
     async def proxy_write(self, action: DataRequestType, class_name: str,
-                          write: AppendModel | UpsertModel, *,
-                          raise_for_error: bool = False
+                          write: AppendModel | UpsertModel,
                           ) -> tuple[int, dict | int]:
         """Forward a write to one pod using this pod's member credentials."""
         target = write.remote_member_id
@@ -294,12 +281,8 @@ class DataProxy:
         )
         response: HttpResponse = await ApiClient.call(
             url, method='POST', secret=member.tls_secret, data=data_query,
-            raise_for_error=raise_for_error,
+            raise_for_error=False,
         )
-        if raise_for_error and response.status_code != 200:
-            # The legacy append wrapper discards non-200 responses.
-            return response.status_code, {}
-
         return response.status_code, response.json()
 
     async def _exec_data_query(self, target: UUID,

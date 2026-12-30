@@ -42,9 +42,9 @@ from byoda.datamodel.memberdata import MemberData
 from byoda.datamodel.network import Network
 from byoda.datamodel.schema import Schema
 from byoda.datamodel.service import Service
-from byoda.datatypes import IdType
+from byoda.datatypes import DataOperationType, DataRequestType, IdType
 from byoda.datatypes import ServerRole
-from byoda.models.data_api_models import AppendModel, QueryModel
+from byoda.models.data_api_models import QueryModel
 from byoda.models.data_api_models import UpdatesModel, UpsertResponse
 from byoda.secrets.hybrid_signature import HybridSignature
 from byoda.secrets.member_data_secret import MemberDataSecret
@@ -635,6 +635,7 @@ class TestDataProxyWrites(unittest.IsolatedAsyncioTestCase):
             member_id=MEMBER_ID, network=SimpleNamespace(name=NETWORK),
             service_id=SERVICE_ID, tls_secret=object(),
             schema=SimpleNamespace(data_classes={CLASS_NAME: data_class}),
+            data=SimpleNamespace(add_log_entry=AsyncMock()),
         )
         self.enterContext(patch.object(config, 'app', self.app))
         self.enterContext(patch.object(config, 'server', SimpleNamespace(
@@ -658,6 +659,9 @@ class TestDataProxyWrites(unittest.IsolatedAsyncioTestCase):
         )
         self.local_upsert = self.enterContext(patch.object(
             MemberData, 'upsert', new_callable=AsyncMock
+        ))
+        self.local_append = self.enterContext(patch.object(
+            MemberData, 'append_data', new_callable=AsyncMock,
         ))
 
     async def post_upsert(self, member_id, **envelope):
@@ -711,30 +715,80 @@ class TestDataProxyWrites(unittest.IsolatedAsyncioTestCase):
         self.local_upsert.assert_awaited_once()
         self.transport.assert_not_called()
 
-    async def test_proxy_append_request_unchanged(self):
-        append = AppendModel[_FakeObject](
-            data=_FakeObject(item_id='example'), depth=1,
-            remote_member_id=self.remote_id, origin_class_name='source',
+    async def post_append(self, member_id, **envelope):
+        return await self.client.post(
+            f'/api/v1/data/{SERVICE_ID}/{CLASS_NAME}/append',
+            json={'data': {'item_id': 'example'}, 'depth': 1,
+                  'remote_member_id': str(member_id), **envelope},
         )
-        proxy = DataProxy(self.member)
+
+    async def test_proxied_append_409_passed_through(self):
+        body = {'detail': 'duplicate key'}
+        self.transport.return_value = HttpResponse(409, json=body)
+        response = await self.post_append(self.remote_id)
+        self.assertEqual(response.status_code, 409)
+        self.assertEqual(response.json(), body)
+        self.local_append.assert_not_called()
+
+    async def test_proxied_append_403_passed_through(self):
+        body = {'detail': 'append permission denied'}
+        self.transport.return_value = HttpResponse(403, json=body)
+        response = await self.post_append(self.remote_id)
+        self.assertEqual(response.status_code, 403)
+        self.assertEqual(response.json(), body)
+        self.local_append.assert_not_called()
+
+    async def test_proxied_append_success_returns_count(self):
         self.transport.return_value = HttpResponse(200, json=1)
-        self.assertEqual(
-            await proxy.proxy_append_request(CLASS_NAME, append), 1
+        query_id = uuid4()
+        response = await self.post_append(
+            self.remote_id, query_id=str(query_id), origin_class_name='source',
         )
-        expected_data = append.model_dump() | {'depth': 0}
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json(), 1)
         self.transport.assert_awaited_once_with(
             f'https://{self.remote_id}.mem-{SERVICE_ID}.{NETWORK}:444'
             f'/api/v1/data/{SERVICE_ID}/{CLASS_NAME}/append',
-            method='POST', secret=self.member.tls_secret,
-            data=expected_data, raise_for_error=True,
+            method='POST', secret=self.member.tls_secret, raise_for_error=False,
+            data={
+                'data': {'item_id': 'example'},
+                'remote_member_id': self.remote_id,
+                'query_id': query_id, 'depth': 0, 'origin_class_name': 'source',
+            },
         )
-        self.transport.return_value = HttpResponse(302)
-        self.assertIsNone(await proxy.proxy_append_request(CLASS_NAME, append))
-        for depth in (0, 2):
-            with self.assertRaises(ValueError):
-                await proxy.proxy_append_request(
-                    CLASS_NAME, append.model_copy(update={'depth': depth})
-                )
+        log_entry = self.member.data.add_log_entry
+        log_entry.assert_awaited_once()
+        self.assertEqual(log_entry.await_args.args[2:], (
+            DataRequestType.APPEND, 'REST Data', CLASS_NAME,
+        ))
+        self.assertEqual(log_entry.await_args.kwargs, {
+            'query_id': query_id, 'depth': 1, 'remote_member_id': self.remote_id,
+        })
+
+    async def test_proxied_append_invalid_depth_returns_400(self):
+        with patch.object(
+            _StubAuth, 'review_data_request', return_value=True,
+        ) as review:
+            for depth in (0, 2):
+                with self.subTest(depth=depth):
+                    response = await self.post_append(
+                        self.remote_id, depth=depth,
+                    )
+                    self.assertEqual(response.status_code, 400)
+                    review.assert_awaited_with(
+                        SERVICE_ID, CLASS_NAME, DataOperationType.APPEND, 1,
+                    )
+        self.transport.assert_not_called()
+        self.local_append.assert_not_called()
+
+    async def test_append_to_self_not_proxied(self):
+        self.local_append.return_value = 1
+        response = await self.post_append(MEMBER_ID, depth=0)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json(), 1)
+        self.local_append.assert_awaited_once()
+        self.member.data.add_log_entry.assert_awaited_once()
+        self.transport.assert_not_called()
 
 
 if __name__ == '__main__':

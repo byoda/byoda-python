@@ -71,7 +71,6 @@ from byoda.datatypes import MARKER_NETWORK_LINKS
 from byoda.datatypes import MARKER_DATA_LOGS
 
 from byoda.models.data_api_models import QueryModel
-from byoda.models.data_api_models import AppendModel
 from byoda.models.data_api_models import UpsertResponse
 
 from byoda.datacache.counter_cache import CounterCache
@@ -947,9 +946,8 @@ class MemberData(dict):
     @staticmethod
     @TRACER.start_as_current_span('MemberData.append')
     async def append(service_id, class_name: str,
-                     query_id: UUID, depth: int, remote_member_id: UUID,
+                     query_id: UUID, depth: int, remote_member_id: UUID | None,
                      data: dict[str, object],
-                     append_model: AppendModel,
                      remote_addr: str, auth: RequestAuth,
                      origin_id: UUID | None = None,
                      origin_id_type: IdType | None = None,
@@ -964,10 +962,8 @@ class MemberData(dict):
         :param class_name: the name of the data class to which to append
         :param query_id: the query id of the incoming request
         :param depth: level of requested recursion for the request
-        :param remote_member_id: the member id to proxy the request to
+        :param remote_member_id: the requested member ID, used for logging
         :param data: the data of the request
-        :param append_model: the incoming query, including signatures, that
-        can be proxied to another pod
         :param remote_addr: host that originated the Data query
         :param auth: provides information on the authentication for the request
         :param origin_class_name: the name of the class from which the data
@@ -985,30 +981,10 @@ class MemberData(dict):
         account: Account = server.account
         member: Member = await account.get_membership(service_id)
 
-        remote_member_id: UUID | None = append_model.remote_member_id
-        depth: int = append_model.depth
-
         await member.data.add_log_entry(
             remote_addr, auth, DataRequestType.APPEND, 'REST Data', class_name,
             query_id=query_id, depth=depth, remote_member_id=remote_member_id
         )
-
-        if remote_member_id and remote_member_id != member.member_id:
-            _LOGGER.debug(
-                'Received remote-append request', extra=log_data
-            )
-            if depth != 1:
-                raise ValueError(
-                    'Must specify depth of 1 for appending to another '
-                    'member'
-                )
-
-            proxy: DataProxy = DataProxy(member)
-
-            object_count: int = await proxy.proxy_append_request(
-                class_name, append_model
-            )
-            return object_count
 
         if depth != 0:
             raise ValueError('Must specify depth=0 for appending locally')

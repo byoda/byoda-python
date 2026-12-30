@@ -212,19 +212,26 @@ async def {{ data_class.name }}_mutate_{{ data_class.service_id }}_{{ data_class
 {% endif %}
 
 {% if data_class.type.value == 'array' %}
-@router.post('/append')
+@router.post('/append', response_model=int)
 async def {{ data_class.name }}_append_{{ data_class.service_id }}_{{ data_class.version }}(
         request: Request, auth: AuthDep, append: AppendModel[object_class]
-        ) -> int:
+        ) -> int | JSONResponse:
     '''
     Append data to an 'array' data class
     '''
 
+    service_id = {{ data_class.service_id }}
+    class_name = '{{ data_class.name }}'
+    member = await config.server.account.get_membership(service_id)
+    proxy = (
+        append.remote_member_id is not None
+        and append.remote_member_id != member.member_id
+    )
     host: str = request.headers.get('x-forwarded-for', request.client.host)
     log_data: dict[str, any] = {
         'action': 'append',
-        'data_class': '{{ data_class.name }}',
-        'service_id': {{ data_class.service_id }},
+        'data_class': class_name,
+        'service_id': service_id,
         'remote_addr': host,
         'query_id': append.query_id,
         'depth': append.depth,
@@ -234,8 +241,7 @@ async def {{ data_class.name }}_append_{{ data_class.service_id }}_{{ data_class
         'auth_id_type': auth.id_type,
     }
     result: bool = await auth.review_data_request(
-        {{ data_class.service_id }}, '{{ data_class.name }}',
-        DataOperationType.APPEND, append.depth
+        service_id, class_name, DataOperationType.APPEND, 1 if proxy else 0,
     )
     log_data['auth_result'] = result
     if not result:
@@ -244,22 +250,27 @@ async def {{ data_class.name }}_append_{{ data_class.service_id }}_{{ data_class
 
     _LOGGER.debug('Received authenticated append request', extra=log_data)
 
-    # We transmit the AppendModel as-is to MemberData.append() because it may
-    # proxy the request if depth > 0
     try:
-        object_count: int = await MemberData.append(
-            {{ data_class.service_id }}, '{{ data_class.name }}',
-            append.query_id, append.depth, append.remote_member_id,
-            append.data.model_dump(), append, host, auth,
-            append.origin_class_name,
-            log_data=log_data
+        if proxy:
+            await member.data.add_log_entry(
+                host, auth, DataRequestType.APPEND, 'REST Data', class_name,
+                query_id=append.query_id, depth=append.depth,
+                remote_member_id=append.remote_member_id,
+            )
+            status, body = await DataProxy(member).proxy_write(
+                DataRequestType.APPEND, class_name, append,
+            )
+            return JSONResponse(status_code=status, content=body)
+
+        return await MemberData.append(
+            service_id, class_name, append.query_id, append.depth,
+            append.remote_member_id, append.data.model_dump(), host, auth,
+            append.origin_class_name, log_data=log_data,
         )
     except ByodaDuplicateKeyError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
-    except ByodaValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc))
-
-    return object_count
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 @router.post('/upsert', response_model=UpsertResponse)
