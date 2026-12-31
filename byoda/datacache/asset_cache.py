@@ -22,7 +22,7 @@ from prometheus_client import Gauge
 
 from byoda.datamodel.metrics import Metrics
 
-from byoda.datatypes import IngestStatus
+from byoda.datatypes import IdType, IngestStatus
 from byoda.datatypes import DataRequestType
 
 from byoda.models.data_api_models import EdgeResponse as Edge
@@ -97,7 +97,8 @@ class AssetCache(SearchableCache, Metrics):
 
     async def add_newest_asset(
         self, member_id: UUID, asset: dict,
-        expires_at: datetime | int | float | None = None
+        expires_at: datetime | int | float | None = None,
+        *, host_member_id: UUID | None = None,
     ) -> bool:
         '''
         Add an asset to the cache.
@@ -131,7 +132,9 @@ class AssetCache(SearchableCache, Metrics):
         server_cursor: str = self.get_cursor(member_id, asset_model.asset_id)
 
         asset_edge: Edge[Asset] = Edge[Asset](
-            node=asset_model, origin=member_id, cursor=server_cursor
+            node=asset_model, cursor=server_cursor, origin_id=str(member_id),
+            origin_id_type=IdType.MEMBER,
+            host_member_id=host_member_id or member_id,
         )
 
         log_data: dict[str, any] = {
@@ -235,7 +238,7 @@ class AssetCache(SearchableCache, Metrics):
             metrics[metric].inc()
 
         asset_data['node'] = Asset(**asset_data['node'])
-        edge: Edge = Edge(**asset_data)
+        edge: Edge = Edge.model_validate(self._with_typed_origin(asset_data))
         return edge
 
     async def search(self, query: str, offset: int = 0, num: int = 10
@@ -258,7 +261,9 @@ class AssetCache(SearchableCache, Metrics):
             if (ingest_status in (IngestStatus.EXTERNAL.value,
                                   IngestStatus.PUBLISHED.value)):
                 item['node'] = Asset(**item['node'])
-                results.append(Edge(**item))
+                results.append(
+                    Edge.model_validate(self._with_typed_origin(item))
+                )
 
         return results
 
@@ -272,7 +277,9 @@ class AssetCache(SearchableCache, Metrics):
         '''
 
         if isinstance(edge, Edge):
-            cursor: str = self.get_cursor(edge.origin, edge.node.asset_id)
+            cursor: str = self.get_cursor(
+                edge.origin_id, edge.node.asset_id
+            )
         else:
             cursor = edge
 
@@ -295,7 +302,7 @@ class AssetCache(SearchableCache, Metrics):
 
         cursor: str
         if isinstance(edge, Edge):
-            cursor = self.get_cursor(edge.origin, edge.node.asset_id)
+            cursor = self.get_cursor(edge.origin_id, edge.node.asset_id)
         else:
             cursor = edge
 
@@ -351,7 +358,7 @@ class AssetCache(SearchableCache, Metrics):
                 asset.published_timestamp = \
                     datetime.fromtimestamp(asset.published_timestamp)
             item['node'] = asset
-            results.append(Edge(**item))
+            results.append(Edge.model_validate(self._with_typed_origin(item)))
 
         return results
 
@@ -494,7 +501,10 @@ class AssetCache(SearchableCache, Metrics):
         :returns: the renewed asset
         '''
 
-        member_id: UUID = edge.origin
+        if edge.origin_id_type != IdType.MEMBER:
+            return None
+
+        member_id = UUID(edge.origin_id)
         node: Asset = edge.node
         asset_id: UUID = node.asset_id
 
@@ -541,14 +551,10 @@ class AssetCache(SearchableCache, Metrics):
             if metrics and metric in metrics:
                 metrics[metric].inc()
 
-        node: dict[str, object] = data['edges'][0]['node']
-        asset: Edge = Edge(
-            origin=member_id,
-            cursor=data['edges'][0]['cursor'],
-            node=self.asset_class(**node)
-        )
-
-        return asset
+        for item in data['edges']:
+            if item.get('origin_id_type') == IdType.MEMBER.value:
+                return Edge[Asset].model_validate(item)
+        return None
 
     async def _asset_query(self, member_id: UUID, asset_id: UUID,
                            asset_class_name: str,

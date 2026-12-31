@@ -14,6 +14,11 @@ root-directory, ie.: /byoda/sqlite/<member_id>.db
 import os
 import shutil
 
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from sqlite3 import SQLITE_CONSTRAINT_PRIMARYKEY
+from sqlite3 import SQLITE_CONSTRAINT_ROWID
+from sqlite3 import SQLITE_CONSTRAINT_UNIQUE
 from uuid import UUID
 from typing import Self
 from typing import TypeVar
@@ -30,6 +35,8 @@ from byoda.datatypes import CloudType
 from byoda.datatypes import MemberInfo
 from byoda.datatypes import MemberStatus
 from byoda.datatypes import AnyScalarType
+from byoda.exceptions import ByodaDuplicateKeyError
+from byoda.exceptions import ByodaValueError
 
 from byoda.secrets.data_secret import DataSecret
 
@@ -38,6 +45,7 @@ from byoda.util.paths import Paths
 from byoda import config
 
 from .sqlstorage import Sql
+from .sqlstorage import SqlTransaction
 
 Network = TypeVar('Network')
 Account = TypeVar('Account')
@@ -52,6 +60,40 @@ _LOGGER: Logger = getLogger(__name__)
 
 BACKUP_FILE_EXTENSION: str = '.backup'
 PROTECTED_FILE_EXTENSION: str = '.protected'
+
+
+def _integrity_error(exc: aiosqlite.IntegrityError) -> ByodaValueError:
+    if getattr(exc, 'sqlite_errorcode', None) in (
+        SQLITE_CONSTRAINT_UNIQUE, SQLITE_CONSTRAINT_PRIMARYKEY,
+        SQLITE_CONSTRAINT_ROWID,
+    ):
+        return ByodaDuplicateKeyError(str(exc))
+    return ByodaValueError(str(exc))
+
+
+class _SqliteTransaction:
+    def __init__(self, conn: aiosqlite.Connection) -> None:
+        self._conn = conn
+
+    async def execute(self, command: str,
+                      data: dict[str, AnyScalarType] | None = None,
+                      fetchall: bool | None = None
+                      ) -> int | dict | list[dict] | None:
+        try:
+            async with self._conn.execute(command, data) as cursor:
+                if fetchall is None:
+                    if cursor.description is not None and cursor.rowcount == 0:
+                        # SQLite only sets the affected count after RETURNING
+                        # rows have been consumed.
+                        async for _ in cursor:
+                            pass
+                    return cursor.rowcount
+                if fetchall is False:
+                    row = await cursor.fetchone()
+                    return dict(row) if row is not None else None
+                return [dict(row) for row in await cursor.fetchall()]
+        except aiosqlite.IntegrityError as exc:
+            raise _integrity_error(exc) from exc
 
 
 class SqliteStorage(Sql):
@@ -168,6 +210,9 @@ class SqliteStorage(Sql):
                         await db_conn.commit()
 
                     return result
+                except aiosqlite.IntegrityError as exc:
+                    await db_conn.rollback()
+                    raise _integrity_error(exc) from exc
                 except aiosqlite.Error as exc:
                     tries += 1
                     _LOGGER.error(
@@ -180,6 +225,23 @@ class SqliteStorage(Sql):
             raise RuntimeError(
                 f'Failed {tries} attempts to execute SQL {command}'
             )
+
+    @override
+    @asynccontextmanager
+    async def transaction(
+        self, member_id: UUID,
+    ) -> AsyncIterator[SqlTransaction]:
+        datafile = self.database_filepath(member_id)
+        async with aiosqlite.connect(datafile) as conn:
+            conn.row_factory = aiosqlite.Row
+            async with conn.execute('BEGIN IMMEDIATE'):
+                pass
+            try:
+                yield _SqliteTransaction(conn)
+                await conn.commit()
+            except BaseException:
+                await conn.rollback()
+                raise
 
     async def _prep_account_db_file(self, server: PodServer,
                                     data_secret: DataSecret) -> bool:

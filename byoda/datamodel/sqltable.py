@@ -9,7 +9,7 @@ Class for SQL tables generated based on data classes
 
 import re
 
-from copy import copy
+from hashlib import sha256
 from uuid import UUID
 from typing import Self
 from typing import TypeVar
@@ -20,7 +20,9 @@ from logging import getLogger
 
 import orjson
 
-from byoda.datamodel.table import QueryResult
+from byoda.datamodel.table import QueryResult, RowChange, Table
+from byoda.datamodel.table import UpsertDenied, UpsertIncomplete
+from byoda.datamodel.table import row_to_change_side
 
 from byoda.datamodel.table import META_COLUMNS
 from byoda.datamodel.table import META_CURSOR_COLUMN
@@ -30,24 +32,25 @@ from byoda.datamodel.table import CACHE_COLUMNS
 from byoda.datamodel.table import CACHE_EXPIRE_COLUMN
 from byoda.datamodel.table import CACHE_ORIGIN_CLASS_COLUMN
 
-from byoda.datatypes import IdType
+from byoda.datatypes import IdType, PagingMode
 from byoda.datatypes import DataType
 from byoda.datatypes import CounterFilter
+from byoda.datatypes import DataOperationType
 
 from byoda.datamodel.dataclass import SchemaDataItem
 from byoda.datamodel.dataclass import SchemaDataScalar
 from byoda.datamodel.dataclass import SchemaDataArray
 
 from byoda.datamodel.datafilter import DataFilterSet
+from byoda.datamodel.origin import Origin
+from byoda.datamodel.origin import canonicalise_key_values
+from byoda.datamodel.selector import Selector, SelectorKind
 
-from byoda.exceptions import ByodaRuntimeError
-
-from .table import Table
+from byoda.exceptions import ByodaRuntimeError, ByodaValueError
 
 _LOGGER: Logger = getLogger(__name__)
 
 Sql = TypeVar('Sql')
-SqlCursor = TypeVar('SqlCursor')
 SqlConnection = TypeVar('SqlConnection')
 
 RX_SQL_SAFE_VALUE: re.Pattern[str] = re.compile(r'^[a-zA-Z0-9_]+$')
@@ -64,6 +67,7 @@ class SqlTable(Table):
         'referenced_class', 'columns', 'cache_only', 'expires_after',
         'log_extra'
     ]
+    not_null_columns: frozenset[str] = frozenset()
 
     def __init__(self, data_class: SchemaDataItem, sql_store: Sql,
                  member_id: UUID) -> None:
@@ -142,13 +146,16 @@ class SqlTable(Table):
             storage_type: str = self.sql_store.get_column_type(
                 column.storage_type
             )
-            stmt += f'{column.storage_name} {storage_type}, '
+            definition = self._column_definition(
+                column.storage_name, storage_type
+            )
+            stmt += f'{definition}, '
 
         # We calculate a hash for each row, which is used for pagination
         column_name: str
         column_type: str
         for column_name, column_type in META_COLUMNS.items():
-            stmt += f'{column_name} {column_type}, '
+            stmt += f'{self._column_definition(column_name, column_type)}, '
 
         # rowids are used as cursors for pagination
         if not self.sql_store.has_rowid():
@@ -158,10 +165,13 @@ class SqlTable(Table):
         # add an 'expires' column to the table and make sure it is updated
         # every time we append or mutate data
         if self.cache_only:
-            stmt += f'{CACHE_EXPIRE_COLUMN} FLOAT8, '
+            expire_type = self.sql_store.get_column_type(
+                CACHE_COLUMNS[CACHE_EXPIRE_COLUMN]
+            )
+            stmt += f'{CACHE_EXPIRE_COLUMN} {expire_type}, '
             stmt += f'{CACHE_ORIGIN_CLASS_COLUMN} TEXT, '
 
-        stmt = stmt.rstrip(', ') + f'{self.sql_store.supports_strict()})'
+        stmt = stmt.rstrip(', ') + f'){self.sql_store.supports_strict()}'
 
         _LOGGER.debug(
             f'Conditionally creating table: {stmt}', extra=self.log_extra
@@ -169,6 +179,10 @@ class SqlTable(Table):
         await self.sql_store.execute(stmt, self.member_id)
 
         await self.reconcile_table_columns()
+
+    def _column_definition(self, name: str, storage_type: str) -> str:
+        not_null = ' NOT NULL' if name in self.not_null_columns else ''
+        return f'{name} {storage_type}{not_null}'
 
     async def reconcile_table_columns(self) -> None:
         '''
@@ -229,9 +243,12 @@ class SqlTable(Table):
 
         if not current_sql_type:
             _LOGGER.debug('Adding column', extra=self.log_extra)
+            definition = self._column_definition(
+                column.storage_name, column.storage_type
+            )
             stmt = (
                 f'ALTER TABLE {self.storage_table_name} '
-                f'ADD COLUMN {column.storage_name} {column.storage_type};'
+                f'ADD COLUMN {definition};'
             )
             await self.sql_store.execute(stmt, self.member_id)
 
@@ -261,9 +278,10 @@ class SqlTable(Table):
                         'column': column_name
                     }
                 )
+                definition = self._column_definition(column_name, column_type)
                 stmt = (
                     f'ALTER TABLE {self.storage_table_name} '
-                    f'ADD COLUMN {column_name} {column_type};'
+                    f'ADD COLUMN {definition};'
                 )
                 await self.sql_store.execute(stmt, self.member_id)
 
@@ -273,6 +291,7 @@ class SqlTable(Table):
                     f'BYODA_IDX_{self.storage_table_name}_{column_name} '
                     f'ON {self.storage_table_name}({column_name})'
                 )
+                await self.sql_store.execute(stmt, self.member_id)
                 _LOGGER.debug(
                     'Created index', extra=self.log_extra | {
                         'column_storage_name': self.storage_table_name,
@@ -363,7 +382,7 @@ class SqlTable(Table):
             if (column_name in META_COLUMNS
                     or column_name == 'rowid'
                     or column_name in CACHE_COLUMNS):
-                if value:
+                if value is not None:
                     meta[column_name] = value
                 continue
 
@@ -441,73 +460,12 @@ class SqlTable(Table):
 
         return value
 
-    def sql_update_values_clause(
-        self, data: dict[str, object], cursor: str,
-        origin_id: UUID | None, origin_id_type: IdType | None,
-        origin_class_name: str | None
-    ) -> tuple[str, dict[str, object]]:
-
-        values: dict[str, object] = {}
-
-        stmt: str = ''
-
-        column: SchemaDataItem
-        for column in self.columns.values():
-            value: str = data.get(column.name)
-
-            # We only include columns for which a value is available
-            # in the 'data' dict
-            if value is None:
-                continue
-
-            placeholder: str = self.sql_store.get_named_placeholder(
-                column.storage_name
-            )
-            stmt += f'{column.storage_name} = {placeholder}, '
-
-            db_value: object = self.convert_to_storage_type(column, value)
-            values[column.storage_name] = db_value
-
-        if cursor:
-            placeholder: str = self.sql_store.get_named_placeholder(
-                META_CURSOR_COLUMN
-            )
-
-            stmt += f'{META_CURSOR_COLUMN} = {placeholder}, '
-            values[META_CURSOR_COLUMN] = cursor
-
-        if origin_id and origin_id_type:
-            placeholder_id: str = self.sql_store.get_named_placeholder(
-                META_ID_COLUMN
-            )
-            placeholder_type: str = self.sql_store.get_named_placeholder(
-                META_ID_TYPE_COLUMN
-            )
-            stmt += (
-                f'{META_ID_COLUMN} = {placeholder_id}, '
-                f'{META_ID_TYPE_COLUMN} = {placeholder_type}, '
-            )
-            values[META_ID_COLUMN] = str(origin_id)
-            values[META_ID_TYPE_COLUMN] = origin_id_type.value
-
-        if self.cache_only:
-            placeholder: str = self.sql_store.get_named_placeholder(
-                CACHE_EXPIRE_COLUMN
-            )
-            stmt += f'{CACHE_EXPIRE_COLUMN} = {placeholder}, '
-            now: datetime = datetime.now(tz=UTC).timestamp()
-            values[CACHE_EXPIRE_COLUMN] = int(now + self.expires_after)
-
-            if origin_class_name is not None:
-                placeholder: str = self.sql_store.get_named_placeholder(
-                    CACHE_ORIGIN_CLASS_COLUMN
-                )
-                stmt += f'{CACHE_ORIGIN_CLASS_COLUMN} = {placeholder}, '
-                values[CACHE_ORIGIN_CLASS_COLUMN] = origin_class_name
-
-        stmt = stmt.rstrip(', ') + ' '
-
-        return stmt, values
+    def get_cursor_hash(self, data: dict, origin: Origin | None) -> str:
+        """Hash the values as they will be stored in this table."""
+        return Table.get_cursor_hash({
+            name: self.convert_to_storage_type(column, data[name])
+            for name, column in self.columns.items() if name in data
+        }, origin)
 
     def sql_insert_values_clause(
         self, data: dict[str, object], cursor: str, origin_id: UUID | None,
@@ -657,26 +615,12 @@ class ObjectSqlTable(SqlTable):
 
         return required_fields
 
-    def get_cursor_hash(self, data: dict[str, object], origin_member_id: UUID
-                        ) -> str:
-        '''
-        Returns the cursor for the data. The cursor can be used
-        to select the data from the table
-
-        :param data: the data for the object
-        :param origin_member_id: the member_id of the member that provided
-        the data
-        :returns: str
-        '''
-
-        return Table.get_cursor_hash(
-            data, origin_member_id, self.required_fields
-        )
-
     async def query(self, data_filter_set: DataFilterSet = None,
                     first: int = None, after: int = None,
                     fields: set[str] | None = None,
                     meta_filters: DataFilterSet | None = None,
+                    paging: PagingMode = PagingMode.CURSOR,
+                    after_rowid: int | None = None,
                     ) -> list[QueryResult] | None:
         '''
         Get the data from the table. As this is an object table,
@@ -684,7 +628,7 @@ class ObjectSqlTable(SqlTable):
 
         :param data_filter_set: filters to apply to the SQL query
         :param first: number of objects to return
-        :param after: offset to start returning objects from
+        :param after: content cursor to start returning objects after
 
         :returns: list of tuples of the data and its metadata
         '''
@@ -708,14 +652,22 @@ class ObjectSqlTable(SqlTable):
 
         query_fields = query_fields.rstrip(', ')
 
-        if not query_fields:
+        if query_fields:
+            query_fields += ', ' + ', '.join(META_COLUMNS)
+        else:
             query_fields = '*'
 
         stmt: str = (
             f'SELECT rowid, {query_fields} FROM {self.storage_table_name} '
         )
+        parameters = None
+        if paging == PagingMode.ROWID and after_rowid is not None:
+            placeholder = self.sql_store.get_named_placeholder('after_rowid')
+            stmt += f'WHERE rowid > {placeholder}'
+            parameters = {'after_rowid': after_rowid}
+
         rows = await self.sql_store.execute(
-            stmt, member_id=self.member_id, data=None,
+            stmt, member_id=self.member_id, data=parameters,
             autocommit=False, fetchall=True
         )
 
@@ -792,7 +744,7 @@ class ObjectSqlTable(SqlTable):
 
 
 class ArraySqlTable(SqlTable):
-    def __init__(self, data_class: SchemaDataItem, sql_store: Sql,
+    def __init__(self, data_class: SchemaDataArray, sql_store: Sql,
                  member_id: UUID) -> None:
         '''
         Constructor for a SQL table for a top-level arrays in the schema
@@ -805,6 +757,7 @@ class ArraySqlTable(SqlTable):
 
         super().__init__(data_class, sql_store, member_id)
 
+        self.data_class = data_class
         self.columns: dict[str, SchemaDataItem] = self.referenced_class.fields
 
         for data_item in self.columns.values():
@@ -814,6 +767,37 @@ class ArraySqlTable(SqlTable):
             data_item.storage_type = self.sql_store.get_native_datatype(
                 adapted_type
             )
+
+        self.key_columns: list[str] = [
+            self.columns[name].storage_name for name in data_class.key_fields
+        ]
+        origin_columns = (
+            [META_ID_TYPE_COLUMN, META_ID_COLUMN] if data_class.origin_key
+            else []
+        )
+        self.not_null_columns = frozenset(self.key_columns + origin_columns)
+        self.key_index_name: str | None = None
+        if self.key_columns:
+            self.key_columns.extend(origin_columns)
+            prefix = f'BYODA_PK_{self.storage_table_name}'
+            name = f'{prefix}_{self.referenced_class.primary_key_name}'
+            name_bytes = name.encode('utf-8')
+            if len(name_bytes) > 63:
+                digest = sha256(name_bytes).hexdigest()[:12]
+                prefix_bytes = prefix.encode('utf-8')[:63 - len(digest) - 1]
+                prefix = prefix_bytes.decode('utf-8', 'ignore')
+                name = f'{prefix}_{digest}'
+            self.key_index_name = name
+
+    async def create(self) -> None:
+        await super().create()
+        if self.key_index_name:
+            columns = ', '.join(self.key_columns)
+            stmt = (
+                f'CREATE UNIQUE INDEX IF NOT EXISTS "{self.key_index_name}" '
+                f'ON {self.storage_table_name}({columns})'
+            )
+            await self.sql_store.execute(stmt, self.member_id)
 
     @property
     def required_fields(self) -> set[str]:
@@ -826,16 +810,16 @@ class ArraySqlTable(SqlTable):
 
         return self.referenced_class.required_fields
 
-    def get_cursor_hash(self, data: dict[str, object], origin_memeber_id: UUID
-                        ) -> str:
-        '''
-        Returhs the cursor (hash) for the required fields of the data
-        '''
-
-        if not self.referenced_class:
-            raise ValueError('This array does not reference objects')
-
-        return self.referenced_class.get_cursor_hash(data, origin_memeber_id)
+    def counter_storage_value(self, field: str, value: object) -> object:
+        """Use the stored representation without rounding a comparison."""
+        column = self.columns[field]
+        if (column.type == DataType.INTEGER and isinstance(value, float)
+                and not value.is_integer()):
+            return value
+        stored = self.convert_to_storage_type(column, value)
+        if stored is not None and column.type == DataType.DATETIME:
+            return float(stored)
+        return stored
 
     async def count(self, counter_filter: CounterFilter) -> int:
         '''
@@ -852,11 +836,15 @@ class ArraySqlTable(SqlTable):
 
         data: dict = {}
         if counter_filter:
-            stmt += ' WHERE'
+            conditions = []
             for field_name, value in counter_filter.items():
-                column_name: str = self.get_column_name(field_name)
-                stmt += f' {column_name} = :{column_name}'
-                data[column_name] = value
+                column_name = self.get_column_name(field_name)
+                placeholder = self.sql_store.get_named_placeholder(column_name)
+                conditions.append(f'{column_name} = {placeholder}')
+                data[column_name] = self.counter_storage_value(
+                    field_name, value
+                )
+            stmt += ' WHERE ' + ' AND '.join(conditions)
 
         rows: list[dict[str, any]] = await self.sql_store.execute(
             stmt, member_id=self.member_id, data=data, fetchall=True)
@@ -869,6 +857,8 @@ class ArraySqlTable(SqlTable):
                     first: int = None, after: str = None,
                     fields: set[str] | None = None,
                     meta_filters: DataFilterSet | None = None,
+                    paging: PagingMode = PagingMode.CURSOR,
+                    after_rowid: int | None = None,
                     ) -> list[QueryResult] | None:
         '''
         Get one of more rows from the table normalized to the
@@ -876,9 +866,11 @@ class ArraySqlTable(SqlTable):
 
         :param data_filter_set: filters to apply to the SQL query
         :param first: number of objects to return
-        :param after: offset to start returning objects from
+        :param after: content cursor to start returning objects after
         :param fields: fields to include in the response
         :param meta_filters: filters to apply to the metadata
+        :param paging: pagination boundary type
+        :param after_rowid: optional row ID boundary for ROWID pagination
         :returns: list of tuples of the data and its metadata
         '''
 
@@ -892,7 +884,9 @@ class ArraySqlTable(SqlTable):
 
         query_fields = query_fields.rstrip(', ')
 
-        if not query_fields:
+        if query_fields:
+            query_fields += ', ' + ', '.join(META_COLUMNS)
+        else:
             query_fields = '*'
 
         stmt: str = (
@@ -912,10 +906,11 @@ class ArraySqlTable(SqlTable):
         if expressions:
             stmt += 'WHERE ' + ' AND '.join(expressions)
 
-        if after:
+        if after or (paging == PagingMode.ROWID and after_rowid is not None):
             try:
                 stmt = await self._add_cursor_to_query(
-                    stmt, placeholders, after, bool(expressions)
+                    stmt, placeholders, after, bool(expressions),
+                    paging=paging, after_rowid=after_rowid,
                 )
             except FileNotFoundError:
                 # Cursor was not found in the table
@@ -954,86 +949,182 @@ class ArraySqlTable(SqlTable):
         return results
 
     async def _add_cursor_to_query(self, stmt: str,
-                                   placeholders: dict[str, object], after: str,
-                                   has_where: bool) -> str:
-        '''
-        Adds to SQL query to return rows after the specified cursor. Updates
-        provided 'placeholders' dict with value for the 'rowid' meta-column
-
-        :param stmt: SQL statement to add the cursor to
-        :param placeholders: placeholders for the SQL statement
-        :param after: cursor to return rows after
-        :param has_where: whether the statement already has a WHERE clause
-        :returns: the updated SQL statement
-        '''
-
-        cursor_stmt: str = stmt
-        if has_where:
-            cursor_stmt += ' AND '
-        else:
-            cursor_stmt += 'WHERE '
-
-        placeholder: str = self.sql_store.get_named_placeholder('cursor')
-        cursor_stmt += f'cursor = {placeholder} LIMIT 1'
-        cursor_placeholders: dict[str, str] = copy(placeholders)
-        cursor_placeholders['cursor'] = after
-
-        rows = await self.sql_store.execute(
-            cursor_stmt, member_id=self.member_id,
-            data=cursor_placeholders, autocommit=False, fetchall=True
-        )
-
-        updated_stmt: str = stmt
-        if rows:
-            if has_where:
-                updated_stmt += ' AND '
-            else:
-                updated_stmt += 'WHERE '
-
-            placeholder: str = self.sql_store.get_named_placeholder('rowid')
-            updated_stmt += f'rowid > {placeholder} '
-            placeholders['rowid'] = rows[0]['rowid']
-        else:
-            _LOGGER.debug(
-                f'Cursor {after} not found in table {self.storage_table_name}'
+                                   placeholders: dict[str, object],
+                                   after: str | None, has_where: bool,
+                                   paging: PagingMode = PagingMode.CURSOR,
+                                   after_rowid: int | None = None) -> str:
+        """Apply the row-ID boundary, resolving a content cursor if needed."""
+        conjunction = ' AND ' if has_where else ' WHERE '
+        if paging != PagingMode.ROWID or after_rowid is None:
+            placeholder = self.sql_store.get_named_placeholder('cursor')
+            cursor_stmt = (
+                f'{stmt}{conjunction}cursor = {placeholder} '
+                'ORDER BY rowid ASC LIMIT 1'
             )
-            raise FileNotFoundError('Cursor not fonund in table')
+            rows = await self.sql_store.execute(
+                cursor_stmt, member_id=self.member_id,
+                data=placeholders | {'cursor': after},
+                autocommit=False, fetchall=True,
+            )
+            if not rows:
+                _LOGGER.debug(
+                    f'Cursor {after} not found in {self.storage_table_name}'
+                )
+                raise FileNotFoundError('Cursor not found in table')
+            after_rowid = rows[0]['rowid']
 
-        return updated_stmt
+        placeholder = self.sql_store.get_named_placeholder('after_rowid')
+        placeholders['after_rowid'] = after_rowid
+        return f'{stmt}{conjunction}rowid > {placeholder}'
 
-    async def append(self, data: dict[str, object], cursor: str,
-                     origin_id: UUID, origin_id_type: IdType,
-                     origin_class_name: str) -> int:
-        '''
-        Append a row to the table
+    async def append(self, data: dict[str, object], cursor: str | None,
+                     origin_id: UUID | int | str | None,
+                     origin_id_type: IdType | None,
+                     origin_class_name: str | None) -> RowChange:
+        """Append a row and return its stored data and metadata."""
 
-        :param data: k/v pairs for data to be stored in the table
-        :param cursor: pagination cursor calculated for the data
-        :returns: the number of rows added to the table
-        '''
+        data = self._canonicalise_write_data(data)
+        if self.data_class.origin_key and (
+            origin_id is None or origin_id_type is None
+        ):
+            raise ByodaValueError(
+                f'An origin is required for {self.class_name}'
+            )
+        origin = None
+        if origin_id is not None and origin_id_type is not None:
+            origin = Origin.from_columns(origin_id_type.value, origin_id)
+            origin_id = origin.id
+        if cursor is None:
+            cursor = self.get_cursor_hash(data, origin)
 
-        stmt: str = f'INSERT INTO {self.storage_table_name} '
-        values: dict[str, object] = {}
-
-        values_stmt: str
-        values_data: dict[str, object]
-        values_stmt, values_data = self.sql_insert_values_clause(
+        values_stmt, values = self.sql_insert_values_clause(
             data=data, cursor=cursor,
             origin_id=origin_id, origin_id_type=origin_id_type,
             origin_class_name=origin_class_name,
         )
-
-        stmt += values_stmt
-        values |= values_data
-
-        result = await self.sql_store.execute(
-            stmt, member_id=self.member_id, data=values,
-            autocommit=True
+        stmt = (
+            f'INSERT INTO {self.storage_table_name} {values_stmt}'
+            'RETURNING rowid, *'
         )
+        async with self.sql_store.transaction(self.member_id) as txn:
+            row = await txn.execute(stmt, values, fetchall=False)
+            new, new_meta = row_to_change_side(self, row)
+            return RowChange(row['rowid'], None, new, None, new_meta)
 
-        result: int = self.sql_store.get_row_count(result)
+    def _canonicalise_write_data(self, data: dict) -> dict:
+        for field in self.data_class.key_fields:
+            if data.get(field) is None:
+                raise ByodaValueError(f'Key field {field} is required')
+        return canonicalise_key_values(self.data_class, data)
 
-        return result
+    async def upsert(self, data: dict, origin: Origin,
+                     origin_class_name: str | None, allow_insert: bool,
+                     allow_update: bool, required_fields: set[str]
+                     ) -> RowChange:
+        """Insert a complete row or patch the row matching its full key."""
+        if not self.key_columns:
+            raise ByodaValueError(
+                f'Upsert requires a key on {self.class_name}'
+            )
+
+        data = self._canonicalise_write_data({
+            name: value for name, value in data.items() if value is not None
+        })
+        origin = Origin.from_columns(origin.id_type.value, origin.id)
+        placeholder = self.sql_store.get_named_placeholder
+        key_values = {
+            self.columns[name].storage_name:
+                self.convert_to_storage_type(self.columns[name], data[name])
+            for name in self.data_class.key_fields
+        }
+        if self.data_class.origin_key:
+            key_values[META_ID_TYPE_COLUMN] = origin.id_type.value
+            key_values[META_ID_COLUMN] = origin.id
+
+        key_filter = ' AND '.join(
+            f'{column} = {placeholder(column)}' for column in self.key_columns
+        )
+        select = (
+            f'SELECT rowid, * FROM {self.storage_table_name} '
+            f'WHERE {key_filter}'
+        )
+        # PostgreSQL provides explicit row IDs and row locks. SQLite takes
+        # the write lock at BEGIN IMMEDIATE.
+        if not self.sql_store.has_rowid():
+            select += ' FOR UPDATE'
+
+        missing_fields = set(required_fields) - data.keys()
+        try_insert = allow_insert and not missing_fields
+        if try_insert:
+            cursor = self.get_cursor_hash(data, origin)
+            insert_clause, insert_values = self.sql_insert_values_clause(
+                data, cursor, origin.id, origin.id_type, origin_class_name,
+            )
+            conflict_columns = ', '.join(self.key_columns)
+            insert = (
+                f'INSERT INTO {self.storage_table_name} {insert_clause}'
+                f'ON CONFLICT ({conflict_columns}) DO NOTHING '
+                'RETURNING rowid, *'
+            )
+
+        async with self.sql_store.transaction(self.member_id) as txn:
+            # A conflicting row can disappear before SELECT locks it.
+            for _ in range(4):  # Initial attempt and up to three retries.
+                if try_insert:
+                    row = await txn.execute(
+                        insert, insert_values, fetchall=False
+                    )
+                    if row is not None:
+                        new, new_meta = row_to_change_side(self, row)
+                        return RowChange(
+                            row['rowid'], None, new, None, new_meta
+                        )
+
+                row = await txn.execute(select, key_values, fetchall=False)
+                if row is not None:
+                    break
+                if not allow_insert:
+                    raise UpsertDenied(DataOperationType.APPEND)
+                if not try_insert:
+                    missing = ', '.join(sorted(missing_fields))
+                    raise UpsertIncomplete(
+                        f'Missing required fields: {missing}'
+                    )
+            else:
+                raise ByodaRuntimeError(
+                    f'Repeatedly lost the conflicting row in {self.class_name}'
+                )
+
+            if not allow_update:
+                raise UpsertDenied(DataOperationType.UPDATE)
+
+            old, old_meta = row_to_change_side(self, row)
+            merged = old.copy()
+            values = {}
+            for name, column in self.columns.items():
+                if name in data and column.storage_name not in key_values:
+                    value = self.convert_to_storage_type(column, data[name])
+                    values[column.storage_name] = value
+                    merged[name] = value
+
+            values[META_CURSOR_COLUMN] = Table.get_cursor_hash(
+                merged, old_meta.origin
+            )
+            if self.cache_only:
+                values[CACHE_EXPIRE_COLUMN] = (
+                    datetime.now(tz=UTC).timestamp() + self.expires_after
+                )
+            assignments = ', '.join(
+                f'{column} = {placeholder(column)}' for column in values
+            )
+            values['rowid'] = row['rowid']
+            update = (
+                f'UPDATE {self.storage_table_name} SET {assignments} '
+                f'WHERE rowid = {placeholder("rowid")} RETURNING rowid, *'
+            )
+            updated = await txn.execute(update, values, fetchall=False)
+            new, new_meta = row_to_change_side(self, updated)
+            return RowChange(updated['rowid'], old, new, old_meta, new_meta)
 
     async def mutate(self, data: dict, cursor: str, origin_id: UUID,
                      origin_id_type: IdType, origin_class_name: str,
@@ -1044,105 +1135,124 @@ class ArraySqlTable(SqlTable):
 
         :param data: k/v pairs for data to be stored in the table
         :param data_filters: filters to select the rows to update
-        :param origin_id: the ID of the source for the data
-        :param origin_id_type: the type of ID of the source for the data
-        :returns: the number of rows mutated to the table
+        :returns: the number of rows mutated in the table
         '''
 
-        return await self.update(
-            data, cursor, data_filters, origin_id, origin_id_type,
-            origin_class_name,
-            placeholder_function=self.sql_store.get_named_placeholder
-        )
+        return len(await self.update(data=data, selector=data_filters))
 
-    async def update(self, data: dict, cursor: str,
-                     data_filters: DataFilterSet,
-                     origin_id: UUID | None, origin_id_type: IdType | None,
-                     origin_class_name: str | None,
-                     placeholder_function: callable) -> int:
-        '''
-        updates ones or more records
+    def _capture_statement(
+        self, selector: Selector | DataFilterSet, origin_scope: Origin | None,
+    ) -> tuple[str, dict]:
+        if isinstance(selector, DataFilterSet):
+            selector = Selector.from_filter(selector)
 
-        :param data: k/v pairs for data to be stored in the table
-        :param cursor: pagination cursor calculated for the data
-        :param data_filters: filters to select the rows to update
-        :param origin_id: the ID of the source for the data
-        :param origin_id_type: the type of ID of the source for the data
-        :param origin_class_name: the class that the data was sourced from
-        :returns: the number of rows mutated to the table
-        '''
-
-        if data_filters is None:
-            raise ValueError('This operation requires one comparison')
-        data_filters.require_single()
-
-        stmt: str = f'UPDATE {self.storage_table_name} SET '
-        values: dict[str, object] = {}
-
-        values_clause: str
-        values_data: dict[str, object]
-        values_clause, values_data = self.sql_update_values_clause(
-            data=data, cursor=cursor,
-            origin_id=origin_id, origin_id_type=origin_id_type,
-            origin_class_name=origin_class_name
-        )
-        stmt += values_clause
-        values |= values_data
-
-        where_clause: str
-        filter_data: str
-        where_clause, filter_data = self.sql_where_clause(
-            data_filters, placeholder_function=placeholder_function
-        )
-        if where_clause:
-            stmt += where_clause
-            values |= filter_data
+        placeholder = self.sql_store.get_named_placeholder
+        if selector is None:
+            raise ValueError('This operation requires a selector')
+        if selector.kind == SelectorKind.FILTER:
+            selector.filter.require_single()
+            expression, values = selector.filter.sql_expression(placeholder)
         else:
-            raise ByodaRuntimeError(
-                'Must specify one or more filters when updating data'
-            )
-
-        result: SqlCursor | int = await self.sql_store.execute(
-            stmt, member_id=self.member_id, data=values,
-            autocommit=True
-        )
-        return self.sql_store.get_row_count(result)
-
-    async def delete(self, data_filters: DataFilterSet,
-                     placeholder_function: callable) -> int:
-        '''
-        Deletes one or more records based on the provided filters
-        '''
-
-        if data_filters is None:
-            raise ValueError('This operation requires one comparison')
-        data_filters.require_single()
-
-        stmt: str = f'DELETE FROM {self.storage_table_name} '
-        values: dict[str, object] = {}
-
-        if data_filters:
-            where_clause: str
-            filter_data: str
-            where_clause, filter_data = self.sql_where_clause(
-                data_filters, placeholder_function=placeholder_function
-            )
-            if not filter_data:
-                raise ByodaRuntimeError(
-                    'Must specify a value for a data filter to delete data'
+            values = {}
+            for name, value in selector.key.items():
+                column = self.columns[name]
+                values[column.storage_name] = self.convert_to_storage_type(
+                    column, value
                 )
-            stmt += where_clause
-            values |= filter_data
-        else:
-            raise ByodaRuntimeError(
-                'Must specify a data filter to delete data'
+            expression = ' AND '.join(
+                f'{name} = {placeholder(name)}' for name in values
             )
 
-        result: SqlCursor = await self.sql_store.execute(
-            stmt, member_id=self.member_id, data=values, autocommit=True
+        predicates = [f'({expression})']
+        for origin, prefix in ((origin_scope, 'scope'),
+                               (selector.key_origin, 'key_origin')):
+            if origin is not None:
+                type_param = f'{prefix}_type'
+                id_param = f'{prefix}_id'
+                predicates.extend((
+                    f'{META_ID_TYPE_COLUMN} = {placeholder(type_param)}',
+                    f'{META_ID_COLUMN} = {placeholder(id_param)}',
+                ))
+                values[type_param] = origin.id_type.value
+                values[id_param] = origin.id
+
+        where = ' AND '.join(predicates)
+        stmt = (
+            f'SELECT rowid, * FROM {self.storage_table_name} WHERE {where} '
+            'ORDER BY rowid'
+        )
+        if not self.sql_store.has_rowid():
+            stmt += ' FOR UPDATE'
+        return stmt, values
+
+    async def update(self, data: dict, selector: Selector | DataFilterSet,
+                     origin_scope: Origin | None = None) -> list[RowChange]:
+        """Capture the matching rows and patch each one in the transaction."""
+        select, select_values = self._capture_statement(selector, origin_scope)
+        placeholder = self.sql_store.get_named_placeholder
+        patch = {
+            name: self.convert_to_storage_type(column, data[name])
+            for name, column in self.columns.items()
+            if data.get(name) is not None
+            and column.storage_name not in self.key_columns
+        }
+        values = {
+            self.columns[name].storage_name: value
+            for name, value in patch.items()
+        }
+        if self.cache_only:
+            values[CACHE_EXPIRE_COLUMN] = (
+                datetime.now(tz=UTC).timestamp() + self.expires_after
+            )
+        assignments = ', '.join(
+            f'{column} = {placeholder(column)}'
+            for column in (*values, META_CURSOR_COLUMN)
+        )
+        update = (
+            f'UPDATE {self.storage_table_name} SET {assignments} '
+            f'WHERE rowid = {placeholder("rowid")} RETURNING rowid, *'
         )
 
-        return self.sql_store.get_row_count(result)
+        changes = []
+        async with self.sql_store.transaction(self.member_id) as txn:
+            rows = await txn.execute(select, select_values, fetchall=True)
+            for row in rows:
+                old, old_meta = row_to_change_side(self, row)
+                values[META_CURSOR_COLUMN] = Table.get_cursor_hash(
+                    old | patch, old_meta.origin,
+                )
+                values['rowid'] = row['rowid']
+                updated = await txn.execute(update, values, fetchall=False)
+                new, new_meta = row_to_change_side(self, updated)
+                changes.append(
+                    RowChange(row['rowid'], old, new, old_meta, new_meta)
+                )
+        return changes
+
+    async def delete(self, selector: Selector | DataFilterSet,
+                     origin_scope: Origin | None = None) -> list[RowChange]:
+        """Delete only the rows captured and locked by the transaction."""
+        select, values = self._capture_statement(selector, origin_scope)
+        placeholder = self.sql_store.get_named_placeholder
+        async with self.sql_store.transaction(self.member_id) as txn:
+            captured = await txn.execute(select, values, fetchall=True)
+            if not captured:
+                return []
+
+            ids = {f'row_{i}': row['rowid'] for i, row in enumerate(captured)}
+            in_clause = ', '.join(placeholder(name) for name in ids)
+            stmt = (
+                f'DELETE FROM {self.storage_table_name} '
+                f'WHERE rowid IN ({in_clause}) RETURNING rowid, *'
+            )
+            rows = await txn.execute(stmt, ids, fetchall=True)
+            changes = []
+            for row in rows:
+                old, old_meta = row_to_change_side(self, row)
+                changes.append(
+                    RowChange(row['rowid'], old, None, old_meta, None)
+                )
+        return changes
 
     async def expire(self, timestamp: int | float | datetime | None = None
                      ) -> int:

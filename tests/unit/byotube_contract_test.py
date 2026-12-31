@@ -10,10 +10,14 @@ of imported YouTube videos to the fields of the contract
 '''
 
 import unittest
+from unittest.mock import Mock
+from uuid import uuid4
 
 import orjson
 
 from byoda.datamodel.schema import Schema
+from byoda.datamodel.sqltable import ArraySqlTable
+from byoda.storage.sqlite import SqliteStorage
 
 from byoda.data_import.youtube_video import YouTubeVideo
 from byoda.data_import.scrape_exchange_youtube import video_from_payload
@@ -109,6 +113,74 @@ class TestByoTubeContract(unittest.TestCase):
         )
         self.assertIn('asset', data_classes)
         self.assertIn('channel', data_classes)
+
+    def test_reaction_classes_split(self) -> None:
+        classes = Schema(self.contract).get_data_classes(with_pubsub=False)
+        for old_name in (
+            'asset_reaction', 'asset_reactions', 'asset_reactions_received',
+        ):
+            self.assertNotIn(old_name, classes)
+
+        key = ['target_type', 'target_id', 'object_type', 'asset_id']
+        shared_fields = set(key) | {
+            'created_timestamp', 'asset_url', 'asset_class', 'member_id',
+            'claims',
+        }
+        for item, extra_fields in (
+            ('asset_vote', {'relation'}),
+            ('asset_bookmark', {'bookmark'}),
+            ('asset_list_entry', {
+                'list_name', 'keywords', 'annotations', 'categories',
+            }),
+        ):
+            with self.subTest(item=item):
+                self.assertEqual(set(classes[item].fields),
+                                 shared_fields | extra_fields)
+                expected_key = (
+                    key + ['list_name'] if item == 'asset_list_entry' else key
+                )
+                self.assertEqual(classes[item].primary_keys, expected_key)
+
+        for array, item in (
+            ('asset_votes', 'asset_vote'),
+            ('asset_votes_received', 'asset_vote'),
+            ('asset_bookmarks', 'asset_bookmark'),
+            ('asset_lists', 'asset_list_entry'),
+        ):
+            with self.subTest(array=array):
+                self.assertIs(classes[array].referenced_class, classes[item])
+                self.assertEqual(classes[array].key_fields,
+                                 classes[item].primary_keys)
+                self.assertEqual(classes[array].origin_key,
+                                 array == 'asset_votes_received')
+
+        for item, fields in (
+            ('network_link', ['member_id', 'relation']),
+            ('network_link_inbound', ['relation']),
+            ('channel', ['channel_id']),
+            ('message', ['message_id']),
+            ('asset', ['asset_id']),
+        ):
+            with self.subTest(item=item):
+                self.assertEqual(classes[item].primary_keys, fields)
+
+    def test_received_votes_marked_and_withdrawable(self) -> None:
+        classes = Schema(self.contract).get_data_classes(with_pubsub=False)
+        properties = self.contract['jsonschema']['properties']
+        permissions = {'read', 'append', 'update', 'delete', 'subscribe'}
+        for array in ('asset_votes_received', 'network_links_inbound'):
+            with self.subTest(array=array):
+                self.assertTrue(classes[array].origin_key)
+                table = ArraySqlTable(
+                    classes[array], Mock(spec=SqliteStorage), uuid4(),
+                )
+                self.assertEqual(table.key_columns[-2:], ['id_type', 'id'])
+                access_control = properties[array]['x-byoda-accesscontrol']
+                for entity in ('member', 'any_member', 'service'):
+                    self.assertEqual(
+                        set(access_control[entity]['permissions']),
+                        permissions,
+                    )
 
     def test_formats_imported_as_array(self) -> None:
         payload: dict[str, any] = {

@@ -25,6 +25,7 @@ from prometheus_client import Gauge
 
 from byoda.datamodel.metrics import Metrics
 
+from byoda.datatypes import IdType
 from byoda.models.data_api_models import Channel
 
 from byoda.models.data_api_models import EdgeResponse as Edge
@@ -140,7 +141,8 @@ class ChannelCache(SearchableCache, Metrics):
         return asset_list
 
     async def add_newest_channel(self, member_id: UUID | str,
-                                 channel: Channel | dict[str, any]) -> bool:
+                                 channel: Channel | dict[str, any], *,
+                                 host_member_id: UUID | None = None) -> bool:
         '''
         Add a channel to the cache and to the list of all channels
 
@@ -154,7 +156,9 @@ class ChannelCache(SearchableCache, Metrics):
         if not isinstance(channel, Channel):
             channel = Channel(**channel)
 
-        result: bool = await self.add_to_cache(member_id, channel)
+        result: bool = await self.add_to_cache(
+            member_id, channel, host_member_id=host_member_id
+        )
 
         # Check if channel is already in list of channels/creators
         channel_key: str = ChannelCache.get_channel_key(
@@ -247,7 +251,9 @@ class ChannelCache(SearchableCache, Metrics):
         cursor: str = ChannelCache.get_cursor(member_id, creator)
         key: str = ChannelCache.get_channel_key(member_id, creator)
         edge = Edge(
-            cursor=cursor, node=channel, origin=member_id, expires_at=0
+            cursor=cursor, node=channel, origin_id=str(member_id),
+            origin_id_type=IdType.MEMBER, host_member_id=member_id,
+            expires_at=0,
         )
 
         log_extra: dict[str, str] = {
@@ -273,19 +279,20 @@ class ChannelCache(SearchableCache, Metrics):
 
         expires_at: int = int(datetime.now(tz=UTC).timestamp()) + expires_in
 
-        channel = Channel(**node_data['node'])
-        edge.node = channel
+        edge = Edge[Channel].model_validate(self._with_typed_origin(node_data))
         edge.expires_at = max(0, expires_at)
 
         _LOGGER.debug(
             'Got oldest channel',
-            extra=log_extra | {'channel': channel.creator}
+            extra=log_extra | {'channel': edge.node.creator}
         )
 
         return edge
 
-    async def add_oldest_channel_back(self, member_id: UUID, channel: Channel
-                                      ) -> None:
+    async def add_oldest_channel_back(
+        self, member_id: UUID, channel: Channel, *,
+        host_member_id: UUID | None = None,
+    ) -> None:
         '''
         Add the oldest channel back to the list of channels. Does NOT
         store the channel in the cache.
@@ -300,7 +307,9 @@ class ChannelCache(SearchableCache, Metrics):
         if not isinstance(member_id, UUID):
             member_id = UUID(member_id)
 
-        await self.add_to_cache(member_id, channel)
+        await self.add_to_cache(
+            member_id, channel, host_member_id=host_member_id
+        )
 
         all_creators_key: str = ChannelCache.get_all_creators_key()
         data: list[tuple[str, str]] = await self.client.zrange(
@@ -369,10 +378,7 @@ class ChannelCache(SearchableCache, Metrics):
         if not node_data:
             return None
 
-        edge: Edge = Edge(**node_data)
-        edge.node = Channel(**node_data['node'])
-
-        return edge
+        return Edge[Channel].model_validate(self._with_typed_origin(node_data))
 
     @staticmethod
     def parse_channel_key(key: str) -> tuple[UUID, str]:
@@ -425,8 +431,8 @@ class ChannelCache(SearchableCache, Metrics):
 
         return f'{member_id}_{creator}'
 
-    async def add_to_cache(self, member_id: UUID, channel: Channel | dict
-                           ) -> bool:
+    async def add_to_cache(self, member_id: UUID, channel: Channel | dict, *,
+                           host_member_id: UUID | None = None) -> bool:
         '''
         Add channel to the cache. Does not update list of channels
         or set of channels.
@@ -451,7 +457,9 @@ class ChannelCache(SearchableCache, Metrics):
 
         edge_data: dict[str, any] = {
             'cursor': cursor,
-            'origin': str(member_id),
+            'origin_id': str(member_id),
+            'origin_id_type': IdType.MEMBER.value,
+            'host_member_id': str(host_member_id or member_id),
             'node': channel_data
         }
 

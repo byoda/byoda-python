@@ -26,7 +26,7 @@ from prometheus_client import start_http_server
 from prometheus_client import Counter
 from prometheus_client import Gauge
 
-from byoda.datatypes import DataRequestType
+from byoda.datatypes import DataRequestType, IdType
 
 from byoda.datamodel.network import Network
 from byoda.datamodel.service import Service
@@ -112,9 +112,13 @@ async def main() -> None:
             wait_time = min(wait_time * 2, MAX_WAIT)
             continue
 
+        if edge.origin_id_type != IdType.MEMBER:
+            continue
+
+        member_id = UUID(edge.origin_id)
         channel: Channel = edge.node
         log_data['channel'] = channel.creator
-        log_data['origin_id'] = edge.origin
+        log_data['origin_id'] = edge.origin_id
         now = int(datetime.now(tz=UTC).timestamp())
 
         stale_in: int = 0
@@ -127,7 +131,9 @@ async def main() -> None:
             log_data['stale_in'] = stale_in
             _LOGGER.debug('Next channel to become stale', extra=log_data)
             metrics['svc_channels_wait_for_stale_channel'].set(wait_time)
-            await channel_cache.add_oldest_channel_back(edge.origin, channel)
+            await channel_cache.add_oldest_channel_back(
+                member_id, channel, host_member_id=edge.host_member_id
+            )
             continue
 
         metrics['svc_channels_channel_refresh_attempts'].inc()
@@ -142,7 +148,8 @@ async def main() -> None:
                     'Adding channel back as newest channel', extra=log_data
                 )
                 await channel_cache.add_newest_channel(
-                    new_edge.origin, new_edge.node
+                    UUID(new_edge.origin_id), new_edge.node,
+                    host_member_id=new_edge.host_member_id,
                 )
             else:
                 metrics['svc_channels_channel_no_longer_available'].inc()
@@ -154,7 +161,7 @@ async def main() -> None:
                 # have retry lists for channels that can't be renewed
                 # because of connectivity issues
                 await channel_cache.add_oldest_channel_back(
-                    edge.origin, channel
+                    member_id, channel, host_member_id=edge.host_member_id
                 )
 
             continue
@@ -184,6 +191,9 @@ async def get_channel_from_pod(edge: Edge[Channel]) -> Edge[Channel] | None:
 
     :raises: RuntimeError if no connection could be made to the pod
     '''
+    if edge.origin_id_type != IdType.MEMBER:
+        return None
+
     service: Service = config.server.service
     network: Network = service.network
     metrics: dict[str, Counter | Gauge] = config.metrics
@@ -194,14 +204,14 @@ async def get_channel_from_pod(edge: Edge[Channel]) -> Edge[Channel] | None:
         'service_id': service.service_id,
         'network': network.name,
         'channel': channel.creator,
-        'origin_id': edge.origin
+        'origin_id': edge.origin_id
     }
     _LOGGER.debug('Getting channel from pod', extra=log_data)
 
     try:
         resp: HttpResponse = await DataApiClient.call(
             service.service_id, ASSET_CLASS, DataRequestType.QUERY,
-            member_id=edge.origin, network=network.name,
+            member_id=UUID(edge.origin_id), network=network.name,
             data_filter={'creator': {'eq': channel.creator}},
         )
 
@@ -226,7 +236,15 @@ async def get_channel_from_pod(edge: Edge[Channel]) -> Edge[Channel] | None:
             )
             return None
 
-        node: dict[str, any] = edges[0].get('node')
+        member_edge = next(
+            (item for item in edges
+             if item.get('origin_id_type') == IdType.MEMBER.value),
+            None,
+        )
+        if member_edge is None:
+            return None
+
+        node: dict[str, any] = member_edge.get('node')
         if not node or not isinstance(node, dict) or 'creator' not in node:
             _LOGGER.info(
                 'No node data returned for channel', extra=log_data
@@ -241,11 +259,7 @@ async def get_channel_from_pod(edge: Edge[Channel]) -> Edge[Channel] | None:
             return None
 
         _LOGGER.debug('Preparing data structure for updated channel')
-        new_channel: Channel = Channel(**node)
-        new_edge: Edge[Channel] = Edge(
-            origin=edge.origin, node=new_channel, cursor=edge.cursor
-        )
-        return new_edge
+        return Edge[Channel].model_validate(member_edge)
     except (ConnectError, HTTPError) as exc:
         _LOGGER.debug(
             'Failed to get channel from pod', extra=log_data | {

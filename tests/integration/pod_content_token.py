@@ -37,7 +37,6 @@ from byoda.datamodel.monetization import Monetizations
 from byoda.datatypes import IdType
 from byoda.datatypes import MonetizationType
 
-from byoda.storage.postgres import PostgresStorage
 
 from byoda.datastore.data_store import DataStore
 
@@ -140,9 +139,8 @@ class TestDirectoryApis(unittest.IsolatedAsyncioTestCase):
             'not_before': datetime.now(tz=timezone.utc) - timedelta(days=1)
         }
 
-        cursor: str = Table.get_cursor_hash(data, None, list(data.keys()))
         await key_table.append(
-            data, cursor, origin_id=None, origin_id_type=None,
+            data, None, origin_id=None, origin_id_type=None,
             origin_class_name=None
         )
 
@@ -199,9 +197,7 @@ class TestDirectoryApis(unittest.IsolatedAsyncioTestCase):
             expect_success=True
         )
         await key_table.delete(
-            DataFilterSet({'key_id': {'eq': key_id}}),
-            placeholder_function=PostgresStorage.get_named_placeholder
-
+            selector=DataFilterSet({'key_id': {'eq': key_id}}),
         )
 
     async def monetization_test(self, member_id: UUID,

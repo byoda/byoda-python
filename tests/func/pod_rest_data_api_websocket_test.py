@@ -115,28 +115,25 @@ async def listen_for_updates(
             member_id=member.member_id, internal=True, timeout=1800):
 
         data = orjson.loads(message)
+        test.assertEqual(set(data), {
+            'action', 'node', 'cursor', 'origin_id', 'origin_id_type',
+            'origin_class_name', 'key', 'old_counters', 'query_id', 'hops',
+        })
+        test.assertEqual(data['origin_id'], str(member.member_id))
+        test.assertEqual(data['origin_id_type'], IdType.MEMBER.value)
+        test.assertIsNone(data['origin_class_name'])
+        test.assertEqual(
+            data['node']['asset_id'], str(ASSET['data']['asset_id'])
+        )
         if test_counter in (1, 2, 3):
-            test.assertEqual(data['origin_id'], str(member.member_id))
-            test.assertEqual(data['origin_id_type'], IdType.MEMBER.value)
-            test.assertEqual(data['origin_class_name'], None)
-            test.assertEqual(
-                data['node']['asset_id'], str(ASSET['data']['asset_id'])
-            )
-
-        if test_counter == 4:
-            test.assertEqual(data['origin_id'], str(member.member_id))
-            test.assertEqual(data['origin_id_type'], IdType.MEMBER.value)
-            test.assertEqual(data['origin_class_name'], None)
-            # In this test, we only get the data specified in the filter back,
-            # not the other fields of the data object
-            test.assertEqual(
-                data['node']['asset_id'], str(ASSET['data']['asset_id'])
-            )
-            test.assertIsNone(data['node'].get('locale'))
-            test.assertIsNotNone(data['filter'])
-
-        if test_counter == 5:
-            test.assertIsNotNone(data.get('filter'))
+            test.assertEqual(data['action'], 'append')
+            test.assertIsNone(data['old_counters'])
+        elif test_counter == 4:
+            test.assertEqual(data['action'], 'mutate')
+            test.assertEqual(data['node']['asset_type'], 'post')
+        elif test_counter == 5:
+            test.assertEqual(data['action'], 'delete')
+            test.assertEqual(data['node']['asset_type'], 'post')
 
         return
 
@@ -273,7 +270,7 @@ class TestDirectoryApis(unittest.IsolatedAsyncioTestCase):
         # Test 4: update the asset
         async with create_task_group() as tg:
             test = 4
-            ASSET['data']['asset_type'] = 'post'
+            patch = {'data': {'asset_type': 'post'}}
             data_filter = {
                 'asset_id': {'eq': asset_id}
             }
@@ -284,7 +281,7 @@ class TestDirectoryApis(unittest.IsolatedAsyncioTestCase):
             await sleep(SLEEP_INTERVAL)
             tg.start_soon(
                 call_api, self, member, class_name,
-                DataRequestType.UPDATE, ASSET, auth_header, data_filter
+                DataRequestType.UPDATE, patch, auth_header, data_filter
             )
 
         # Test 5: mutate the asset

@@ -18,6 +18,7 @@ work
 :license    : GPLv3
 '''
 
+from collections import Counter
 from uuid import UUID
 from typing import TypeVar
 from logging import Logger
@@ -44,24 +45,24 @@ from byoda.datamodel.dataclass import SchemaDataArray
 from byoda.datamodel.dataclass import SchemaDataObject
 from byoda.datamodel.datafilter import DataFilterSet
 from byoda.datamodel.filter_expression import (
-    validate_counter_filter,
+    flatten_counter_filter,
     validate_filter_structure,
     validate_single_filter,
 )
 
+from byoda.datamodel.origin import Origin
+from byoda.datamodel.selector import Selector, SelectorKind
 from byoda.datamodel.table import Table
 from byoda.datamodel.table import ResultData
 from byoda.datamodel.table import QueryResult
+from byoda.datamodel.table import RowChange
 
 from byoda.datamodel.data_proxy import DataProxy
 
 
-from byoda.datamodel.pubsub_message import PubSubDataAppendMessage
-from byoda.datamodel.pubsub_message import PubSubDataMutateMessage
-from byoda.datamodel.pubsub_message import PubSubDataDeleteMessage
 from byoda.datamodel.pubsub_message import PubSubDataMessage
 
-from byoda.datatypes import IdType
+from byoda.datatypes import IdType, PagingMode
 from byoda.datatypes import DataType
 from byoda.datatypes import DataRequestType
 from byoda.datatypes import NetworkLink
@@ -70,7 +71,7 @@ from byoda.datatypes import MARKER_NETWORK_LINKS
 from byoda.datatypes import MARKER_DATA_LOGS
 
 from byoda.models.data_api_models import QueryModel
-from byoda.models.data_api_models import AppendModel
+from byoda.models.data_api_models import UpsertResponse
 
 from byoda.datacache.counter_cache import CounterCache
 
@@ -373,17 +374,10 @@ class MemberData(dict):
 
         member: Member = self.member
 
-        required_fields: list[str] = await MemberData.get_required_field_names(
-            member.service_id, class_name
-        )
-        cursor: str = Table.get_cursor_hash(
-            data, member.member_id, required_fields
-        )
-
         schema: Schema = member.schema
         data_class: SchemaDataArray = schema.data_classes[MARKER_DATA_LOGS]
         await data_store.append(
-            self.member.member_id, data_class, data, cursor,
+            self.member.member_id, data_class, data, None,
             auth.id, auth.id_type
         )
 
@@ -465,6 +459,13 @@ class MemberData(dict):
         account: Account = server.account
         member: Member = await account.get_membership(service_id)
 
+        paging = PagingMode.CURSOR
+        if depth == 0 and origin_member_id in (None, member.member_id):
+            paging = PagingMode.ROWID
+        after_rowid = query.after_rowid
+        if after_rowid is not None and paging == PagingMode.CURSOR:
+            raise ByodaValueError('after_rowid requires a single-pod query')
+
         # We want to know who send us the query so that if we have to
         # proxy, we don't proxy the message back to the sender
         sending_member_id: UUID = auth.member_id
@@ -491,7 +492,7 @@ class MemberData(dict):
                 )
 
             timestamp = timestamp.replace(tzinfo=timezone.utc)
-            if timestamp - datetime.now(timezone.utc) > QUERY_EXPIRATION:
+            if abs(timestamp - datetime.now(timezone.utc)) > QUERY_EXPIRATION:
                 _LOGGER.debug(
                     f'TTL of {RECURSIVE_QUERY_TTL} seconds expired, '
                     'not proxying this request', extra=log_data
@@ -551,17 +552,8 @@ class MemberData(dict):
                 await MemberData._get_data_from_pods_recursively(
                     member, class_name, query, sending_member_id, log_data
                 )
-            data_item: dict[str, object]
             for data_item in remote_data:
-                modeled_data: dict[str, object] = class_ref.model_validate(
-                    data_item['node']
-                )
-                edge_data: any = edge_class_ref(
-                    cursor=data_item['cursor'], origin=data_item['origin'],
-                    node=data_item['node']
-                )
-
-                all_data.append(edge_data)
+                all_data.append(edge_class_ref.model_validate(data_item))
 
             if remote_member_id:
                 # Recursive queries specifying remote_member_id should
@@ -572,14 +564,15 @@ class MemberData(dict):
                 )
                 return all_data
 
-        # We ask for 'query.first + 1' as we want to know if there are
-        # more items available for pagination
+        # Request one extra row to detect whether another page exists.
+        limit = first + 1 if first is not None else None
         with TRACER.start_as_current_span('MemberData.get from cache store'):
             if data_class.cache_only:
                 cache_store: CacheStore = server.cache_store
                 data: list[QueryResult] = await cache_store.query(
                     member.member_id, data_class, filter_set,
-                    first + 1, after, fields
+                    limit, after, fields,
+                    paging=paging, after_rowid=after_rowid,
                 ) or []
                 log_data['items_retrieved'] = len(data)
                 _LOGGER.debug(
@@ -589,7 +582,8 @@ class MemberData(dict):
                 data_store: DataStore = server.data_store
                 data: list[QueryResult] = await data_store.query(
                     member.member_id, data_class, filter_set,
-                    first + 1, after, fields
+                    limit, after, fields,
+                    paging=paging, after_rowid=after_rowid,
                 ) or []
                 log_data['items_retrieved'] = len(data)
                 _LOGGER.debug(
@@ -597,9 +591,6 @@ class MemberData(dict):
                 )
 
         with TRACER.start_as_current_span('MemberData.get collect'):
-            # TODO: see how we can return metadata for the retrieved data
-            # even if we have retrieved recursive data that does not
-            # include metadata
             data_item: ResultData
             for data_item, meta_data in data:
                 modeled_data: dict[str, object] = class_ref.model_validate(
@@ -608,8 +599,16 @@ class MemberData(dict):
                 # results for queries for 'objects' may not have a cursor
                 cursor: str = meta_data.get('cursor', '')
                 log_data['cursor'] = cursor
+                if meta_data.get('id_type') and meta_data.get('id'):
+                    origin = Origin.from_columns(
+                        meta_data['id_type'], meta_data['id']
+                    )
+                else:
+                    origin = Origin(IdType.MEMBER, str(member.member_id))
                 edge_data = edge_class_ref(
-                    cursor=cursor, origin=member.member_id, node=modeled_data
+                    cursor=cursor, rowid=meta_data.get('rowid'),
+                    origin_id=origin.id, origin_id_type=origin.id_type,
+                    host_member_id=member.member_id, node=modeled_data,
                 )
                 all_data.append(edge_data)
                 _LOGGER.debug('Adding item to results', extra=log_data)
@@ -731,17 +730,9 @@ class MemberData(dict):
 
             message: PubSubDataMessage
             for message in messages or []:
-                data: dict[str, object]
-                # We run the data through the filters but the filters
-                # work on and return arrays
-                filtered_items: list[dict]
-                if isinstance(message.node, int):
-                    filtered_items = [message.node]
-                else:
-                    filtered_items: list[dict] = DataFilterSet.filter(
-                        updates_filter, [message.node],
-                        data_class.referenced_class
-                    )
+                filtered_items = DataFilterSet.filter(
+                    updates_filter, [message.node], data_class.referenced_class
+                )
                 _LOGGER.debug(
                     'Still have items after filtering',
                     extra=log_data | {'filtered_items': len(filtered_items)}
@@ -750,10 +741,12 @@ class MemberData(dict):
                     data = {
                         'node': item,
                         'cursor': message.cursor,
-                        'filter': message.filter,
+                        'action': message.action.value,
                         'origin_id': message.origin_id,
                         'origin_id_type': message.origin_id_type,
                         'origin_class_name': message.origin_class_name,
+                        'key': message.key,
+                        'old_counters': message.old_counters,
                         'query_id': query_id,
                         'hops': 0,
                     }
@@ -791,15 +784,7 @@ class MemberData(dict):
         :returns: None
         '''
 
-        validate_counter_filter(counter_filter)
-        counter_filter = (
-            {
-                field: next(iter(condition.values()))
-                for field, condition in counter_filter.items()
-            }
-            if counter_filter
-            else None
-        )
+        filter_values = flatten_counter_filter(counter_filter)
 
         remote_addr: str = websocket.client.host
         log_data: dict[str, any] = {
@@ -826,35 +811,45 @@ class MemberData(dict):
             class_name, query_id=query_id, depth=depth, relations=relations
         )
 
-        data_class: SchemaDataItem = member.schema.data_classes[class_name]
+        data_class: SchemaDataArray = member.schema.data_classes[class_name]
+        counter_cache: CounterCache = member.counter_cache
+        store = (
+            server.cache_store if data_class.cache_only else server.data_store
+        )
+        table = store.get_table(member_id, class_name)
+
+        # PubSub normalizes node fields, while old_counters holds the stored
+        # values. Compare both in the same representation as counter keys.
+        bucket_filter = {
+            field: table.counter_storage_value(field, value)
+            for field, value in filter_values.items()
+        }
+
         sub: PubSub = PubSub.setup(
             data_class.name, data_class, member.schema, is_sender=False
         )
-
-        counter_cache: CounterCache = member.counter_cache
-        data_store: DataStore = server.data_store
-        table: Table = data_store.get_table(member.member_id, class_name)
-
-        current_counter_value: int = await counter_cache.get(
-            class_name, counter_filter, table
+        current_counter_value = await counter_cache.get(
+            class_name, bucket_filter, table=table
         )
 
         # TODO: never nest!
         while True:
-            messages: list[dict[str, any]] = await sub.recv()
+            messages: list[PubSubDataMessage] = await sub.recv()
             _LOGGER.debug(
                 'Received messages',
                 extra=log_data | {'messages': len(messages)}
             )
 
             for message in messages or []:
-                matches_filter = True
-                if counter_filter:
-                    for field_name, value in counter_filter.items():
-                        if message.node.get(field_name) != value:
-                            matches_filter = False
-
-                if not matches_filter:
+                if bucket_filter and not any(
+                    all(
+                        table.counter_storage_value(field, values.get(field))
+                        == value
+                        for field, value in bucket_filter.items()
+                    )
+                    for values in (message.node, message.old_counters)
+                    if values is not None
+                ):
                     _LOGGER.debug(
                         'Message did not match filter', extra=log_data)
                     continue
@@ -862,7 +857,7 @@ class MemberData(dict):
                 _LOGGER.debug('Message matched filter', extra=log_data)
 
                 counter_value: int = await counter_cache.get(
-                    class_name, counter_filter
+                    class_name, bucket_filter, table=table
                 )
 
                 if counter_value != current_counter_value:
@@ -880,6 +875,7 @@ class MemberData(dict):
                     text: str = orjson.dumps(data).decode('utf-8')
                     try:
                         await websocket.send_text(text)
+                        current_counter_value = counter_value
                     except (ConnectionClosedOK, ConnectionClosedError,
                             ClientDisconnected) as exc:
                         _LOGGER.debug(
@@ -950,9 +946,8 @@ class MemberData(dict):
     @staticmethod
     @TRACER.start_as_current_span('MemberData.append')
     async def append(service_id, class_name: str,
-                     query_id: UUID, depth: int, remote_member_id: UUID,
+                     query_id: UUID, depth: int, remote_member_id: UUID | None,
                      data: dict[str, object],
-                     append_model: AppendModel,
                      remote_addr: str, auth: RequestAuth,
                      origin_id: UUID | None = None,
                      origin_id_type: IdType | None = None,
@@ -967,10 +962,8 @@ class MemberData(dict):
         :param class_name: the name of the data class to which to append
         :param query_id: the query id of the incoming request
         :param depth: level of requested recursion for the request
-        :param remote_member_id: the member id to proxy the request to
+        :param remote_member_id: the requested member ID, used for logging
         :param data: the data of the request
-        :param append_model: the incoming query, including signatures, that
-        can be proxied to another pod
         :param remote_addr: host that originated the Data query
         :param auth: provides information on the authentication for the request
         :param origin_class_name: the name of the class from which the data
@@ -988,30 +981,10 @@ class MemberData(dict):
         account: Account = server.account
         member: Member = await account.get_membership(service_id)
 
-        remote_member_id: UUID | None = append_model.remote_member_id
-        depth: int = append_model.depth
-
         await member.data.add_log_entry(
             remote_addr, auth, DataRequestType.APPEND, 'REST Data', class_name,
             query_id=query_id, depth=depth, remote_member_id=remote_member_id
         )
-
-        if remote_member_id and remote_member_id != member.member_id:
-            _LOGGER.debug(
-                'Received remote-append request', extra=log_data
-            )
-            if depth != 1:
-                raise ValueError(
-                    'Must specify depth of 1 for appending to another '
-                    'member'
-                )
-
-            proxy: DataProxy = DataProxy(member)
-
-            object_count: int = await proxy.proxy_append_request(
-                class_name, append_model
-            )
-            return object_count
 
         if depth != 0:
             raise ValueError('Must specify depth=0 for appending locally')
@@ -1025,8 +998,10 @@ class MemberData(dict):
 
     @staticmethod
     async def append_data(server: PodServer, member: Member, class_name: str,
-                          data: dict[str, object], origin_id: UUID,
-                          origin_id_type: IdType, origin_class_name: str,
+                          data: dict[str, object],
+                          origin_id: UUID | int | str | None,
+                          origin_id_type: IdType | None,
+                          origin_class_name: str | None,
                           log_data: dict[str, any] = {}
                           ) -> int:
         '''
@@ -1052,6 +1027,15 @@ class MemberData(dict):
         member_id: UUID = member.member_id
         data_class: SchemaDataArray = schema.data_classes[class_name]
 
+        for field in data_class.key_fields:
+            if data.get(field) is None:
+                raise ByodaValueError(f'Key field {field} is required')
+
+        if data_class.origin_key and (
+            origin_id is None or origin_id_type is None
+        ):
+            raise ByodaValueError(f'An origin is required for {class_name}')
+
         if origin_class_name and not data_class.cache_only:
             raise ByodaValueError(
                 'origin_class_name can only be specified for cache-only '
@@ -1060,471 +1044,271 @@ class MemberData(dict):
 
         _LOGGER.debug('Appending data', extra=log_data)
 
-        required_field_names: list[str] = \
-            await MemberData.get_required_field_names(
-                member.service_id, class_name
-            )
-
-        cursor: str = Table.get_cursor_hash(
-            data, member_id, required_field_names
-        )
-
         if data_class.cache_only:
             _LOGGER.debug(
                 'Using cache for read-only class', extra=log_data
             )
             cache_store: CacheStore = server.cache_store
-            object_count: int = await cache_store.append(
-                member_id, data_class, data, cursor=cursor,
+            change = await cache_store.append_row(
+                member_id, data_class, data, cursor=None,
                 origin_id=origin_id, origin_id_type=origin_id_type,
                 origin_class_name=origin_class_name
             )
             table: Table = cache_store.get_table(member_id, class_name)
         else:
             data_store: DataStore = server.data_store
-            object_count = await data_store.append(
-                member_id, data_class, data, cursor=cursor,
+            change = await data_store.append_row(
+                member_id, data_class, data, cursor=None,
                 origin_id=origin_id, origin_id_type=origin_id_type,
             )
             table: Table = data_store.get_table(member_id, class_name)
 
-        if config.debug and config.disable_pubsub:
-            _LOGGER.debug(
-                'Not performing pubsub updates for test cases',
-                extra=log_data
-            )
-            return object_count
-
-        # Update the counter for the top-level array
-        counter_cache: CounterCache = member.counter_cache
-
-        if data_class.referenced_class:
-            keys: set[str] = MemberData._get_counter_key_permutations(
-                data_class, data
-            )
-        else:
-            keys: set[str] = set([data_class.name])
-
-        for key in keys:
-            await counter_cache.update(key, 1, table, None)
-
-        message: PubSubDataAppendMessage = PubSubDataAppendMessage.create(
-            data, data_class, origin_id, origin_id_type, origin_class_name,
-            cursor
+        await MemberData._apply_counter_changes(
+            [change], data_class, member.counter_cache, table
         )
-        pubsub_class: PubSub = data_class.pubsub_class
-        # pubsub_class is None if this function was called by something other
-        # than the byoda app server
-        if pubsub_class:
-            await pubsub_class.send(message)
-        else:
-            _LOGGER.debug(
-                'Not sending PubSubAppend message as there is no pubsub '
-                'instance', extra=log_data
-            )
+        await MemberData._publish_changes(data_class, [change])
+        return 1
 
-        return object_count
+    @staticmethod
+    async def _publish_changes(data_class: SchemaDataArray,
+                               changes: list[RowChange]) -> None:
+        if (config.debug and config.disable_pubsub
+                or not data_class.pubsub_class):
+            return
+
+        for change in changes:
+            message = PubSubDataMessage.from_change(change, data_class)
+            await data_class.pubsub_class.send(message)
+
+    @staticmethod
+    def _write_selector(data_class: SchemaDataArray, member: Member,
+                        auth: RequestAuth, data_filter: DataFilterType | None,
+                        key: dict | None) -> tuple[Selector, Origin | None]:
+        if (data_filter is None) == (key is None):
+            raise ValueError('Specify exactly one of filter and key')
+
+        caller_is_member = (
+            auth.id_type == IdType.MEMBER and auth.id == member.member_id
+        )
+        origin_scope = (
+            Origin.from_auth(auth)
+            if data_class.origin_key and not caller_is_member else None
+        )
+        if key is not None:
+            selector = Selector.from_key(data_class, key, caller_is_member)
+        else:
+            validate_single_filter(data_filter, required=True)
+            selector = Selector.from_filter(
+                DataFilterSet(data_filter, data_class=data_class)
+            )
+        return selector, origin_scope
+
+    @staticmethod
+    @TRACER.start_as_current_span('MemberData.upsert')
+    async def upsert(member: Member, data_class: SchemaDataArray,
+                     data: dict[str, object], query_id: UUID | None,
+                     remote_addr: str, auth: RequestAuth,
+                     allow_insert: bool, allow_update: bool,
+                     log_data: dict[str, object]) -> UpsertResponse:
+        """Upsert one row using the authenticated caller as its origin."""
+        await member.data.add_log_entry(
+            remote_addr, auth, DataRequestType.UPSERT, 'REST Data',
+            data_class.name, query_id=query_id,
+        )
+        change = await MemberData.upsert_data(
+            config.server, member, data_class, data, Origin.from_auth(auth),
+            allow_insert, allow_update, log_data,
+        )
+        return UpsertResponse(count=1, created=change.created)
+
+    @staticmethod
+    async def upsert_data(server: PodServer, member: Member,
+                          data_class: SchemaDataArray, data: dict[str, object],
+                          origin: Origin, allow_insert: bool,
+                          allow_update: bool,
+                          log_data: dict[str, object]) -> RowChange:
+        """Insert or patch one local row in the class's store."""
+        _LOGGER.debug('Upserting data', extra=log_data)
+        store = (
+            server.cache_store if data_class.cache_only else server.data_store
+        )
+        change = await store.upsert(
+            member.member_id, data_class, data, origin, origin_class_name=None,
+            allow_insert=allow_insert, allow_update=allow_update,
+            required_fields=set(data_class.referenced_class.required_fields),
+        )
+        table = store.get_table(member.member_id, data_class.name)
+        await MemberData._apply_counter_changes(
+            [change], data_class, member.counter_cache, table
+        )
+        await MemberData._publish_changes(data_class, [change])
+        return change
 
     @staticmethod
     @TRACER.start_as_current_span('MemberData.update')
-    async def update(service_id, class_name: str,
-                     query_id: UUID, data_filter: DataFilterType,
+    async def update(service_id: int, class_name: str,
+                     query_id: UUID, data_filter: DataFilterType | None,
                      depth: int, remote_member_id: UUID,
-                     data: dict[str, object],
-                     remote_addr: str, auth: RequestAuth,
-                     origin_id: UUID | None = None,
-                     origin_id_type: IdType | None = None,
-                     origin_class_name: str | None = None,
+                     data: dict[str, object], remote_addr: str,
+                     auth: RequestAuth, *, key: dict | None = None,
                      log_data: dict[str, any] = {}) -> int:
-        '''
-        Updates the data matching the filter
-
-        :param service_id: Service ID for which the Data API was called
-        :param class_name: the name of the data class to which to append
-        :param query_id: a unique ID for the query
-        :param data_filter: data filter used to select the record to update
-        :param depth: depth of recursion, Proxied updates are not yet supported
-        so this value is ignored
-        :remote_member_id: the remote_member_id to proxy this request to.
-        As proxied updates are not supported this value is ignored
-        :param remote_addr: host that originated the Data API query
-        :param auth: provides information on the authentication for the request
-        :param origin_id: The ID from which the data originates. If not
-        specified, auth.id will be used
-        :param origin_id_type: the ID type from which the data originates. If
-        not specified, auth.id_type will be used
-        :param origin_class_name: the name of the class from which the data
-        was sourced, used for cache-only data classes
-        :param log_data: additional data for logging messages
-        :returns: the number of objects updated
-        :raises: ValueError
-        '''
-
-        validate_single_filter(data_filter, required=True)
-
-        if not data_filter:
-            raise ValueError(
-                'Must specify one or more filters to select content for '
-                'update'
-            )
-
+        """Patch rows selected by a single filter or by key."""
         if remote_member_id or depth:
             raise ValueError('Remote updates are not supported yet')
 
-        _LOGGER.debug(
-            'Got REST Data API call to update', extra=log_data
-        )
-
         server: PodServer = config.server
-        account: Account = server.account
-        member: Member = await account.get_membership(service_id)
-
-        schema: Schema = member.schema
-        data_class: SchemaDataArray = schema.data_classes[class_name]
-
-        data_filter_set: DataFilterSet = DataFilterSet(
-            data_filter, data_class=data_class
+        member: Member = await server.account.get_membership(service_id)
+        data_class: SchemaDataArray = member.schema.data_classes[class_name]
+        selector, origin_scope = MemberData._write_selector(
+            data_class, member, auth, data_filter, key
         )
-
-        if not origin_id:
-            origin_id = auth.id
-        if not origin_id_type:
-            origin_id_type = auth.id_type
 
         await member.data.add_log_entry(
             remote_addr, auth, DataRequestType.UPDATE, 'REST Data', class_name,
             query_id=query_id, depth=depth, remote_member_id=remote_member_id,
-            filters=data_filter_set
+            filters=selector.filter
         )
 
         return await MemberData.update_data(
-            server, member, data_class, data, data_filter_set,
-            origin_id, origin_id_type, origin_class_name, log_data
+            server, member, data_class, data, selector,
+            origin_scope=origin_scope, log_data=log_data,
         )
 
     @staticmethod
     async def update_data(server: PodServer, member: Member,
                           data_class: SchemaDataArray, data: dict[str, object],
-                          data_filter_set: DataFilterSet,
-                          origin_id: UUID, origin_id_type: IdType,
-                          origin_class_name, log_data: dict[str, any] = {}
-                          ) -> int:
-        '''
-        Performs the actual update to the data
+                          selector: Selector | DataFilterSet, *,
+                          origin_scope: Origin | None = None,
+                          log_data: dict[str, any] = {}) -> int:
+        """Patch the selected rows and publish each committed change."""
+        if isinstance(selector, DataFilterSet):
+            selector = Selector.from_filter(selector)
+        if selector.kind == SelectorKind.FILTER:
+            selector.filter.require_single()
 
-        :param server:
-        :param member: our membership
-        :param class_name: name of the class for which to update data
-        :param data_filter: the filter to select the data to update
-        :param origin_id: The ID from which the data originates.
-        :param origin_id_type: the ID type from which the data originates.
-        :param origin_class_name: the name of the class from which the data
-        was sourced, used for cache-only data classes
-        :param log_data: additional info to add to log messages
-        :returns: the number of objects updated
-        :raises: ValueError
-        '''
-
-        data_filter_set.require_single()
-
-        member_id: UUID = member.member_id
-        service_id: int = member.service_id
-
-        _LOGGER.debug(
-            'Received update request with no remote member ID',
-            extra=log_data
-        )
-
-        required_field_names: list[str] = \
-            await MemberData.get_required_field_names(
-                service_id, data_class.name
-            )
-
-        cursor: str = Table.get_cursor_hash(
-            data, member_id, required_field_names
-        )
-
-        update_data: dict[str, object] = {
-            key: value for key, value in data.items()
-            if value is not None
+        patch = {
+            name: value for name, value in data.items()
+            if value is not None and name not in data_class.key_fields
         }
+        store = (
+            server.cache_store if data_class.cache_only else server.data_store
+        )
+        changes = await store.update(
+            member.member_id, data_class.name, data=patch, selector=selector,
+            origin_scope=origin_scope,
+        )
 
-        if data_class.cache_only:
-            _LOGGER.debug(
-                'Using cache for read-only class', extra=log_data
-            )
-            cache_store: CacheStore = server.cache_store
-            object_count: int = await cache_store.mutate(
-                member_id, data_class.name, update_data, cursor,
-                origin_id, origin_id_type, origin_class_name, data_filter_set
-            )
-        else:
-            data_store: DataStore = server.data_store
-            object_count = await data_store.mutate(
-                member_id, data_class.name, update_data, cursor,
-                origin_id, origin_id_type, data_filter_set
-            )
-
+        object_count = len(changes)
         log_data['objects_updated'] = object_count
         _LOGGER.debug(
             'Saving fields of data after mutation',
-            extra=log_data | {'fields': len(update_data or [])}
+            extra=log_data | {'fields': len(patch)}
         )
-
-        if object_count == 0:
-            # No PubSub message needs to be sent
-            return object_count
-
-        message: PubSubDataMutateMessage = PubSubDataMutateMessage.create(
-            update_data, data_class, data_filter_set, origin_id=origin_id,
-            origin_id_type=origin_id_type,
-            origin_class_name=origin_class_name,
-            cursor=cursor
+        table = store.get_table(member.member_id, data_class.name)
+        await MemberData._apply_counter_changes(
+            changes, data_class, member.counter_cache, table
         )
-        pubsub_class: PubSub = data_class.pubsub_class
-        # pubsub_class is None if this function was called by something other
-        # than the byoda app server
-        if pubsub_class:
-            await pubsub_class.send(message)
-
+        await MemberData._publish_changes(data_class, changes)
         return object_count
 
     @staticmethod
     async def delete(service_id: int, class_name: str,
-                     data_filter: DataFilterType, query_id: UUID,
+                     data_filter: DataFilterType | None, query_id: UUID,
                      remote_member_id: UUID, depth: int, remote_addr: str,
-                     auth: RequestAuth, log_data: dict[str, any] = {}) -> int:
-        '''
-        Deletes one or more objects from an array.
-
-        This function is called from the REST Data API code generated by the
-        jsonschema-to-Python converter
-
-        :param service_id: the service being queried
-        :param class_name: the name of the data class from which to delete
-        :param data_filter: filter to select data to delete
-        :param query_id: the query id of the incoming request
-        :param remote_member_id: the ID of the member to proxy the request to
-        :param depth: the number of hops to proxy this request
-        :param remote_addr: host that originated the Data query
-        :param auth: provides information on the authentication for the request
-        :param filters: filters to select the data to be deleted
-        :param log_data: additional data to include in log messages
-        :returns: number of objects deleted
-        '''
-
-        validate_single_filter(data_filter, required=True)
-
-        _LOGGER.debug('Got Rest Data Delete API invocation', extra=log_data)
-
-        if not data_filter:
-            raise ValueError(
-                'Must specify one or more filter conditions to select content '
-                'for deletion'
-            )
-
+                     auth: RequestAuth, log_data: dict[str, any] = {}, *,
+                     key: dict | None = None) -> int:
+        """Delete rows selected by a single filter or by key."""
         if depth != 0 or remote_member_id:
             raise ValueError(
                 'Deleting data on remote pods is not currently supported'
             )
 
         server: PodServer = config.server
-        account: Account = server.account
-        member: Member = await account.get_membership(service_id)
-        schema: Schema = member.schema
-        data_class: SchemaDataArray = schema.data_classes[class_name]
-        data_filter_set: DataFilterSet = DataFilterSet(
-            data_filter, data_class=data_class
+        member: Member = await server.account.get_membership(service_id)
+        data_class: SchemaDataArray = member.schema.data_classes[class_name]
+        selector, origin_scope = MemberData._write_selector(
+            data_class, member, auth, data_filter, key
         )
 
         await member.data.add_log_entry(
             remote_addr, auth, DataRequestType.DELETE, 'REST Data', class_name,
-            query_id=query_id, depth=depth, filters=data_filter_set,
+            query_id=query_id, depth=depth, filters=selector.filter,
             remote_member_id=remote_member_id
         )
 
-        result: int = await MemberData.delete_data(
-            server, member, data_class, data_filter_set, log_data=log_data
+        return await MemberData.delete_data(
+            server, member, data_class, selector,
+            log_data=log_data, origin_scope=origin_scope,
         )
-        return result
 
     @staticmethod
     async def delete_data(server: PodServer, member: Member,
-                          data_class: SchemaDataItem,
-                          data_filter: DataFilterSet,
-                          log_data: dict[str, any] = {}) -> int:
-        '''
-        Deletes the data and updates counters.
-
-        Input validation is not performed by this method.
-
-        :param server:
-        :param member: our membership
-        :param data_class: the data class for which to delete data
-        :param data_filter: the filter to select the data to be deleted
-        :param log_data: additional data for logging messages
-        :returns: number of objects deleted
-        '''
-
-        data_filter.require_single()
+                          data_class: SchemaDataArray,
+                          selector: Selector | DataFilterSet,
+                          log_data: dict[str, any] = {}, *,
+                          origin_scope: Origin | None = None) -> int:
+        """Delete the selected rows and update the existing counters."""
+        if isinstance(selector, DataFilterSet):
+            selector = Selector.from_filter(selector)
+        data_filter = selector.filter
+        if selector.kind == SelectorKind.FILTER:
+            data_filter.require_single()
 
         _LOGGER.debug('Deleting data for data_class', extra=log_data)
-
         member_id: UUID = member.member_id
-
-        if data_class.cache_only:
-            _LOGGER.debug(
-                'Using cache for read-only class', extra=log_data
-            )
-            cache_store: CacheStore = server.cache_store
-            object_count: int = await cache_store.delete(
-                member.member_id, data_class.name, data_filter
-            )
-            table: Table = cache_store.get_table(member_id, data_class.name)
-        else:
-            data_store: DataStore = server.data_store
-            object_count = await data_store.delete(
-                member_id, data_class.name, data_filter
-            )
-            table: Table = data_store.get_table(member_id, data_class.name)
-
-        if config.debug and config.disable_pubsub:
-            _LOGGER.debug(
-                'Not performing pubsub updates for test-cases', extra=log_data
-            )
-            return object_count
-
-        # Update the counter for the top-level array
-        counter_cache: CounterCache = member.counter_cache
-
-        referenced_class: SchemaDataObject = data_class.referenced_class
-        if not referenced_class:
-            # Edge case for when the top-level array stores scalars instead
-            # of objects
-            return object_count
-
-        # We need to see if any of the filters are for fields that are
-        # counters and update the counters for those fields. This means that
-        # field-specific counters are only decremented if the delete Data API
-        # command specified the counter field in the filter.
-        # HACK: this means that counters will not be properly decremented if
-        # a filter was not specified for a counter field. Because of this
-        # reason, the pod_worker will have to periodically check value for
-        # the field-specific counters
-        filter_data: dict = {}
-        for field in referenced_class.fields.values():
-            if not field.is_counter:
-                continue
-
-            comparisons = data_filter.filters.get(field.name, [])
-            comparison = comparisons[0] if comparisons else None
-            filter_value = (
-                comparison.value
-                if comparison and comparison.operator == 'eq'
-                else None
-            )
-            if filter_value is not None:
-                _LOGGER.debug(
-                    'Filtering on counter field', extra=log_data | {
-                        'field': field.name, 'value': filter_value
-                    }
-                )
-                filter_data[field.name] = filter_value
-
-        if object_count == 0:
-            # No PubSub message to send as there are no changes
-            return object_count
-
-        await MemberData._update_field_counters(
-                -1 * object_count, filter_data, data_class,
-                counter_cache, table
+        store = (
+            server.cache_store if data_class.cache_only else server.data_store
         )
-
-        message: PubSubDataDeleteMessage = PubSubDataDeleteMessage.create(
-            data_class, data_filter
+        changes = await store.delete(
+            member_id, data_class.name, selector=selector,
+            origin_scope=origin_scope,
         )
-        pubsub_class: PubSub = data_class.pubsub_class
-        # pubsub_class is None if this function was called by something other
-        # than the byoda app server
-        if pubsub_class:
-            await pubsub_class.send(message)
+        object_count = len(changes)
+        table = store.get_table(member_id, data_class.name)
 
+        await MemberData._apply_counter_changes(
+            changes, data_class, member.counter_cache, table
+        )
+        await MemberData._publish_changes(data_class, changes)
         return object_count
 
     @staticmethod
-    async def _update_field_counters(delta: int, data: dict,
-                                     data_class: SchemaDataArray,
-                                     counter_cache: CounterCache, table: Table
-                                     ):
-        '''
-        Update the counter cache for any fields in the SchemaDataArray that
-        are counters
+    async def _apply_counter_changes(
+        changes: list[RowChange], data_class: SchemaDataArray,
+        counter_cache: CounterCache, table: Table,
+    ) -> set[str]:
+        """Apply net deltas to live buckets. Cold buckets wait for a read."""
+        deltas: Counter[str] = Counter()
+        for change in changes:
+            if change.old is not None:
+                deltas.subtract(MemberData._get_counter_key_permutations(
+                    data_class, change.old
+                ))
+            if change.new is not None:
+                deltas.update(MemberData._get_counter_key_permutations(
+                    data_class, change.new
+                ))
 
-        :param delta: The amount to increment the counter by (can be negative)
-        :param data: the data provided in the query. Only counters for fields
-        for which data is provided can be updated.
-        :param data_class: The data class for the array for which the counters
-        should be updated
-        :param counter_cache: the cache where the key/values are stored
-        :param table: the (SQL) table that can be queried if there is no
-        existing value in the cache to start with
-        '''
-
-        # TODO: create test cases for this code
-        keys: set[str] = MemberData._get_counter_key_permutations(
-            data_class, data
-        )
-        log_data: dict[str, any] = {
-            'data_class': data_class.name,
-            'delta': delta,
-            'keys': len(keys),
-        }
-        for key in keys:
-            log_data['key'] = key
-            _LOGGER.debug('Updating counter for append', extra=log_data)
-            await counter_cache.update(key, delta, table)
+        updated: set[str] = set()
+        for key, delta in deltas.items():
+            if delta and await counter_cache.update(key, delta) is not None:
+                updated.add(key)
+        return updated
 
     @staticmethod
-    def _get_counter_key_permutations(data_class: SchemaDataArray, data: set
-                                      ) -> set[str]:
-        '''
-        Gets the different key permutations for the fields with the is_counter
-        property set to True and for which a key/value exists in the data
+    def _get_counter_key_permutations(data_class: SchemaDataArray,
+                                      data: dict) -> set[str]:
+        """Build the total key and each subset of populated counter fields."""
+        referenced_class = data_class.referenced_class
+        counter_fields = sorted(
+            field.name for field in referenced_class.fields.values()
+            if field.is_counter and data.get(field.name) is not None
+        ) if referenced_class else []
 
-        :param data_class: The data class for the array for which the keys
-        should be generated
-        :param data: the data provided in the query. Only counters for fields
-        that have a value in the data will be included in the keys
-        '''
-
-        referenced_class: SchemaDataObject = data_class.referenced_class
-        counter_fields = []
-        if referenced_class:
-            counter_fields: list[str] = [
-                field.name for field in referenced_class.fields.values()
-                if field.is_counter and (not data or data.get(field.name))
-            ]
-
-        subsets = set()
-        for index in range(1, len(counter_fields) + 1):
-            sets = iter_combinations(counter_fields, index)
-            for key in sets:
-                subsets.add(key)
-
-        keys: set[str] = set()
-        for combo in subsets:
-            value: str = data_class.name
-            for field in combo:
-                # We can only manage keys for fields that are counters
-                # if a value is provided for the field in the data.
-                # This means counters do not have to be accurate but
-                # we accept that to avoid having to query the database
-                if field in data:
-                    value += f'_{field}={data[field]}'
-
-            keys.add(value.rstrip('-'))
-
-        # We always have a key for the array
-        keys.add(data_class.name)
-
-        return keys
+        return {
+            CounterCache.get_key_name(
+                data_class.name, {field: data[field] for field in fields}
+            )
+            for size in range(len(counter_fields) + 1)
+            for fields in iter_combinations(counter_fields, size)
+        }

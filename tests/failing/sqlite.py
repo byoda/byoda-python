@@ -364,10 +364,7 @@ class TestAccountManager(unittest.IsolatedAsyncioTestCase):
         network_invites.append(network_invite)
 
         await network_invites_table.update(
-            {
-                'text': 'updated text'
-            }, '', data_filters, None, None, None,
-            placeholder_function=SqliteStorage.get_named_placeholder
+            data={'text': 'updated text'}, selector=data_filters
         )
         filters = {
             'created_timestamp': {
@@ -427,8 +424,7 @@ class TestAccountManager(unittest.IsolatedAsyncioTestCase):
         }
         data_filters = DataFilterSet(filters)
         data = await network_invites_table.delete(
-            data_filters=data_filters,
-            placeholder_function=SqliteStorage.get_named_placeholder
+            selector=data_filters,
         )
 
         data: list[QueryResult] = await network_invites_table.query(
@@ -450,8 +446,7 @@ class TestAccountManager(unittest.IsolatedAsyncioTestCase):
             }
         )
         data = await network_invites_table.delete(
-            data_filters=data_filter,
-            placeholder_function=SqliteStorage.get_named_placeholder
+            selector=data_filter,
         )
 
         data = await network_invites_table.query()

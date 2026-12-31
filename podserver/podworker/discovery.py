@@ -200,9 +200,8 @@ async def check_network_links_for_service(data_store: DataStore,
                 {'member_id': {'eq': remote_member_id}}
             )
             link['last_health_api_success'] = now
-            cursor: str = data_class.get_cursor_hash(link, member.member_id)
             await data_store.mutate(
-                member.member_id, data_class.name, link, cursor,
+                member.member_id, data_class.name, link, None,
                 data_filter_set=data_filter, origin_id=member.member_id,
                 origin_id_type=IdType.MEMBER
             )
@@ -439,6 +438,9 @@ def review_message(message: PubSubMessage, relations: list[str]
             origin_id=message.origin_id,
             origin_id_type=message.origin_id_type,
             cursor=message.cursor,
+            action=message.action,
+            key=message.key,
+            old_counters=message.old_counters,
             node=link_data
         )
         link = NetworkLink(**resp.node)

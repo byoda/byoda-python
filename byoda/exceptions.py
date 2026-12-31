@@ -32,6 +32,10 @@ class ByodaValueError(ByodaException, ValueError):
         super().__init__(message, loglevel, extra=extra)
 
 
+class ByodaDuplicateKeyError(ByodaValueError):
+    '''A write violated a unique key constraint.'''
+
+
 class ByodaCaExpiredError(ByodaValueError):
     '''
     The cert of the CA that should sign a CSR has expired

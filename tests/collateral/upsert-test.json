@@ -1,0 +1,2045 @@
+{
+    "description": "Bring your own tube",
+    "jsonschema": {
+        "$id": "https://service.service-16384.byoda.net/service/byotube",
+        "$schema": "https://json-schema.org/draft/2020-12/schema#",
+        "description": "The schema for the byotube service",
+        "properties": {
+            "member": {
+                "x-byoda-accesscontrol": {
+                    "member": {
+                        "permissions": ["read", "update"]
+                    }
+                },
+                "properties": {
+                    "joined": {
+                        "description": "Date & time when the pod became a member of the service",
+                        "format": "date-time",
+                        "type": "string"
+                    },
+                    "member_id": {
+                        "x-byoda-accesscontrol": {
+                            "service": {
+                                "permissions": ["persist"]
+                            },
+                            "any_member": {
+                                "permissions": ["persist"]
+                            }
+                        },
+                        "description": "Membership UUID",
+                        "format": "uuid",
+                        "type": "string"
+                    },
+                    "schema_versions": {
+                        "x-byoda-accesscontrol": {
+                            "service": {
+                                "permissions": ["persist"]
+                            },
+                            "any_member": {
+                                "permissions": ["read"]
+                            }
+                        },
+                        "description": "All the versions of the schema supported by the pod",
+                        "type": "array",
+                        "items": {
+                            "type": "string"
+                        }
+                    },
+                    "auto_upgrade": {
+                        "description": "Should the pod automatically upgrade to the latest schema version available?",
+                        "type": "boolean"
+                    }
+                },
+                "type": "object",
+                "required": ["joined", "member_id"]
+            },
+            "settings": {
+                "x-byoda-accesscontrol": {
+                    "member": {
+                        "permissions": ["read", "update", "delete", "subscribe"]
+                    }
+                },
+                "type": "object",
+                "properties": {
+                    "nick": {
+                        "description": "Your nickname, used for comments, etc.",
+                        "type": "string"
+                    },
+                    "avatar_url": {
+                        "description": "URL for your avatar",
+                        "type": "string",
+                        "format": "iri"
+                    },
+                    "show_external_assets": {
+                        "description": "Should the pod show assets hosted on other social media services?",
+                        "type": "boolean"
+                    },
+                    "email_address": {
+                        "x-byoda-accesscontrol": {
+                            "member": {
+                                "permissions": ["read", "update", "delete", "subscribe"]
+                            },
+                            "service": {
+                                "permissions": ["read"]
+                            }
+                        },
+                        "description": "Your email address, can be used by the BYO.Tube service to contact you",
+                        "type": "string",
+                        "format": "email"
+                    }
+                }
+            },
+            "test_votes": {
+                "x-byoda-accesscontrol": {
+                    "member": {
+                        "permissions": ["read", "append", "update", "delete", "subscribe"]
+                    }
+                },
+                "type": "array",
+                "items": {
+                    "$ref": "#/schemas/vote"
+                }
+            },
+            "test_votes_received": {
+                "x-byoda-origin-key": true,
+                "x-byoda-accesscontrol": {
+                    "member": {
+                        "permissions": ["read", "append", "update", "delete", "subscribe"]
+                    },
+                    "any_member": {
+                        "permissions": ["read", "append", "update", "delete", "subscribe"]
+                    },
+                    "service": {
+                        "permissions": ["read", "append", "update", "delete", "subscribe"]
+                    }
+                },
+                "type": "array",
+                "items": {
+                    "$ref": "#/schemas/vote"
+                }
+            },
+            "test_append_only": {
+                "x-byoda-origin-key": true,
+                "x-byoda-accesscontrol": {
+                    "member": {
+                        "permissions": ["read", "append", "update", "delete", "subscribe"]
+                    },
+                    "any_member": {
+                        "permissions": ["read", "append"]
+                    }
+                },
+                "type": "array",
+                "items": {
+                    "$ref": "#/schemas/vote"
+                }
+            },
+            "test_update_only": {
+                "x-byoda-origin-key": true,
+                "x-byoda-accesscontrol": {
+                    "member": {
+                        "permissions": ["read", "append", "update", "delete", "subscribe"]
+                    },
+                    "any_member": {
+                        "permissions": ["read", "update"]
+                    }
+                },
+                "type": "array",
+                "items": {
+                    "$ref": "#/schemas/vote"
+                }
+            },
+            "test_feed": {
+                "x-byoda-origin-key": true,
+                "x-byoda-accesscontrol": {
+                    "member": {
+                        "permissions": ["read", "append", "update", "delete", "subscribe"]
+                    },
+                    "any_member": {
+                        "permissions": ["read", "append", "update"]
+                    }
+                },
+                "x-byoda-properties": ["cache_only:1w"],
+                "type": "array",
+                "items": {
+                    "$ref": "#/schemas/vote"
+                }
+            },
+            "network_links": {
+                "x-byoda-accesscontrol": {
+                    "member": {
+                        "permissions": ["read", "update", "delete", "append", "subscribe"]
+                    }
+                },
+                "type": "array",
+                "items": {
+                    "$ref": "#/schemas/network_link"
+                }
+            },
+            "network_invites": {
+                "x-byoda-origin-key": true,
+                "x-byoda-accesscontrol": {
+                    "member": {
+                        "permissions": ["read", "update", "delete", "append", "subscribe"]
+                    },
+                    "any_member": {
+                        "permissions": ["append"]
+                    }
+                },
+                "type": "array",
+                "items": {
+                    "$ref": "#/schemas/network_invite"
+                }
+            },
+            "network_links_inbound": {
+                "x-byoda-origin-key": true,
+                "x-byoda-accesscontrol": {
+                    "member": {
+                        "permissions": ["read", "update", "delete", "append", "subscribe"]
+                    },
+                    "any_member": {
+                        "permissions": ["read", "append", "subscribe"]
+                    },
+                    "service": {
+                        "permissions": ["read", "append", "subscribe"]
+                    }
+                },
+                "type": "array",
+                "items": {
+                    "$ref": "#/schemas/network_link_inbound"
+                }
+            },
+            "datalogs": {
+                "x-byoda-accesscontrol": {
+                    "member": {
+                        "permissions": ["read", "delete", "append"]
+                    }
+                },
+                "type": "array",
+                "items": {
+                    "$ref": "#/schemas/datalog"
+                }
+            },
+            "restricted_content_keys": {
+                "x-byoda-accesscontrol": {
+                    "member": {
+                        "permissions": ["read", "delete", "append", "subscribe"]
+                    }
+                },
+                "type": "array",
+                "items": {
+                    "$ref": "#/schemas/restricted_content_key"
+                }
+            },
+            "channels": {
+                "x-byoda-accesscontrol": {
+                    "member": {
+                        "permissions": ["read", "update", "delete", "append", "subscribe"]
+                    },
+                    "anonymous": {
+                        "permissions": ["read", "subscribe"]
+                    }
+                },
+                "type": "array",
+                "items": {
+                    "$ref": "#/schemas/channel"
+                }
+            },
+            "asset_reactions": {
+                "x-byoda-accesscontrol": {
+                    "member": {
+                        "permissions": ["read", "update", "delete", "append", "subscribe"]
+                    }
+
+                },
+                "type": "array",
+                "items": {
+                    "$ref": "#/schemas/asset_reaction"
+                }
+            },
+            "asset_reactions_received": {
+                "x-byoda-origin-key": true,
+                "x-byoda-accesscontrol": {
+                    "member": {
+                        "permissions": ["read", "update", "delete", "append", "subscribe"]
+                    },
+                    "any_member": {
+                        "permissions": ["read", "append", "subscribe"]
+                    },
+                    "service": {
+                        "permissions": ["read", "append", "subscribe"]
+                    }
+                },
+                "type": "array",
+                "items": {
+                    "$ref": "#/schemas/asset_reaction"
+                }
+            },
+            "messages": {
+                "x-byoda-origin-key": true,
+                "x-byoda-accesscontrol": {
+                    "member": {
+                        "permissions": ["read", "update", "delete", "append", "subscribe"]
+                    },
+                    "any_member": {
+                        "permissions": ["read", "append"]
+                    },
+                    "service": {
+                        "permissions": ["read", "append", "subscribe"]
+                    }
+                },
+                "type": "array",
+                "items": {
+                    "$ref": "#/schemas/message"
+                }
+            },
+            "private_messages": {
+                "x-byoda-accesscontrol": {
+                    "member": {
+                        "permissions": ["read", "update", "delete", "append", "subscribe"]
+                    }
+                },
+                "type": "array",
+                "items": {
+                    "$ref": "#/schemas/message"
+                }
+            },
+            "incoming_assets": {
+                "x-byoda-accesscontrol": {
+                    "member": {
+                        "permissions": ["read", "update", "delete", "append", "subscribe"]
+                    }
+                },
+                "x-byoda-properties": [["cache_only", "3d"]],
+                "type": "array",
+                "items": {
+                    "$ref": "#/schemas/asset"
+                }
+            },
+            "feed_assets": {
+                "x-byoda-accesscontrol": {
+                    "member": {
+                        "permissions": ["read", "update", "delete", "append", "subscribe"]
+                    }
+                },
+                "x-byoda-properties": ["cache_only:1w"],
+                "type": "array",
+                "items": {
+                    "$ref": "#/schemas/asset"
+                }
+            },
+            "public_assets": {
+                "x-byoda-accesscontrol": {
+                    "member": {
+                        "permissions": ["read", "update", "delete", "append", "subscribe"]
+                    },
+                    "anonymous": {
+                        "permissions": ["read", "subscribe"]
+                    }
+                },
+                "type": "array",
+                "items": {
+                    "$ref": "#/schemas/asset"
+                }
+            },
+            "network_assets": {
+                "x-byoda-accesscontrol": {
+                    "member": {
+                        "permissions": ["read", "update", "delete", "append", "subscribe"]
+                    },
+                    "network": {
+                        "permissions": ["read", "subscribe"],
+                        "distance": 1,
+                        "relation": "subscriber"
+                    }
+                },
+                "type": "array",
+                "items": {
+                    "$ref": "#/schemas/asset"
+                }
+            },
+            "financial_transaction_receipts": {
+                "x-byoda-accesscontrol": {
+                    "member": {
+                        "permissions": ["read", "update", "delete", "append", "subscribe"]
+                    }
+                },
+                "type": "array",
+                "items": {
+                    "$ref": "#/schemas/financial_transaction_receipt"
+                }
+            },
+            "burst_point_attestations_received": {
+                "x-byoda-accesscontrol": {
+                    "member": {
+                        "permissions": ["read", "update", "delete", "append", "subscribe"]
+                    }
+                },
+                "type": "array",
+                "items": {
+                    "$ref": "#/schemas/burst_point_attestation"
+                }
+            }
+        },
+        "title": "BYO Tube",
+        "type": "object",
+        "$defs": {
+            "vote": {
+                "$id": "/schemas/vote",
+                "type": "object",
+                "properties": {
+                    "voter": {
+                        "type": "string"
+                    },
+                    "target_type": {
+                        "type": "string",
+                        "enum": ["member", "service", "app", "network"],
+                        "x-byoda-properties": ["primary_key"]
+                    },
+                    "target_id": {
+                        "type": "string",
+                        "x-byoda-properties": ["primary_key", "counter"]
+                    },
+                    "relation": {
+                        "type": "string",
+                        "enum": ["like", "dislike"],
+                        "x-byoda-properties": ["counter"]
+                    },
+                    "score": {
+                        "type": "number"
+                    }
+                },
+                "required": ["voter", "target_type", "target_id", "relation"]
+            },
+            "network_link": {
+                "$id": "/schemas/network_link",
+                "$schema": "https://json-schema.org/draft/2020-12/schema#",
+                "description": "links to other members who you have a social connection with, such as friend, colleague, family, etc.",
+                "type": "object",
+                "properties": {
+                    "created_timestamp": {
+                        "description": "time the network link was created",
+                        "format": "date-time",
+                        "type": "string"
+                    },
+                    "member_id": {
+                        "description": "The UUID of the other member",
+                        "type": "string",
+                        "format": "uuid"
+                    },
+                    "relation": {
+                        "x-byoda-properties": ["counter"],
+                        "description": "What relation you have with the other member",
+                        "type": "string"
+                    },
+                    "annotations": {
+                        "description": "annotations for the network link, for example if a ByoTuber has multiple channels then the specific channel that you want to follow",
+                        "type": "array",
+                        "items": {
+                            "type": "string"
+                        }
+                    },
+                    "last_health_api_success": {
+                        "description": "The last time the health API of the remote pod was successfully called",
+                        "type": "number"
+                    }
+                },
+                "required": ["created_timestamp", "member_id", "relation"]
+            },
+            "network_invite": {
+                "$id": "/schemas/network_invite",
+                "$schema": "https://json-schema.org/draft/2020-12/schema#",
+                "description": "An invite we received to network with another member",
+                "type": "object",
+                "properties": {
+                    "created_timestamp": {
+                        "description": "time the network invite was created",
+                        "format": "date-time",
+                        "type": "string"
+                    },
+                    "member_id": {
+                        "description": "The UUID of the other member",
+                        "type": "string",
+                        "format": "uuid"
+                    },
+                    "relation": {
+                        "x-byoda-properties": ["counter"],
+                        "description": "The relation the other member claims to have with you",
+                        "type": "string"
+                    },
+                    "text": {
+                        "description": "The text of the invitation provded by the other member",
+                        "type": "string"
+                    },
+                    "claims": {
+                        "description": "list of claims for the asset",
+                        "type": "array",
+                        "items": {
+                            "$ref": "/schemas/claim"
+                        }
+                    }
+                },
+                "required": ["created_timestamp", "member_id", "relation"]
+            },
+            "network_link_inbound": {
+                "$id": "/schemas/network_inbound",
+                "$schema": "https://json-schema.org/draft/2020-12/schema#",
+                "description": "The relation another member has with you",
+                "type": "object",
+                "properties": {
+                    "created_timestamp": {
+                        "description": "time the network relation was created",
+                        "format": "date-time",
+                        "type": "string"
+                    },
+                    "member_id": {
+                        "description": "The UUID of the other member",
+                        "type": "string",
+                        "format": "uuid"
+                    },
+                    "relation": {
+                        "x-byoda-properties": ["counter"],
+                        "description": "The relation the other member has with you",
+                        "type": "string"
+                    },
+                    "claims": {
+                        "description": "list of claims for the asset",
+                        "type": "array",
+                        "items": {
+                            "$ref": "/schemas/claim"
+                        }
+                    }
+                },
+                "required": ["created_timestamp", "member_id", "relation"]
+            },
+            "asset_reaction": {
+                "$id": "/schemas/asset_reaction",
+                "$schema": "https://json-schema.org/draft/2020-12/schema#",
+                "description": "Reactions received by the member to assets of the member",
+                "type": "object",
+                "properties": {
+                    "created_timestamp": {
+                        "description": "time the reaction was created",
+                        "format": "date-time",
+                        "type": "string"
+                    },
+                    "member_id": {
+                        "x-byoda-properties": ["index", "counter"],
+                        "description": "The UUID of the member that reacted to our asset",
+                        "type": "string",
+                        "format":  "uuid"
+                    },
+                    "asset_id": {
+                        "x-byoda-properties": ["index", "counter"],
+                        "description": "The UUID of our asset",
+                        "type": "string",
+                        "format":  "uuid"
+                    },
+                    "asset_url": {
+                        "description": "Playback URL of the asset",
+                        "type": "string",
+                        "format": "uri"
+                    },
+                    "asset_class": {
+                        "x-byoda-properties": ["index", "counter"],
+                        "description": "The type of asset",
+                        "type": "string",
+                        "format":  "uuid"
+                    },
+                    "relation": {
+                        "x-byoda-properties": ["index", "counter"],
+                        "description": "What relation the other member has with our asset, for example liked",
+                        "type": "string"
+                    },
+                    "bookmark": {
+                        "description": "Bookmark for the asset where to resume consumption of the asset, for example, seconds in a video or page in a book",
+                        "type": "string"
+                    },
+                    "keywords": {
+                        "description": "comma-separated list of keywords",
+                        "type": "array",
+                        "items": {
+                            "type": "string"
+                        }
+                    },
+                    "annotations": {
+                        "description": "annotations for the asset, things like 'genre:action' or 'city:San Francisco'",
+                        "type": "array",
+                        "items": {
+                            "type": "string"
+                        }
+                    },
+                    "categories": {
+                        "description": "categories for the asset, things like 'Education' or 'Comedy",
+                        "type": "array",
+                        "items": {
+                            "type": "string"
+                        }
+                    },
+                    "list_name": {
+                        "description": "The list that the member puts the asset in, for example, the list of assets about beekeeping",
+                        "type": "string"
+                    },
+                    "claims": {
+                        "description": "list of claims for the reaction",
+                        "type": "array",
+                        "items": {
+                            "$ref": "/schemas/claim"
+                        }
+                    }
+                },
+                "required": ["created_timestamp", "member_id", "asset_id", "relation"]
+            },
+            "message": {
+                "$id": "/schemas/message",
+                "$schema": "https://json-schema.org/draft/2020-12/schema#",
+                "description": "A message sent to another member or a comment under a video",
+                "type": "object",
+                "properties": {
+                    "created_timestamp": {
+                        "description": "time the message was created",
+                        "format": "date-time",
+                        "type": "string"
+                    },
+                    "message_id": {
+                        "description": "The UUID of the message",
+                        "type": "string",
+                        "format": "uuid",
+                        "x-byoda-properties": ["primary_key", "index", "counter"]
+                    },
+                    "sender_id": {
+                        "description": "The UUID of the member that sent the message",
+                        "type": "string",
+                        "format": "uuid",
+                        "x-byoda-properties": ["index"]
+                    },
+                    "creator": {
+                        "description": "creator of the message",
+                        "type": "string",
+                        "x-byoda-properties": ["index"]
+                    },
+                    "creator_thumbnail": {
+                        "description": "URL for the creator's thumbnail",
+                        "type": "string",
+                        "format": "iri"
+                    },
+                    "thread_id": {
+                        "description": "The UUID of the thread that the message belongs to",
+                        "type": "string",
+                        "format": "uuid",
+                        "x-byoda-properties": ["index"]
+                    },
+                    "in_response_to_id": {
+                        "description": "The UUID of the message that this message is a response to",
+                        "type": "string",
+                        "format": "uuid",
+                        "x-byoda-properties": ["index"]
+                    },
+                    "subject": {
+                        "description": "The subject of the message",
+                        "type": "string",
+                        "x-byoda-properties": ["index"]
+                    },
+                    "contents": {
+                        "description": "The contents of the message",
+                        "type": "string"
+                    },
+                    "message_asset_id": {
+                        "description": "The UUID of the asset to which this message is a response",
+                        "type": "string",
+                        "format": "uuid"
+                    },
+                    "message_asset_class": {
+                        "description": "The class of the asset that this message is in response to, ie. public_assets, network_assets",
+                        "type": "string"
+                    },
+                    "claims": {
+                        "description": "list of claims for the message",
+                        "type": "array",
+                        "items": {
+                            "$ref": "/schemas/claim"
+                        }
+                    }
+                },
+                "required": ["created_timestamp", "message_id", "sender_id", "contents"]
+            },
+            "restricted_content_key": {
+                "$id": "/schemas/restricted_content_key",
+                "$schema": "https://json-schema.org/draft/2020-12/schema#",
+                "description": "keys used to manage access to restricted content",
+                "type": "object",
+                "properties": {
+                    "key_id": {
+                        "description": "identifier for the key",
+                        "type": "integer"
+                    },
+                    "key": {
+                        "description": "key used to create content tokens",
+                        "type": "string"
+                    },
+                    "not_before": {
+                        "description": "time before which the key is not valid",
+                        "type": "string",
+                        "format": "date-time"
+                    },
+                    "not_after": {
+                        "description": "time after which the key is not valid",
+                        "type": "string",
+                        "format": "date-time"
+                    }
+                }
+            },
+            "datalog": {
+                "$id": "/schemas/datalog",
+                "$schema": "https://json-schema.org/draft/2020-12/schema#",
+                "description": "log entries for the membership of the service",
+                "type": "object",
+                "properties": {
+                    "created_timestamp": {
+                        "description": "time the log entry was created",
+                        "format": "date-time",
+                        "type": "string",
+                        "x-byoda-properties": ["index", "counter"]
+                    },
+                    "remote_addr": {
+                        "description": "The remote IP address performing the request",
+                        "format": "ipv4",
+                        "type": "string",
+                        "x-byoda-properties": ["index", "counter"]
+                    },
+                    "remote_id": {
+                        "description": "The ID of the client originating the log entry",
+                        "type": "string",
+                        "x-byoda-properties": ["index", "counter"]
+                    },
+                    "remote_id_type": {
+                        "description": "The type of ID used to authenticate, ie. member, service or account",
+                        "type": "string",
+                        "x-byoda-properties": ["index", "counter"]
+                    },
+                    "origin_member_id": {
+                        "description": "The UUID of the member that originated the recurise query",
+                        "type": "string",
+                        "format": "uuid",
+                        "x-byoda-properties": ["index", "counter"]
+                    },
+                    "origin_timestamp": {
+                        "description": "The time the query was created by the origin member of the recursive query",
+                        "format": "date-time",
+                        "type": "string"
+                    },
+                    "query_id": {
+                        "description": "Unique identifier for queries so pods can drop duplicate recursive queries",
+                        "type": "string",
+                        "format": "uuid"
+                    },
+                    "origin_signature": {
+                        "description": "base64 encoded signature of a recursive query",
+                        "type": "string"
+                    },
+                    "signature_format_version": {
+                        "description": "The version of the signature format used",
+                        "type": "number"
+                    },
+                    "operation": {
+                        "description": "What operation that was requested by the client",
+                        "type": "string",
+                        "x-byoda-properties": ["index", "counter"]
+                    },
+                    "object": {
+                        "description": "name of the object in the Data API query",
+                        "type": "string",
+                        "x-byoda-properties": ["index", "counter"]
+                    },
+                    "query_filters": {
+                        "description": "the filters specified in the Data API query",
+                        "type": "string"
+                    },
+                    "query_depth": {
+                        "description": "the depth specified the Data API query",
+                        "type": "integer",
+                        "x-byoda-properties": ["index", "counter"]
+                    },
+                    "query_relations": {
+                        "description": "the relations specified in the Data API query",
+                        "type": "string",
+                        "x-byoda-properties": ["index", "counter"]
+                    },
+                    "query_remote_member_id": {
+                        "description": "The member that was specified in the append request to proxy to",
+                        "type": "string",
+                        "format": "uuid",
+                        "x-byoda-properties": ["index", "counter"]
+                    },
+                    "source": {
+                        "description": "The source of the log entry, ie. the client, a Data API query, etc.",
+                        "type": "string",
+                        "x-byoda-properties": ["index", "counter"]
+                    },
+                    "message": {
+                        "description": "Additional information about the request",
+                        "type": "string"
+                    }
+                },
+                "required": ["created_timestamp", "remote_addr", "operation", "object"]
+            },
+            "video_chapter": {
+                "$id": "/schemas/video-chapter",
+                "$schema": "https://json-schema.org/draft/2020-12/schema#",
+                "type": "object",
+                "description": "A chapter in a video",
+                "required": ["chapter_id", "start", "end"],
+                "properties": {
+                    "chapter_id": {
+                        "description": "The UUID of the video chapter",
+                        "type": "string",
+                        "format": "uuid",
+                        "x-byoda-properties": ["primary_key", "index", "counter"]
+                    },
+                    "start": {
+                        "description": "The start of the chapter, as an offset in seconds from the start of the video",
+                        "type": "number"
+                    },
+                    "end": {
+                        "description": "The start of the chapter, as an offset in seconds from the start of the video",
+                        "type": "number"
+                    },
+                    "title": {
+                        "description": "The title of the chapter",
+                        "type": "string"
+                    }
+                }
+            },
+            "video_thumbnail": {
+                "$id": "/schemas/video-thumbnail",
+                "$schema": "https://json-schema.org/draft/2020-12/schema#",
+                "type": "object",
+                "description": "A chapter in a video",
+                "required": ["thumbnail_id", "url", "width", "height"],
+                "properties": {
+                    "thumbnail_id": {
+                        "description": "The UUID of the video thumbnail",
+                        "type": "string",
+                        "format": "uuid",
+                        "x-byoda-properties": ["primary_key", "index", "counter"]
+                    },
+                    "url": {
+                        "description": "The URL of the thumbnail",
+                        "type": "string",
+                        "format": "uri"
+                    },
+                    "width": {
+                        "description": "The width of the thumbnail",
+                        "type": "number"
+                    },
+                    "height": {
+                        "description": "The height of the thumbnail",
+                        "type": "number"
+                    },
+                    "size": {
+                        "description": "a textual description of the resolution of the thumbnail, ie. '640x480' or '4k'",
+                        "type": "string"
+                    },
+                    "preference": {
+                        "description": "The preference of the thumbnail, ie. 'default', 'high', 'medium', 'low'",
+                        "type": "string"
+                    },
+                    "youtube_url": {
+                        "description": "The URL of the thumbnail on YouTube",
+                        "type": "string",
+                        "format": "uri"
+                    },
+                    "display_hint": {
+                        "description": "the type of display this thumbnail was created for",
+                        "type": "string"
+                    }
+                }
+            },
+            "claim": {
+                "$id": "/schemas/claim",
+                "$schema": "https://json-schema.org/draft/2020-12/schema#",
+                "type": "object",
+                "description": "A claim signed by a party.",
+                "required": [
+                    "claim_id", "issuer_id", "issuer_type",  "keyfield", "keyfield_id",
+                    "object_fields", "requester_id", "requester_type",
+                    "signature", "pq_signature", "signature_timestamp",
+                    "signature_format_version",
+                    "signature_url", "renewal_url", "confirmation_url",
+                    "cert_fingerprint", "cert_expiration"],
+                "properties": {
+                    "claim_id": {
+                        "description": "The UUID of the claim, unique to the signer of the claim",
+                        "type": "string",
+                        "format": "uuid",
+                        "x-byoda-properties": ["primary_key", "index", "counter"]
+                    },
+                    "claims": {
+                        "description": "The claims that are validated by the issuer",
+                        "type": "array",
+                        "items": {
+                            "type": "string"
+                        }
+                    },
+                    "issuer_id": {
+                        "description": "The UUID of the claim issuer",
+                        "type": "string",
+                        "format": "uuid"
+                    },
+                    "issuer_type": {
+                        "description": "what type of entity issued this claim",
+                        "type": "string",
+                        "enum": ["member", "service", "app", "network"]
+                    },
+                    "object_type": {
+                        "description": "The name of the array storing the object of the claim, ie. 'public_assets' and not 'asset'. The array must store objects that have a data property 'asset_id'",
+                        "type": "string"
+                    },
+                    "keyfield": {
+                        "x-byoda-properties": ["index"],
+                        "description": "name of the field used to identify the object, ie. 'asset_id'. The field must be of type 'UUID'",
+                        "type": "string"
+                    },
+                    "keyfield_id": {
+                        "x-byoda-properties": ["index"],
+                        "description": "The UUID of the keyfield of the claim",
+                        "type": "string",
+                        "format": "uuid"
+                    },
+                    "object_fields": {
+                        "description": "The fields covered by the signature of the object with ID 'object_id' stored in the array 'object_type'",
+                        "type": "array",
+                        "items": {
+                            "type": "string"
+                        }
+                    },
+                    "requester_id": {
+                        "description": "The UUID of the entity that requested the claim to be signed by the issuer",
+                        "type": "string",
+                        "format": "uuid"
+                    },
+                    "requester_type": {
+                        "description": "what type of entity requested this claim to be signed by the issuer",
+                        "type": "string",
+                        "enum": ["member", "service", "app", "network"]
+                    },
+                    "signature": {
+                        "description": "base64-encoding signature for the values for the 'object_fields' of the object with uuid 'object_id' of type 'object_class'",
+                        "type": "string"
+                    },
+                    "pq_signature": {
+                        "description": "base64-encoding ML-DSA-65 signature for the values for the 'object_fields' of the object with uuid 'object_id' of type 'object_class'",
+                        "type": "string"
+                    },
+                    "signature_timestamp": {
+                        "description": "Date & time for when the signature was created",
+                        "type": "string",
+                        "format": "date-time"
+                    },
+                    "signature_format_version": {
+                        "description": "The version of the signature format used. Each version defines the hashing algorithm and how to format the data to be signed. The formats are defined in byoda-python/byoda/datamodel/claim.py",
+                        "type": "number"
+                    },
+                    "signature_url": {
+                        "description": "URL to visit to get additional info about the signature",
+                        "type": "string",
+                        "format": "uri"
+                    },
+                    "renewal_url": {
+                        "description": "URL to request new signature of the asset",
+                        "type": "string",
+                        "format": "uri"
+                    },
+                    "confirmation_url": {
+                        "description": "URL of API to call to confirm the signature has not been revoked",
+                        "type": "string",
+                        "format": "url"
+                    },
+                    "cert_fingerprint": {
+                        "description": "the SHA2-256 fingerprint of the certificate used to sign the claim",
+                        "type": "string"
+                    },
+                    "cert_expiration": {
+                        "description": "the timestamp when the cert used to create the signature expires",
+                        "type": "string",
+                        "format": "date-time"
+                    }
+                }
+            },
+            "asset": {
+                "$id": "/schemas/asset",
+                "$schema": "https://json-schema.org/draft/2020-12/schema#",
+                "description": "an asset like a tweet, a message, a video, etc.",
+                "type": "object",
+                "properties": {
+                    "created_timestamp": {
+                        "description": "time the asset was added to the pod",
+                        "format": "date-time",
+                        "type": "string"
+                    },
+                    "asset_id": {
+                        "description": "The UUID of the asset",
+                        "type": "string",
+                        "format": "uuid",
+                        "x-byoda-properties": ["primary_key", "index", "counter"]
+                    },
+                    "asset_type": {
+                        "description": "type of asset, ie. a tweet, a message, a video, etc.",
+                        "type": "string"
+                    },
+                    "asset_url": {
+                        "description": "Location of the asset",
+                        "type": "string",
+                        "format": "uri"
+                    },
+                    "asset_merkle_root_hash": {
+                        "description": "the base64-encoded merkle root hash of the asset. The full hash tree can be downloaded by taking the asset_url and replace the filename in that url with 'merkle-tree.db'",
+                        "type": "string"
+                    },
+                    "video_thumbnails": {
+                        "description": "list of thumbnails for the asset",
+                        "type": "array",
+                        "items": {
+                            "$ref": "/schemas/video_thumbnail"
+                        }
+                    },
+                    "video_chapters": {
+                        "description": "list of video chapters for the asset",
+                        "type": "array",
+                        "items": {
+                            "$ref": "/schemas/video_chapter"
+                        }
+                    },
+                    "video_captions": {
+                        "description": "list of caption tracks for the asset",
+                        "type": "array",
+                        "items": {
+                            "$ref": "/schemas/video_caption"
+                        }
+                    },
+                    "encoding_profiles": {
+                        "description": "list of encoding profiles for the asset",
+                        "type": "array",
+                        "items": {
+                            "type": "string"
+                        }
+                    },
+                    "locale": {
+                        "description": "locale for the metadata, ie. en_US",
+                        "type": "string"
+                    },
+                    "default_audio_language": {
+                        "description": "language of the audio track, as a BCP-47 language tag",
+                        "type": "string"
+                    },
+                    "long_title": {
+                        "description": "full title of the video on the publisher platform",
+                        "type": "string"
+                    },
+                    "publisher_channel": {
+                        "description": "channel of the asset on the publisher platform",
+                        "type": "string",
+                        "x-byoda-properties": ["index"]
+                    },
+                    "channel_url": {
+                        "description": "URL for the publisher channel",
+                        "type": "string",
+                        "format": "uri"
+                    },
+                    "channel_country": {
+                        "description": "country code associated with the publisher channel",
+                        "type": "string"
+                    },
+                    "channel_is_verified": {
+                        "description": "Whether the publisher channel is verified",
+                        "type": "boolean"
+                    },
+                    "channel_follower_count": {
+                        "description": "The number of followers the publisher channel has",
+                        "type": "integer"
+                    },
+                    "channel_thumbnail": {
+                        "description": "URL for the creator's thumbnail",
+                        "type": "string",
+                        "format": "iri"
+                    },
+                    "uploaded_timestamp": {
+                        "description": "date-time of upload of the content",
+                        "type": "string",
+                        "format": "date-time"
+                    },
+                    "published_timestamp": {
+                        "description": "date-time of first publication of the content",
+                        "type": "string",
+                        "format": "date-time"
+                    },
+                    "availability": {
+                        "description": "availability state of the video on the publisher platform",
+                        "type": "string"
+                    },
+                    "license": {
+                        "description": "license for the asset, ie. 'CC-BY-SA-4.0'",
+                        "type": "string"
+                    },
+                    "content_warnings": {
+                        "description": "list of terms with potential triggers, such as violence, or cursing",
+                        "type": "array",
+                        "items": {
+                            "type": "string"
+                        }
+                    },
+                    "claims": {
+                        "description": "list of claims for the asset",
+                        "type": "array",
+                        "items": {
+                            "$ref": "/schemas/claim"
+                        }
+                    },
+                    "copyright_years": {
+                        "type": "array",
+                        "items": {
+                            "type": "integer"
+                        }
+                    },
+                    "publisher": {
+                        "x-byoda-properties": ["index", "counter"],
+                        "description": "the publisher of the asset",
+                        "type": "string"
+                    },
+                    "publisher_asset_id": {
+                        "description": "Identifier of the asset set by the publisher",
+                        "type": "string",
+                        "x-byoda-properties": ["index"]
+                    },
+                    "publisher_views": {
+                        "description": "The number of views the asset has had on the publisher platform",
+                        "type": "number"
+                    },
+                    "publisher_likes": {
+                        "description": "The number of likes the asset has had on the publisher platform",
+                        "type": "number"
+                    },
+                    "publisher_dislikes": {
+                        "description": "The number of dislikes the asset has had on the publisher platform",
+                        "type": "number"
+                    },
+                    "publisher_comment_count": {
+                        "description": "The number of comments the asset has had on the publisher platform",
+                        "type": "number"
+                    },
+                    "title": {
+                        "description": "title of the asset",
+                        "type": "string"
+                    },
+                    "subject": {
+                        "description": "a brief description of the asset",
+                        "type": "string"
+                    },
+                    "contents": {
+                        "description": "text for the asset",
+                        "type": "string"
+                    },
+                    "is_live": {
+                        "description": "Whether the asset is a live stream",
+                        "type": "boolean"
+                    },
+                    "was_live": {
+                        "description": "Whether the asset was at one point a live stream",
+                        "type": "boolean"
+                    },
+                    "embed_url": {
+                        "description": "URL for embedding the publisher video",
+                        "type": "string",
+                        "format": "uri"
+                    },
+                    "media_type": {
+                        "description": "media type reported by the publisher platform",
+                        "type": "string"
+                    },
+                    "is_tv_film_video": {
+                        "description": "Whether the publisher platform marks the asset as a TV or film video",
+                        "type": "boolean"
+                    },
+                    "embedable": {
+                        "description": "Whether the asset can be embedded",
+                        "type": "boolean"
+                    },
+                    "aspect_ratio": {
+                        "description": "aspect ratio of the video",
+                        "type": "number"
+                    },
+                    "available_country_codes": {
+                        "description": "list of countries where the asset is available",
+                        "type": "array",
+                        "items": {
+                            "type": "string"
+                        }
+                    },
+                    "heatmaps": {
+                        "description": "engagement heatmap segments for the video",
+                        "type": "array",
+                        "items": {
+                            "$ref": "/schemas/video_heatmap"
+                        }
+                    },
+                    "formats": {
+                        "description": "available media formats as reported by the publisher platform",
+                        "type": "array",
+                        "items": {
+                            "$ref": "/schemas/video_format"
+                        }
+                    },
+                    "keywords": {
+                        "description": "comma-separated list of keywords",
+                        "type": "array",
+                        "items": {
+                            "type": "string"
+                        }
+                    },
+                    "tags": {
+                        "description": "tags for the asset, things like '#funny', '#howto', etc.",
+                        "type": "array",
+                        "items": {
+                            "type": "string"
+                        }
+                    },
+                    "annotations": {
+                        "description": "annotations for the asset, things like 'genre:action' or 'city:San Francisco'",
+                        "type": "array",
+                        "items": {
+                            "type": "string"
+                        }
+                    },
+                    "categories": {
+                        "description": "categories for the asset, things like 'Education' or 'Comedy",
+                        "type": "array",
+                        "items": {
+                            "type": "string"
+                        }
+                    },
+                    "duration": {
+                        "description": "the duration of the video (in seconds)",
+                        "type": "number"
+                    },
+                    "channel_id": {
+                        "description": "UUID of the channel, if any, that the asset was posted to",
+                        "type": "string",
+                        "format": "uuid"
+                    },
+                    "publisher_channel_id": {
+                        "description": "Identifier of the channel on the publisher platform",
+                        "type": "string",
+                        "x-byoda-properties": ["index"]
+                    },
+                    "ingest_status": {
+                        "description": "status of the ingest process",
+                        "type": "string"
+                    },
+                    "screen_orientation_horizontal": {
+                        "description": "Whether content is optimized for consumption on a screen with horizontal orietation",
+                        "type": "boolean"
+                    },
+                    "monetizations": {
+                        "description": "list of monetizations required for the asset",
+                        "type": "array",
+                        "items": {
+                            "$ref": "/schemas/monetization"
+                        }
+                    },
+                    "is_family_safe": {
+                        "description": "Whether the asset is marked as made for kids",
+                        "type": "boolean"
+                    },
+                    "age_limit": {
+                        "description": "The minimum age required to view the asset",
+                        "type": "number"
+                    },
+                    "age_restricted": {
+                        "description": "Whether the asset is age restricted",
+                        "type": "boolean"
+                    },
+                    "privacy_status": {
+                        "description": "privacy status of the asset on the publisher platform",
+                        "type": "string"
+                    }
+                },
+                "required": ["created_timestamp", "asset_id", "asset_type"]
+            },
+            "video_heatmap": {
+                "$id": "/schemas/video_heatmap",
+                "$schema": "https://json-schema.org/draft/2020-12/schema#",
+                "description": "An engagement heatmap segment of a video",
+                "type": "object",
+                "properties": {
+                    "start_time": {
+                        "description": "start of the segment, as an offset in seconds from the start of the video",
+                        "type": "number"
+                    },
+                    "end_time": {
+                        "description": "end of the segment, as an offset in seconds from the start of the video",
+                        "type": "number"
+                    },
+                    "value": {
+                        "description": "relative engagement for the segment, between 0 and 1",
+                        "type": "number"
+                    }
+                }
+            },
+            "video_format": {
+                "$id": "/schemas/video_format",
+                "$schema": "https://json-schema.org/draft/2020-12/schema#",
+                "description": "A media format of a video as reported by the publisher platform",
+                "type": "object",
+                "properties": {
+                    "format_id": {
+                        "type": "string"
+                    },
+                    "format_note": {
+                        "type": "string"
+                    },
+                    "ext": {
+                        "type": "string"
+                    },
+                    "audio_ext": {
+                        "type": "string"
+                    },
+                    "video_ext": {
+                        "type": "string"
+                    },
+                    "protocol": {
+                        "type": "string"
+                    },
+                    "audio_codec": {
+                        "type": "string"
+                    },
+                    "video_codec": {
+                        "type": "string"
+                    },
+                    "container": {
+                        "type": "string"
+                    },
+                    "url": {
+                        "type": "string",
+                        "format": "uri"
+                    },
+                    "width": {
+                        "type": "integer"
+                    },
+                    "height": {
+                        "type": "integer"
+                    },
+                    "fps": {
+                        "type": "number"
+                    },
+                    "quality": {
+                        "type": "number"
+                    },
+                    "dynamic_range": {
+                        "type": "string"
+                    },
+                    "has_drm": {
+                        "type": "boolean"
+                    },
+                    "tbr": {
+                        "type": "number"
+                    },
+                    "abr": {
+                        "type": "number"
+                    },
+                    "asr": {
+                        "type": "integer"
+                    },
+                    "audio_channels": {
+                        "type": "number"
+                    },
+                    "rows": {
+                        "type": "integer"
+                    },
+                    "cols": {
+                        "type": "integer"
+                    },
+                    "resolution": {
+                        "type": "string"
+                    },
+                    "aspect_ratio": {
+                        "type": "number"
+                    },
+                    "format": {
+                        "type": "string"
+                    }
+                }
+            },
+            "video_caption": {
+                "$id": "/schemas/video_caption",
+                "$schema": "https://json-schema.org/draft/2020-12/schema#",
+                "description": "A caption track for a video asset",
+                "type": "object",
+                "properties": {
+                    "caption_id": {
+                        "description": "The UUID of the video caption",
+                        "type": "string",
+                        "format": "uuid",
+                        "x-byoda-properties": ["primary_key", "index", "counter"]
+                    },
+                    "language_code": {
+                        "description": "The language of the caption track, as a BCP-47 language tag",
+                        "type": "string"
+                    },
+                    "is_auto_generated": {
+                        "description": "Whether the caption track was auto-generated by the publisher",
+                        "type": "boolean"
+                    },
+                    "url": {
+                        "description": "The URL of the caption track file",
+                        "type": "string",
+                        "format": "uri"
+                    },
+                    "extension": {
+                        "description":  "The extension of the caption track file, ie. 'srt', 'vtt', etc.",
+                        "type": "string"
+                    },
+                    "protocol": {
+                        "description": "The protocol used to deliver the caption track file, ie. 'https', 'ftp', etc.",
+                        "type": "string"
+                    }
+                },
+                "required": ["caption_id", "language_code", "url"]
+            },
+            "burst_point_attestation": {
+                "$id": "/schemas/burst_point_attestation",
+                "$schema": "https://json-schema.org/draft/2020-12/schema#",
+                "description": "An attestation for the possession of a number of burst points at a point in time",
+                "type": "object",
+                "properties": {
+                    "created_timestamp": {
+                        "description": "time the attestation was created",
+                        "format": "date-time",
+                        "type": "string"
+                    },
+                    "attest_id": {
+                        "description": "The UUID of the attestation",
+                        "type": "string",
+                        "format": "uuid"
+                    },
+                    "member_id": {
+                        "description": "The UUID of the member for which the attestation is claimed",
+                        "type": "string",
+                        "format": "uuid"
+                    },
+                    "member_type": {
+                        "description": "The type of the member: member or BT.Lite",
+                        "type": "string"
+                    },
+                    "burst_points": {
+                        "description": "The number of burst points claimed",
+                        "type": "number"
+                    },
+                    "claims": {
+                        "description": "list of claims for the attestation",
+                        "type": "array",
+                        "items": {
+                            "$ref": "/schemas/claim"
+                        }
+
+                    }
+                }
+            },
+            "monetization": {
+                "$id": "/schemas/monetization",
+                "$schema": "https://json-schema.org/draft/2020-12/schema#",
+                "description": "A monetization requirement for consuming an asset. If multiple requirements are listed, all of the requirements must be met",
+                "type": "object",
+                "properties": {
+                    "created_timestamp": {
+                        "description": "time the monetization was created",
+                        "format": "date-time",
+                        "type": "string"
+                    },
+                    "monetization_id": {
+                        "description": "The UUID of the monetization",
+                        "type": "string",
+                        "format": "uuid"
+                    },
+                    "monetization_type": {
+                        "description": "The type of the monetization, ie. burst-points, pay-per-view, subscription, etc.",
+                        "type": "string"
+                    },
+                    "require_burst_points": {
+                        "description": "Does consumption of the asset require burst points to be transferred",
+                        "type": "boolean"
+                    },
+                    "network_relations": {
+                        "description": "The asset owner must have one of the listed relations with the requesting member to provide a token to access the asset",
+                        "type": "array",
+                        "items": {
+                            "type": "string"
+                        }
+                    },
+                    "payment_options": {
+                        "description": "The payment options available to the member to access the asset",
+                        "type": "array",
+                        "items": {
+                            "$ref": "/schemas/payment_option"
+                        }
+                    }
+                }
+            },
+            "payment_option": {
+                "$id": "/schemas/payment_option",
+                "$schema": "https://json-schema.org/draft/2020-12/schema#",
+                "description": "An option to make a purchase",
+                "type": "object",
+                "properties": {
+                    "payment_option_id": {
+                        "description": "The UUID of the payment option",
+                        "type": "string",
+                        "format": "uuid"
+                    },
+                    "amount_in_smallest_currency_unit": {
+                        "description": "The amount for the payment option",
+                        "type": "number"
+                    },
+                    "currency": {
+                        "description": "The currency of the payment option",
+                        "type": "string"
+                    },
+                    "accepted_payment_provider_ids": {
+                        "description": "The UUIDs of the payment providers that are accepted for this payment option",
+                        "type": "array",
+                        "items": {
+                            "type": "string",
+                            "format": "uuid"
+                        }
+                    }
+                }
+            },
+            "financial_transaction_receipt": {
+                "$id": "/schemas/payment_receipt",
+                "$schema": "https://json-schema.org/draft/2020-12/schema#",
+                "description": "A receipt for a financial transaction",
+                "type": "object",
+                "properties": {
+                    "created_timestamp": {
+                        "description": "time the payment was created",
+                        "format": "date-time",
+                        "type": "string"
+                    },
+                    "transaction_id": {
+                        "description": "The UUID of the transaction",
+                        "type": "string",
+                        "format": "uuid"
+                    },
+                    "payer_id": {
+                        "description": "The UUID of the payer",
+                        "type": "string",
+                        "format": "uuid"
+                    },
+                    "payer_id_type": {
+                        "description": "The type of the payer, member / bt.lite account, service or app",
+                        "type": "string"
+                    },
+                    "payee_id": {
+                        "description": "The UUID of the payee",
+                        "type": "string",
+                        "format": "uuid"
+                    },
+                    "payee_id_type": {
+                        "description": "The type of the payee, member, service or app",
+                        "type": "string"
+                    },
+                    "amount_in_smallest_currency_unit": {
+                        "description": "The amount of the transaction",
+                        "type": "number"
+                    },
+                    "currency": {
+                        "description": "The currency of the transaction",
+                        "type": "string"
+                    },
+                    "transaction_type": {
+                        "description": "The type of the transaction",
+                        "type": "string"
+                    },
+                    "status": {
+                        "description": "The status of the transaction",
+                        "type": "string"
+                    },
+                    "description": {
+                        "description": "The description of the transaction on the payer's statement",
+                        "type": "string"
+                    },
+                    "is_disputable": {
+                        "description": "Whether the transaction can be disputed with the payment provider",
+                        "type": "boolean"
+                    },
+                    "immediate_confirmation": {
+                        "description": "Whether the transaction has delayed confirmation of success",
+                        "type": "boolean"
+                    },
+                    "payment_provider": {
+                        "description": "The UUIDname of the payment provider",
+                        "type": "string"
+                    },
+                    "payment_provider_id": {
+                        "description": "The UUID of the payment provider",
+                        "type": "string",
+                        "format": "uuid"
+                    },
+                    "payment_provider_type": {
+                        "description": "The type of identy of the paymet provider, normally APP-",
+                        "type": "string"
+                    },
+                    "payment_provider_support_email": {
+                        "description": "The email address of the payment provider for support",
+                        "type": "string",
+                        "format": "email"
+                    },
+                    "payment_provider_url": {
+                        "description": "The URL of the home page of the payment provider",
+                        "type": "string",
+                        "format": "uri"
+                    },
+                    "payment_provider_dispute_url": {
+                        "description": "The URL of the dispute resolution page of the payment provider for this transaction",
+                        "type": "string",
+                        "format": "uri"
+                    },
+                    "payment_transaction_url": {
+                        "description": "The URL to the website of the provider for the transaction",
+                        "type": "string",
+                        "format": "uri"
+                    },
+                    "product_sku": {
+                        "description": "The SKU of the product procured with this transaction",
+                        "type": "string"
+                    },
+                    "product_annotations": {
+                        "description": "The annotation of the product procured with this transaction",
+                        "type": "array",
+                        "items": {
+                            "type": "string"
+                        }
+                    },
+                    "transaction_asset_id": {
+                        "description": "The UUID of the asset procured with this transaction",
+                        "type": "string",
+                        "format": "uuid"
+                    },
+                    "transaction_asset_class": {
+                        "description": "The class of the asset procured with this transaction, ie. public_assets, network_assets",
+                        "type": "string"
+                    },
+                    "claims": {
+                        "description": "list of claims for the asset",
+                        "type": "array",
+                        "items": {
+                            "$ref": "/schemas/claim"
+                        }
+                    }
+                }
+            },
+            "channel": {
+                "$id": "/schemas/channel",
+                "$schema": "https://json-schema.org/draft/2020-12/schema#",
+                "description": "a Tube channel, enabling creators to group videos under different channels",
+                "type": "object",
+                "properties": {
+                    "created_timestamp": {
+                        "description": "time this channel entry was created",
+                        "format": "date-time",
+                        "type": "string"
+                    },
+                    "channel_id": {
+                        "description": "The uuid of the channel",
+                        "type": "string",
+                        "format": "uuid"
+                    },
+                    "channel": {
+                        "description": "name of the channel",
+                        "type": "string",
+                        "x-byoda-properties": ["index"]
+                    },
+                    "title": {
+                        "description": "title of the channel",
+                        "type": "string"
+                    },
+                    "description": {
+                        "description": "information about the channel",
+                        "type": "string"
+                    },
+                    "keywords": {
+                        "description": "keywords that apply to all the videos of the channel",
+                        "type": "array",
+                        "items": {
+                            "type": "string"
+                        }
+                    },
+                    "categories": {
+                        "description": "categories for the channel",
+                        "type": "array",
+                        "items": {
+                            "type": "string"
+                        }
+                    },
+                    "annotations": {
+                        "description": "annotations for the channel",
+                        "type": "array",
+                        "items": {
+                            "type": "string"
+                        }
+                    },
+                    "is_family_safe": {
+                        "description": "Whether the channel is family safe",
+                        "type": "boolean"
+                    },
+                    "country_code": {
+                        "description": "ISO3166-2 country code for the owner of the channel, ie. US",
+                        "type": "string"
+                    },
+                    "available_country_codes": {
+                        "description": "list of ISO3166-2 country codes where the channel is available",
+                        "type": "array",
+                        "items": {
+                            "type": "string"
+                        }
+                    },
+                    "channel_thumbnails": {
+                        "description": "URL for the channel's thumbnail",
+                        "type": "array",
+                        "items": {
+                            "$ref": "#/schemas/video_thumbnail"
+                        }
+                    },
+                    "banners": {
+                        "description": "Banners for the channel",
+                        "type": "array",
+                        "items": {
+                            "$ref": "#/schemas/video_thumbnail"
+                        }
+                    },
+                    "external_urls": {
+                        "description": "links to external sites",
+                        "type": "array",
+                        "items": {
+                            "$ref": "#/schemas/external_link"
+                        }
+                    },
+                    "publisher_channel_id": {
+                        "description": "The ID of the channel on the thirdparty platform",
+                        "type": "string"
+                    },
+                    "publisher_joined_date": {
+                        "description": "The date the channel was created on the thirdparty platform",
+                        "type": "string",
+                        "format": "date-time"
+                    },
+                    "publisher_rss_url": {
+                        "description": "The RSS feed URL of the channel on the thirdparty platform",
+                        "type": "string",
+                        "format": "uri"
+                    },
+                    "publisher_verified": {
+                        "description": "Whether the channel is verified on the thirdparty platform",
+                        "type": "boolean"
+                    },
+                    "publisher_platform_followers": {
+                        "description": "The number of followers the channel has on other platforms",
+                        "type": "integer"
+                    },
+                    "publisher_platform_videos": {
+                        "description": "The number of videos the channel has on other platforms",
+                        "type": "integer"
+                    },
+                    "publisher_platform_views": {
+                        "description": "The number of views the channel has on other platforms",
+                        "type": "integer"
+                    },
+                    "courses": {
+                        "description": "courses exposed by the publisher platform for the channel",
+                        "type": "array",
+                        "items": {
+                            "$ref": "/schemas/channel_course"
+                        }
+                    },
+                    "playlists": {
+                        "description": "playlists exposed by the publisher platform for the channel",
+                        "type": "array",
+                        "items": {
+                            "$ref": "/schemas/channel_playlist"
+                        }
+                    },
+                    "posts": {
+                        "description": "posts exposed by the publisher platform for the channel",
+                        "type": "array",
+                        "items": {
+                            "$ref": "/schemas/channel_post"
+                        }
+                    },
+                    "merch": {
+                        "description": "merchandise exposed by the publisher platform for the channel",
+                        "type": "array",
+                        "items": {
+                            "$ref": "/schemas/channel_product"
+                        }
+                    },
+                    "channel_links": {
+                        "description": "channel links exposed by the publisher platform",
+                        "type": "array",
+                        "items": {
+                            "$ref": "/schemas/channel_link"
+                        }
+                    },
+                    "video_ids": {
+                        "description": "video IDs exposed by the publisher platform for the channel",
+                        "type": "array",
+                        "items": {
+                            "type": "string"
+                        }
+                    },
+                    "claims": {
+                        "description": "list of claims for the asset",
+                        "type": "array",
+                        "items": {
+                            "$ref": "/schemas/claim"
+                        }
+                    }
+                }
+            },
+            "channel_course": {
+                "$id": "/schemas/channel_course",
+                "$schema": "https://json-schema.org/draft/2020-12/schema#",
+                "description": "A YouTube course (curated playlist)",
+                "type": "object",
+                "properties": {
+                    "playlist_id": {
+                        "type": "string"
+                    },
+                    "title": {
+                        "type": "string"
+                    },
+                    "video_count": {
+                        "type": "integer"
+                    },
+                    "thumbnail_url": {
+                        "type": "string",
+                        "format": "uri"
+                    },
+                    "channel_id": {
+                        "type": "string"
+                    },
+                    "url": {
+                        "type": "string",
+                        "format": "uri"
+                    },
+                    "videos": {
+                        "type": "array",
+                        "items": {
+                            "$ref": "/schemas/channel_course_video"
+                        }
+                    },
+                    "created_timestamp": {
+                        "type": "string",
+                        "format": "date-time"
+                    }
+                }
+            },
+            "channel_course_video": {
+                "$id": "/schemas/channel_course_video",
+                "$schema": "https://json-schema.org/draft/2020-12/schema#",
+                "description": "A single child video inside a YouTube course",
+                "type": "object",
+                "properties": {
+                    "video_id": {
+                        "type": "string"
+                    },
+                    "title": {
+                        "type": "string"
+                    },
+                    "duration_label": {
+                        "type": "string"
+                    }
+                }
+            },
+            "channel_playlist": {
+                "$id": "/schemas/channel_playlist",
+                "$schema": "https://json-schema.org/draft/2020-12/schema#",
+                "description": "A YouTube playlist",
+                "type": "object",
+                "properties": {
+                    "playlist_id": {
+                        "type": "string"
+                    },
+                    "title": {
+                        "type": "string"
+                    },
+                    "video_count": {
+                        "type": "integer"
+                    },
+                    "thumbnail_url": {
+                        "type": "string",
+                        "format": "uri"
+                    },
+                    "channel_id": {
+                        "type": "string"
+                    },
+                    "url": {
+                        "type": "string",
+                        "format": "uri"
+                    },
+                    "created_timestamp": {
+                        "type": "string",
+                        "format": "date-time"
+                    }
+                }
+            },
+            "channel_post": {
+                "$id": "/schemas/channel_post",
+                "$schema": "https://json-schema.org/draft/2020-12/schema#",
+                "description": "A YouTube community post",
+                "type": "object",
+                "properties": {
+                    "post_id": {
+                        "type": "string"
+                    },
+                    "content_text": {
+                        "type": "string"
+                    },
+                    "published_time_text": {
+                        "type": "string"
+                    },
+                    "vote_count": {
+                        "type": "string"
+                    },
+                    "attachment_type": {
+                        "type": "string"
+                    },
+                    "video_id": {
+                        "type": "string"
+                    },
+                    "image_urls": {
+                        "type": "array",
+                        "items": {
+                            "type": "string"
+                        }
+                    },
+                    "poll_choices": {
+                        "type": "array",
+                        "items": {
+                            "type": "string"
+                        }
+                    },
+                    "channel_id": {
+                        "type": "string"
+                    },
+                    "url": {
+                        "type": "string",
+                        "format": "uri"
+                    },
+                    "created_timestamp": {
+                        "type": "string",
+                        "format": "date-time"
+                    }
+                }
+            },
+            "channel_product": {
+                "$id": "/schemas/channel_product",
+                "$schema": "https://json-schema.org/draft/2020-12/schema#",
+                "description": "A YouTube store product",
+                "type": "object",
+                "properties": {
+                    "title": {
+                        "type": "string"
+                    },
+                    "price": {
+                        "type": "string"
+                    },
+                    "merchant_name": {
+                        "type": "string"
+                    },
+                    "thumbnail_url": {
+                        "type": "string",
+                        "format": "uri"
+                    },
+                    "product_url": {
+                        "type": "string",
+                        "format": "uri"
+                    },
+                    "accessibility_title": {
+                        "type": "string"
+                    },
+                    "channel_id": {
+                        "type": "string"
+                    },
+                    "created_timestamp": {
+                        "type": "string",
+                        "format": "date-time"
+                    }
+                }
+            },
+            "channel_link": {
+                "$id": "/schemas/channel_link",
+                "$schema": "https://json-schema.org/draft/2020-12/schema#",
+                "description": "A featured/related channel linked from the channel page",
+                "type": "object",
+                "properties": {
+                    "channel_handle": {
+                        "type": "string"
+                    },
+                    "subscriber_count": {
+                        "type": "integer"
+                    }
+                }
+            },
+            "external_link": {
+                "$id": "/schemas/external_links",
+                "$schema": "https://json-schema.org/draft/2020-12/schema#",
+                "description": "links to external sites",
+                "type": "object",
+                "properties": {
+                    "priority": {
+                        "description": "priority of the link, informs in what order links should be presented",
+                        "type": "integer"
+                    },
+                    "name": {
+                        "description": "name of the link",
+                        "type": "string"
+                    },
+                    "url": {
+                        "description": "URL of the link",
+                        "type": "string",
+                        "format": "uri"
+                    }
+                }
+            }
+        }
+    },
+    "name": "BYO.Tube",
+    "owner": "Steven Hessing",
+    "max_query_depth": 3,
+    "service_id": 16384,
+    "signatures": {},
+    "supportemail": "support@byo.tube",
+    "version": 3,
+    "website": "https://byo.tube/",
+    "cors_origins": [
+        "byo.tube",
+        "www.byo.tube",
+        "byoda.tube",
+        "www.byoda.tube",
+        "api.byoda.tube",
+        "byo.studio",
+        "www.byo.studio",
+        "api.byo.studio",
+        "byo.host",
+        "www.byo.host",
+        "api.byo.host",
+        "proxy.byoda.net",
+        "token.byoda.net"
+    ],
+    "listen_relations": [
+        {
+            "class_name": "public_assets",
+            "relations": ["follow", "subscribe"],
+            "destination_class": "incoming_assets",
+            "feed_class": "feed_assets"
+        }
+    ]
+}

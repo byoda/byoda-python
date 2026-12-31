@@ -19,6 +19,7 @@ from fastapi import Depends
 
 from fastapi.responses import ORJSONResponse
 
+from byoda.datatypes import IdType
 from byoda.models.data_api_models import EdgeResponse as Edge
 from byoda.models.data_api_models import PageInfoResponse
 from byoda.models.data_api_models import QueryResponseModel
@@ -125,7 +126,9 @@ async def get_network_links(request: Request, auth: AuthDep,
     edges: list[Edge[NetworkLinkResponseModel]] = []
     for link in network_links:
         edge = Edge(
-            cursor=str(link.network_link_id), node=link, origin=auth.lite_id
+            cursor=str(link.network_link_id), node=link,
+            origin_id=str(auth.lite_id), origin_id_type=IdType.MEMBER,
+            host_member_id=auth.lite_id,
         )
         if after_satisfied is True:
             edges.append(edge)

@@ -12,6 +12,7 @@ the service
 import os
 import sys
 
+from uuid import UUID
 from datetime import UTC
 from datetime import datetime
 
@@ -38,6 +39,7 @@ from byoda.servers.service_server import ServiceServer
 from byoda.util.logger import Logger as ByodaLogger
 
 from byoda import config
+from byoda.datatypes import IdType
 
 from byoda.datacache.asset_cache import AssetCache
 
@@ -124,8 +126,12 @@ async def main() -> None:
             wait_time = max(wait_time, 1)
             continue
 
+        if edge.origin_id_type != IdType.MEMBER:
+            continue
+
+        member_id = UUID(edge.origin_id)
         log_data['asset_id'] = edge.node.asset_id
-        log_data['origin'] = edge.origin
+        log_data['origin_id'] = edge.origin_id
         wait_time = expires_at - datetime.now(tz=UTC).timestamp()
 
         metrics['svc_refresh_assets_oldest_asset_expires_in'].set(wait_time)
@@ -133,14 +139,19 @@ async def main() -> None:
         try:
             _LOGGER.debug('We need to refresh asset', extra=log_data)
             metrics['svc_refresh_assets_needing'].inc()
-            await asset_cache.refresh_asset(
+            refreshed = await asset_cache.refresh_asset(
                 edge, ASSET_CLASS, service.tls_secret
             )
             metrics['svc_refresh_assets_runs'].inc()
-            if not await asset_cache.add_newest_asset(edge):
+            if refreshed is None:
+                continue
+            if not await asset_cache.add_newest_asset(
+                UUID(refreshed.origin_id), refreshed.node.model_dump(),
+                host_member_id=refreshed.host_member_id,
+            ):
                 _LOGGER.debug('Failed to store asset in cache', extra=log_data)
                 metrics['svc_refresh_assets_failures'].labels(
-                    member_id=edge.origin
+                    member_id=member_id
                 ).inc()
         except Exception as exc:
             # Currently, we do not put the asset back in the list
@@ -150,7 +161,7 @@ async def main() -> None:
                 'Failed to refresh asset', extra=log_data | {'exception': exc}
             )
             metrics['svc_refresh_assets_failures'].labels(
-                member_id=edge.origin
+                member_id=member_id
             ).inc()
 
 

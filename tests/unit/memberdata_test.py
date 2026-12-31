@@ -8,11 +8,15 @@ Test cases for Memberdata class
 
 import sys
 import unittest
+from unittest.mock import AsyncMock, call
+from uuid import uuid4
 
 from logging import Logger
 from logging import getLogger
 
+from byoda.datacache.counter_cache import CounterCache
 from byoda.datamodel.memberdata import MemberData
+from byoda.datamodel.table import RowChange
 
 from byoda.util.logger import Logger as ByodaLogger
 
@@ -90,6 +94,43 @@ class TestAccountManager(unittest.TestCase):
                 ]
             )
         )
+
+
+    def test_counter_keys_sorted(self):
+        fields = {
+            'target_id': Field('target_id', True),
+            'relation': Field('relation', True),
+        }
+        votes = DataClass('test_votes', {}, DataClass('vote', fields, None))
+        data = {'target_id': uuid4(), 'relation': 'like'}
+
+        keys = MemberData._get_counter_key_permutations(votes, data)
+        self.assertEqual(keys, {
+            'test_votes', 'test_votes_relation=like',
+            f"test_votes_target_id={data['target_id']}",
+            CounterCache.get_key_name('test_votes', data),
+        })
+
+
+class TestCounterChanges(unittest.IsolatedAsyncioTestCase):
+    async def test_counter_keys_diff_like_to_dislike(self):
+        fields = {'relation': Field('relation', True)}
+        votes = DataClass('test_votes', {}, DataClass('vote', fields, None))
+        change = RowChange(1, {'relation': 'like'}, {'relation': 'dislike'},
+                           None, None)
+        cache = AsyncMock(spec=CounterCache)
+        cache.update.return_value = 1
+
+        keys = await MemberData._apply_counter_changes(
+            [change], votes, cache, None,
+        )
+        self.assertEqual(keys, {
+            'test_votes_relation=like', 'test_votes_relation=dislike',
+        })
+        self.assertCountEqual(cache.update.await_args_list, [
+            call('test_votes_relation=like', -1),
+            call('test_votes_relation=dislike', 1),
+        ])
 
 
 if __name__ == '__main__':

@@ -18,7 +18,6 @@ from enum import Enum
 from copy import copy
 from uuid import UUID
 from typing import Self
-from hashlib import sha256
 from typing import TypeVar
 
 from datetime import datetime
@@ -29,11 +28,13 @@ from logging import getLogger
 from urllib.parse import urlparse
 from urllib.parse import ParseResult
 
+from byoda.datamodel.origin import Origin
 from byoda.datatypes import RightsEntityType
 from byoda.datatypes import DataOperationType
 from byoda.datatypes import DataType
 from byoda.datatypes import MARKER_ACCESS_CONTROL
 from byoda.datatypes import MARKER_OBSOLETE
+from byoda.datatypes import MARKER_ORIGIN_KEY
 from byoda.storage.pubsub import PubSub
 
 from byoda import config
@@ -86,7 +87,7 @@ class SchemaDataItem:
         'name', 'schema_data', 'description', 'item_id', 'schema_id',
         'service_id', 'schema_url', 'defined_class',
         'fields', 'properties', 'is_index', 'is_counter', 'type',
-        'referenced_class', 'referenced_class_field', 'primary_key',
+        'referenced_class', 'referenced_class_field',
         'is_primary_key', 'required', 'python_type',
         'storage_name', 'storage_type', 'pubsub_class', 'access_rights',
         'child_has_accessrights', 'cache_only', 'expires_after', 'version',
@@ -168,12 +169,15 @@ class SchemaDataItem:
         # with in 'join's of two tables
         self.referenced_class_field: str | None = None
 
-        # Which field of an object to use for 'join's of two tables
-        self.primary_key: str | None = None
-
-        # Is this the field that should be used to match for 'joins'
-        # with other tables?
+        # Does this field belong to the object's primary key?
         self.is_primary_key: bool = DataProperty.PRIMARY_KEY in self.properties
+        if self.is_primary_key and (
+            self.type not in PYTHON_SCALAR_TYPE_MAP
+            or self.type == DataType.NUMBER
+        ):
+            raise ValueError(
+                f'Primary key {self.name} must be a non-float scalar'
+            )
 
         # Used for fields of a SchemaDataObject listed as 'required'. All
         # fields with property primary_key are also required
@@ -191,7 +195,7 @@ class SchemaDataItem:
         # instance. Only used for SchemaDataArray instances
         self.pubsub_class: PubSub | None = None
 
-        self.access_rights: list[DataAccessRight] = {}
+        self.access_rights: dict[RightsEntityType, list[DataAccessRight]] = {}
 
         # When authorizing requests, we don't have to review the access
         # rights of children when they don't have access rights defined.
@@ -199,6 +203,12 @@ class SchemaDataItem:
         self.child_has_accessrights: bool = True
 
         self.parse_access_controls()
+
+    @property
+    def enum_literal(self) -> str:
+        """Return the Python annotation for this field's schema enum."""
+        values = ', '.join(repr(value) for value in self.schema_data['enum'])
+        return f'Literal[{values}]'
 
     def get_types(self, data_name: str, schema_data: dict) -> str:
         '''
@@ -462,12 +472,6 @@ class SchemaDataScalar(SchemaDataItem):
                 self.python_type = 'UUID'
                 self.equal_operator = 'eq'
 
-        if self.is_primary_key and self.type != DataType.UUID:
-            raise ValueError(
-                f'Primary key {self.name} must be of type UUID'
-            )
-
-
         if (self.is_counter and not (
                 self.type in (DataType.UUID, DataType.STRING, DataType.DATETIME,
                               DataType.INTEGER))):
@@ -510,7 +514,7 @@ class SchemaDataScalar(SchemaDataItem):
         return result
 
 class SchemaDataObject(SchemaDataItem):
-    __slots__: list[str] = ['required_fields']
+    __slots__: list[str] = ['required_fields', 'primary_keys', 'primary_key_name']
 
     def __init__(self, class_name: str, schema_data: dict, schema: Schema,
                  classes: dict[str, SchemaDataItem]) -> None:
@@ -524,7 +528,8 @@ class SchemaDataObject(SchemaDataItem):
         # we require that there no further '/'s in the id
 
         self.fields: dict[str, SchemaDataItem] = {}
-        self.required_fields: set[str] = schema_data.get('required', [])
+        self.required_fields: list[str] = list(schema_data.get('required', []))
+        self.primary_keys: list[str] = []
         self.defined_class: bool = False
         self.is_scalar = False
 
@@ -533,9 +538,6 @@ class SchemaDataObject(SchemaDataItem):
 
         if DataProperty.INDEX in self.properties:
             raise ValueError('Index is not supported for objects')
-
-        if DataProperty.PRIMARY_KEY in self.properties:
-            raise ValueError('An object can not be a primary key')
 
         if self.item_id:
             self.defined_class = True
@@ -571,12 +573,18 @@ class SchemaDataObject(SchemaDataItem):
                 self.fields[field] = item
 
                 if item.is_primary_key:
-                    self.primary_key = item.name
+                    self.primary_keys.append(field)
+                    if field not in self.required_fields:
+                        self.required_fields.append(field)
 
                 if field in self.required_fields:
                     item.required = True
 
                 _LOGGER.debug(f'Created object class {class_name}')
+
+        self.primary_key_name: str | None = (
+            '_'.join(sorted(self.primary_keys)) if self.primary_keys else None
+        )
 
     def normalize(self, value: dict) -> dict[str, object]:
         '''
@@ -596,27 +604,11 @@ class SchemaDataObject(SchemaDataItem):
 
         return data
 
-    def get_cursor_hash(self, data: dict, origin_id: UUID | str | None) -> str:
-        '''
-        Helper function to generate cursors for objects based on the
-        stringified values of the required fields of object
+    def get_cursor_hash(self, data: dict, origin: Origin | None) -> str:
+        """Hash the complete object and its origin."""
+        from byoda.datamodel.table import Table
 
-        :param data: the data to generate the cursor for
-        :param origin_id: the origin ID to include in the cursor
-        :returns: the cursor
-        '''
-
-        hash_gen: bytes = sha256()
-        for field_name in self.required_fields:
-            value: bytes = str(data.get(field_name, '')).encode('utf-8')
-            hash_gen.update(value)
-
-        if origin_id:
-            hash_gen.update(str(origin_id).encode('utf-8'))
-
-        cursor: str = hash_gen.hexdigest()
-
-        return cursor[0:8]
+        return Table.get_cursor_hash(data, origin)
 
     async def authorize_access(self, operation: DataOperationType,
                                auth: RequestAuth, service_id: int, depth: int
@@ -681,7 +673,7 @@ class SchemaDataObject(SchemaDataItem):
         return code
 
 class SchemaDataArray(SchemaDataItem):
-    __slots__: list[str] = ['items']
+    __slots__: list[str] = ['items', 'origin_key', 'key_fields']
 
     def __init__(self, class_name: str, schema_data: dict, schema: Schema,
                  classes: dict[str, SchemaDataItem], with_pubsub: bool =True
@@ -706,6 +698,22 @@ class SchemaDataArray(SchemaDataItem):
 
         if DataProperty.INDEX in self.properties:
             raise ValueError('Index is not supported for arraus')
+
+        self.origin_key: bool = schema_data.get(MARKER_ORIGIN_KEY) is True
+        write_operations = (
+            DataOperationType.APPEND, DataOperationType.UPDATE,
+            DataOperationType.DELETE
+        )
+        if not self.origin_key and any(
+            right.data_operation in write_operations
+            for entity, rights in self.access_rights.items()
+            if entity != RightsEntityType.MEMBER
+            for right in rights
+        ):
+            raise ValueError(
+                f'Array {class_name} requires "{MARKER_ORIGIN_KEY}": true '
+                'to grant write permissions to entities other than member'
+            )
 
         items: dict | None = schema_data.get('items')
         if not items:
@@ -735,17 +743,31 @@ class SchemaDataArray(SchemaDataItem):
                 )
 
             self.referenced_class = classes[referenced_class]
-
-            # The Pub/Sub for communicating changes to data using this class
-            # instance. We only track changes for arrays at the top-level
-            # of the schema
-            if with_pubsub and config.test_case != "TEST_CLIENT":
-                self.pubsub_class = PubSub.setup(
-                    self.name, self, schema, is_sender=True
-                )
         else:
             raise ValueError(
                 f'Array {class_name} must have "type" or "$ref" defined'
+            )
+
+        self.key_fields: list[str] = []
+        if isinstance(self.referenced_class, SchemaDataObject):
+            self.key_fields = self.referenced_class.primary_keys.copy()
+            if self.origin_key:
+                # Table imports DataFilterSet, which imports the schema classes.
+                from byoda.datamodel.table import META_COLUMNS
+
+                raw_fields = self.referenced_class.schema_data['properties']
+                reserved_fields = META_COLUMNS.keys() & raw_fields.keys()
+                if reserved_fields:
+                    raise ValueError(
+                        f'Array {class_name} uses reserved field names: '
+                        + ', '.join(sorted(reserved_fields))
+                    )
+
+        # Pub/Sub tracks changes for arrays at the top level of the schema.
+        if (self.items == DataType.REFERENCE and with_pubsub
+                and config.test_case != "TEST_CLIENT"):
+            self.pubsub_class = PubSub.setup(
+                self.name, self, schema, is_sender=True
             )
 
         _LOGGER.debug(
@@ -776,23 +798,12 @@ class SchemaDataArray(SchemaDataItem):
 
         return result
 
-    def get_cursor_hash(self, data: dict[str, object], origin_member_id: UUID
-                        ) -> str:
-        '''
-        Creates a hash of the required fields in the data that. This cursor
-        is used for pagination of data in the array
-
-        :param data: the data to create the cursor for
-        :param origin_member_id: the member ID of the member that stores the
-        data
-        :returns: the cursor hash
-        :raises: ValueError
-        '''
-
+    def get_cursor_hash(self, data: dict, origin: Origin | None) -> str:
+        """Hash the complete array item and its origin."""
         if not self.referenced_class:
             raise ValueError('This class does not reference objects')
 
-        return self.referenced_class.get_cursor_hash(data, origin_member_id)
+        return self.referenced_class.get_cursor_hash(data, origin)
 
     async def authorize_access(self, operation: DataOperationType,
                                auth: RequestAuth, service_id: int, depth: int

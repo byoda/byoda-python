@@ -47,7 +47,7 @@ from redis.commands.search.field import NumericField
 from prometheus_client import Counter
 from prometheus_client import Gauge
 
-from byoda.datatypes import IngestStatus
+from byoda.datatypes import IdType, IngestStatus
 from byoda.models.data_api_models import DEFAULT_PAGE_LENGTH
 
 from byoda import config
@@ -433,6 +433,17 @@ class SearchableCache:
 
         return cached_data
 
+    @staticmethod
+    def _with_typed_origin(edge: dict) -> dict:
+        """Read cached edges written before typed origins were introduced."""
+        if 'origin_id' not in edge and (member_id := edge.get('origin')):
+            return edge | {
+                'origin_id': str(UUID(str(member_id))),
+                'origin_id_type': IdType.MEMBER.value,
+                'host_member_id': member_id,
+            }
+        return edge
+
     async def json_set(self, asset_lists: set[AssetList],
                        asset_key_prefix: str, asset_edge: dict,
                        expires_in: int | float = DEFAULT_EXPIRATION) -> int:
@@ -464,9 +475,12 @@ class SearchableCache:
 
         log_data['asset_id'] = asset_id
 
-        member_id: UUID | str | None = asset_edge.get('origin')
-        if not member_id:
-            raise ValueError('node does not contain an origin field')
+        # Update in place: callers read the stored cursor from asset_edge.
+        asset_edge.update(self._with_typed_origin(asset_edge))
+        member_id: UUID | str | None = asset_edge.get('origin_id')
+        if (not member_id
+                or asset_edge.get('origin_id_type') != IdType.MEMBER.value):
+            raise ValueError('Asset edge requires a member origin')
 
         if not isinstance(member_id, str):
             member_id = str(member_id)

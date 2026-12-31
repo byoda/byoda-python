@@ -30,6 +30,7 @@ import jinja2
 import orjson
 
 from fastapi import FastAPI
+from httpx import ASGITransport, AsyncClient
 from pydantic import BaseModel
 from pydantic import ValidationError
 
@@ -41,12 +42,14 @@ from byoda.datamodel.memberdata import MemberData
 from byoda.datamodel.network import Network
 from byoda.datamodel.schema import Schema
 from byoda.datamodel.service import Service
-from byoda.datatypes import IdType
+from byoda.datatypes import DataOperationType, DataRequestType, IdType
 from byoda.datatypes import ServerRole
 from byoda.models.data_api_models import QueryModel
-from byoda.models.data_api_models import UpdatesModel
+from byoda.models.data_api_models import UpdatesModel, UpsertResponse
 from byoda.secrets.hybrid_signature import HybridSignature
 from byoda.secrets.member_data_secret import MemberDataSecret
+from byoda.util.api_client.api_client import ApiClient, HttpResponse
+from podserver.dependencies.pod_api_request_auth import PodApiRequestAuth
 
 TEST_DIR: str = '/tmp/byoda-tests/data-proxy-v3'
 NETWORK: str = 'test.net'
@@ -118,6 +121,8 @@ def _load_generated_module(filename: str) -> ModuleType:
     )
     dependency_module: ModuleType = ModuleType(dependency)
     setattr(dependency_module, CLASS_NAME, _FakeObject)
+    setattr(dependency_module, f'{CLASS_NAME}_update_input', _FakeObject)
+    setattr(dependency_module, f'{CLASS_NAME}_upsert_input', _FakeObject)
 
     module_name: str = f'generated_data_proxy_v3_{uuid4().hex}'
     spec = importlib.util.spec_from_file_location(module_name, filename)
@@ -136,6 +141,9 @@ class _StubAuth:
     async def review_data_request(
         self, *args: object, **kwargs: object
     ) -> bool:
+        return True
+
+    async def authorize_data_request(self, *args: object) -> bool:
         return True
 
 
@@ -612,6 +620,184 @@ class TestDataProxyV3(unittest.IsolatedAsyncioTestCase):
                 arguments[index + 1], 'query.origin_pq_signature'
             )
         self.assertTrue(found)
+
+
+class TestDataProxyWrites(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self) -> None:
+        self.remote_id = uuid4()
+        self.app = FastAPI()
+        self.app.dependency_overrides[PodApiRequestAuth] = _StubAuth
+        data_class = _fake_data_class()
+        data_class.type.value = 'array'
+        data_class.referenced_class = SimpleNamespace(name=CLASS_NAME)
+        data_class.key_fields = ['item_id']
+        self.member = SimpleNamespace(
+            member_id=MEMBER_ID, network=SimpleNamespace(name=NETWORK),
+            service_id=SERVICE_ID, tls_secret=object(),
+            schema=SimpleNamespace(data_classes={CLASS_NAME: data_class}),
+            data=SimpleNamespace(add_log_entry=AsyncMock()),
+        )
+        self.enterContext(patch.object(config, 'app', self.app))
+        self.enterContext(patch.object(config, 'server', SimpleNamespace(
+            account=SimpleNamespace(get_membership=AsyncMock(
+                return_value=self.member
+            )),
+        )))
+
+        directory = self.enterContext(tempfile.TemporaryDirectory())
+        filename = _write_rendered_module(
+            directory, _render_template(data_class)
+        )
+        module = _load_generated_module(filename)
+        self.addCleanup(sys.modules.pop, module.__name__, None)
+        self.app.include_router(module.router)
+        self.client = await self.enterAsyncContext(AsyncClient(
+            transport=ASGITransport(app=self.app), base_url='http://testserver',
+        ))
+        self.transport = self.enterContext(
+            patch.object(ApiClient, 'call')
+        )
+        self.local_upsert = self.enterContext(patch.object(
+            MemberData, 'upsert', new_callable=AsyncMock
+        ))
+        self.local_append = self.enterContext(patch.object(
+            MemberData, 'append_data', new_callable=AsyncMock,
+        ))
+
+    async def post_upsert(self, member_id, **envelope):
+        return await self.client.post(
+            f'/api/v1/data/{SERVICE_ID}/{CLASS_NAME}/upsert',
+            json={'data': {'item_id': 'example'},
+                  'remote_member_id': str(member_id), **envelope},
+        )
+
+    async def test_proxied_upsert_409_passed_through(self):
+        body = {'detail': 'duplicate key'}
+        self.transport.return_value = HttpResponse(409, json=body)
+        response = await self.post_upsert(self.remote_id)
+        self.assertEqual(response.status_code, 409)
+        self.assertEqual(response.json(), body)
+        self.local_upsert.assert_not_called()
+
+    async def test_proxied_upsert_returns_created_flag(self):
+        for created in (True, False):
+            with self.subTest(created=created):
+                body = {'count': 1, 'created': created}
+                self.transport.return_value = HttpResponse(200, json=body)
+                response = await self.post_upsert(self.remote_id)
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual(response.json(), body)
+
+    async def test_proxied_upsert_envelope(self):
+        self.transport.return_value = HttpResponse(
+            200, json={'count': 1, 'created': True},
+        )
+        query_id = uuid4()
+        response = await self.post_upsert(
+            self.remote_id, query_id=str(query_id), depth=3,
+        )
+        self.assertEqual(response.status_code, 200)
+        self.transport.assert_awaited_once_with(
+            f'https://{self.remote_id}.mem-{SERVICE_ID}.{NETWORK}:444'
+            f'/api/v1/data/{SERVICE_ID}/{CLASS_NAME}/upsert',
+            method='POST', secret=self.member.tls_secret, raise_for_error=False,
+            data={
+                'data': {'item_id': 'example'}, 'remote_member_id': None,
+                'query_id': query_id, 'depth': 0,
+            },
+        )
+
+    async def test_upsert_to_self_not_proxied(self):
+        self.local_upsert.return_value = UpsertResponse(count=1, created=True)
+        response = await self.post_upsert(MEMBER_ID, depth=2)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json(), {'count': 1, 'created': True})
+        self.local_upsert.assert_awaited_once()
+        self.transport.assert_not_called()
+
+    async def post_append(self, member_id, **envelope):
+        return await self.client.post(
+            f'/api/v1/data/{SERVICE_ID}/{CLASS_NAME}/append',
+            json={'data': {'item_id': 'example'}, 'depth': 1,
+                  'remote_member_id': str(member_id), **envelope},
+        )
+
+    async def test_proxied_append_409_passed_through(self):
+        body = {'detail': 'duplicate key'}
+        self.transport.return_value = HttpResponse(409, json=body)
+        response = await self.post_append(self.remote_id)
+        self.assertEqual(response.status_code, 409)
+        self.assertEqual(response.json(), body)
+        self.local_append.assert_not_called()
+
+    async def test_proxied_append_403_passed_through(self):
+        body = {'detail': 'append permission denied'}
+        self.transport.return_value = HttpResponse(403, json=body)
+        response = await self.post_append(self.remote_id)
+        self.assertEqual(response.status_code, 403)
+        self.assertEqual(response.json(), body)
+        self.local_append.assert_not_called()
+
+    async def test_proxied_append_success_returns_count(self):
+        self.transport.return_value = HttpResponse(200, json=1)
+        query_id = uuid4()
+        response = await self.post_append(
+            self.remote_id, query_id=str(query_id), origin_class_name='source',
+        )
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json(), 1)
+        self.transport.assert_awaited_once_with(
+            f'https://{self.remote_id}.mem-{SERVICE_ID}.{NETWORK}:444'
+            f'/api/v1/data/{SERVICE_ID}/{CLASS_NAME}/append',
+            method='POST', secret=self.member.tls_secret, raise_for_error=False,
+            data={
+                'data': {'item_id': 'example'},
+                'remote_member_id': self.remote_id,
+                'query_id': query_id, 'depth': 0, 'origin_class_name': 'source',
+            },
+        )
+        log_entry = self.member.data.add_log_entry
+        log_entry.assert_awaited_once()
+        self.assertEqual(log_entry.await_args.args[2:], (
+            DataRequestType.APPEND, 'REST Data', CLASS_NAME,
+        ))
+        self.assertEqual(log_entry.await_args.kwargs, {
+            'query_id': query_id, 'depth': 1, 'remote_member_id': self.remote_id,
+        })
+
+    async def test_proxied_append_invalid_depth_returns_400(self):
+        with patch.object(
+            _StubAuth, 'review_data_request', return_value=True,
+        ) as review:
+            for depth in (0, 2):
+                with self.subTest(depth=depth):
+                    response = await self.post_append(
+                        self.remote_id, depth=depth,
+                    )
+                    self.assertEqual(response.status_code, 400)
+                    review.assert_awaited_with(
+                        SERVICE_ID, CLASS_NAME, DataOperationType.APPEND, 1,
+                    )
+        self.transport.assert_not_called()
+        self.local_append.assert_not_called()
+
+    async def test_append_to_self_not_proxied(self):
+        self.local_append.return_value = 1
+        response = await self.post_append(MEMBER_ID, depth=0)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json(), 1)
+        self.local_append.assert_awaited_once()
+        self.member.data.add_log_entry.assert_awaited_once()
+        self.transport.assert_not_called()
+
+    async def test_local_append_passes_origin_class_name(self):
+        self.local_append.return_value = 1
+        response = await self.post_append(
+            MEMBER_ID, depth=0, origin_class_name='source'
+        )
+        self.assertEqual(response.status_code, 200)
+        args = self.local_append.await_args.args
+        self.assertEqual(args[6], 'source')
 
 
 if __name__ == '__main__':

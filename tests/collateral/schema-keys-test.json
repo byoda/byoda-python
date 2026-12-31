@@ -1,0 +1,53 @@
+{
+    "service_id": 4294900001,
+    "version": 1,
+    "name": "Schema Keys Test",
+    "owner": "Test",
+    "website": "https://example.test/",
+    "supportemail": "support@example.test",
+    "description": "Synthetic contract for testing compound keys and origin markers.",
+    "cors_origins": ["example.test"],
+    "signatures": {},
+    "jsonschema": {
+        "$id": "https://example.test/schemas/schema-keys-test",
+        "type": "object",
+        "$defs": {
+            "vote": {
+                "$id": "/schemas/vote",
+                "type": "object",
+                "properties": {
+                    "voter": {"type": "string"},
+                    "target_id": {"type": "string"},
+                    "relation": {"type": "string"},
+                    "score": {"type": "number"}
+                },
+                "required": ["voter"]
+            },
+            "inbox": {
+                "type": "array",
+                "items": {"$ref": "/schemas/vote"},
+                "x-byoda-origin-key": true,
+                "x-byoda-accesscontrol": {
+                    "network": {"permissions": ["append"]}
+                }
+            }
+        },
+        "properties": {
+            "votes": {
+                "type": "array",
+                "items": {"$ref": "/schemas/vote"},
+                "x-byoda-accesscontrol": {
+                    "member": {"permissions": ["read", "append", "update", "delete"]}
+                }
+            },
+            "votes_received": {
+                "type": "array",
+                "items": {"$ref": "/schemas/vote"},
+                "x-byoda-origin-key": true,
+                "x-byoda-accesscontrol": {
+                    "any_member": {"permissions": ["read", "append"]}
+                }
+            }
+        }
+    }
+}

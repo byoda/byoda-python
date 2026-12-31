@@ -26,6 +26,7 @@ from datetime import timezone
 from anyio import sleep
 
 from fastapi import FastAPI
+from httpx import ASGITransport, AsyncClient
 
 from byoda.datamodel.account import Account
 from byoda.datamodel.member import Member
@@ -196,16 +197,8 @@ class TestRestDataApis(unittest.IsolatedAsyncioTestCase):
         )
 
         # update one item of the array
-        asset_id: UUID = get_test_uuid()
-        update_data: dict[str, dict[str, AnyScalarType]] = {
-            'data': {
-                'asset_id': asset_id,
-                'asset_type': 'audio',
-                'created_timestamp': str(
-                    datetime.now(tz=timezone.utc).isoformat()
-                ),
-            }
-        }
+        asset_id = ALL_DATA[0]['data']['asset_id']
+        update_data = {'data': {'asset_type': 'audio'}}
         updated_count: dict[str, object] | int | None = await call_data_api(
             service_id, class_name, test=self,
             action=DataRequestType.UPDATE,
@@ -258,7 +251,7 @@ class TestRestDataApis(unittest.IsolatedAsyncioTestCase):
                 auth_header=member_auth_header, expect_success=False, app=APP
             )
 
-        with self.assertRaises(KeyError):
+        with self.assertRaises(ByodaRuntimeError):
             await call_data_api(
                 service_id, class_name, test=self,
                 action=DataRequestType.UPDATE, data=update_data,
@@ -282,6 +275,22 @@ class TestRestDataApis(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(updated_count, 4)
 
+    async def test_update_rejects_key_change(self) -> None:
+        service_id = BYOTUBE_SERVICE_ID
+        headers = await get_member_auth_header(
+            service_id=service_id, test=self, app=APP
+        )
+        async with AsyncClient(
+            transport=ASGITransport(app=APP), base_url='http://testserver'
+        ) as client:
+            response = await client.post(
+                f'/api/v1/data/{service_id}/public_assets/update', headers=headers,
+                json={
+                    'filter': {'asset_id': {'eq': str(get_test_uuid())}},
+                    'data': {'asset_id': str(get_test_uuid())},
+                },
+            )
+        self.assertEqual(response.status_code, 422)
 
     async def test_pod_rest_data_api_delete_jwt(self) -> None:
         service_id: int = BYOTUBE_SERVICE_ID
@@ -536,6 +545,18 @@ class TestRestDataApis(unittest.IsolatedAsyncioTestCase):
                 action=DataRequestType.QUERY, first=batch_size,
                 auth_header=member_auth_header, app=APP
             )
+        end_rowid: int = first_batch['page_info']['end_rowid']
+        self.assertEqual(end_rowid, first_batch['edges'][-1]['rowid'])
+        rowid_batch = await call_data_api(
+            service_id, class_name, test=self,
+            action=DataRequestType.QUERY, first=batch_size,
+            data={'after_rowid': end_rowid},
+            auth_header=member_auth_header, app=APP,
+        )
+        self.assertEqual(
+            rowid_batch['edges'], all_data['edges'][batch_size:2 * batch_size]
+        )
+
         after: str = first_batch['page_info']['end_cursor']
         self.assertEqual(after, all_data['edges'][19]['cursor'])
 
@@ -573,7 +594,13 @@ class TestRestDataApis(unittest.IsolatedAsyncioTestCase):
         )
 
         self.assertEqual(len(fields_batch['edges']), batch_size)
-        for edge in fields_batch['edges'] or []:
+        for edge, full in zip(fields_batch['edges'], rowid_batch['edges']):
+            for field in ('rowid', 'cursor', 'origin_id', 'origin_id_type',
+                          'host_member_id'):
+                self.assertEqual(edge[field], full[field])
+            self.assertEqual(edge['origin_id'], edge['host_member_id'])
+            self.assertEqual(edge['origin_id_type'], IdType.MEMBER.value)
+
             node: str = edge['node']
 
             # requested field

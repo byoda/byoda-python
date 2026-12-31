@@ -27,9 +27,9 @@ from pydantic.functional_validators import BeforeValidator
 from pydantic import BaseModel as PydanticBaseModel
 from pydantic import model_validator
 
-from byoda.datatypes import IdType
+from byoda.datatypes import IdType, PubSubMessageAction
 from byoda.datatypes import Currency
-from byoda.datatypes import DataFilterType, FlatDataFilterType
+from byoda.datatypes import AnyScalarType, DataFilterType, FlatDataFilterType
 from byoda.datamodel.filter_expression import (
     validate_filter_structure,
     validate_single_filter,
@@ -56,7 +56,7 @@ RequiredSingleFilter = Annotated[
     FlatDataFilterType, BeforeValidator(validate_required_single_filter)
 ]
 CounterFilterInput = Annotated[
-    FlatDataFilterType, BeforeValidator(validate_counter_filter)
+    DataFilterType, BeforeValidator(validate_counter_filter)
 ]
 
 DEFAULT_PAGE_LENGTH: int = 20
@@ -100,11 +100,6 @@ def check_fields(v: set[str]) -> FieldValidationInfo:
     assert len(v or []) <= MAX_OBJECT_FIELD_COUNT
     for field in v or []:
         assert len(field) < MAX_FIELD_NAME_LENGTH
-    return v
-
-
-def check_hash(v: str) -> FieldValidationInfo:
-    assert v is None or len(v) == 0 or len(v) == 8
     return v
 
 
@@ -172,8 +167,12 @@ class QueryModel(BaseModel):
             description='number of records to return'
         )
 
-    after: Annotated[str | None, AfterValidator(check_hash)] = Field(
+    after: str | None = Field(
         default=None, description='cursor to return records after'
+    )
+
+    after_rowid: int | None = Field(
+        default=None, description='row ID to return records after on one pod'
     )
 
     depth: Annotated[int, AfterValidator(check_positive)] = Field(
@@ -191,7 +190,7 @@ class QueryModel(BaseModel):
     )
 
     timestamp: datetime | None = Field(
-        default=datetime.now(tz=timezone.utc),
+        default_factory=lambda: datetime.now(tz=timezone.utc),
         description=(
             'timestamp of query, used for expiring queries that are too old'
         )
@@ -267,7 +266,7 @@ class ProxyQueryModel(BaseModel):
             description='number of records to return'
         )
 
-    after: Annotated[str | None, AfterValidator(check_hash)] = Field(
+    after: str | None = Field(
         default=None, description='cursor to return records after'
     )
 
@@ -281,14 +280,18 @@ TypeX = TypeVar('TypeX')
 
 class EdgeResponse(BaseModel, Generic[TypeX]):
     cursor: str
-    origin: UUID
+    origin_id: str
+    origin_id_type: IdType
+    host_member_id: UUID
     node: TypeX
+    rowid: int | None = None
     expires_at: int | None = None
 
 
 class PageInfoResponse(BaseModel):
     has_next_page: bool
     end_cursor: str | None
+    end_rowid: int | None = None
 
 
 class QueryResponseModel(BaseModel):
@@ -311,6 +314,18 @@ class AppendModel(BaseModel, Generic[TypeX]):
     )
 
 
+class UpsertModel(BaseModel, Generic[TypeX]):
+    data: TypeX
+    query_id: UUID | None = None
+    depth: int = 0
+    remote_member_id: UUID | None = None
+
+
+class UpsertResponse(BaseModel):
+    count: int
+    created: bool
+
+
 class ProxyAppendModel(BaseModel, Generic[TypeX]):
     data: TypeX
     data_class: str
@@ -323,23 +338,26 @@ class MutateModel(BaseModel, Generic[TypeX]):
     data: TypeX
 
 
-class UpdateModel(BaseModel, Generic[TypeX]):
-    filter: RequiredSingleFilter = Field(
-        description='filter to select what data to update'
-    )
+class WriteSelectionModel(BaseModel):
+    filter: RequiredSingleFilter | None = None
+    key: dict[str, AnyScalarType] | None = None
     query_id: UUID | None = None
     depth: int = 0
     remote_member_id: UUID | None = None
+
+    @model_validator(mode='after')
+    def require_one_selector(self):
+        if (self.filter is None) == (self.key is None):
+            raise ValueError('Specify exactly one of filter and key')
+        return self
+
+
+class UpdateModel(WriteSelectionModel, Generic[TypeX]):
     data: TypeX
 
 
-class DeleteModel(BaseModel):
-    filter: RequiredSingleFilter = Field(
-        description='filter to select what data to delete'
-    )
-    query_id: UUID | None = None
-    depth: int = 0
-    remote_member_id: UUID | None = None
+class DeleteModel(WriteSelectionModel):
+    pass
 
 
 class CounterModel(BaseModel):
@@ -422,7 +440,7 @@ class UpdatesResponseModel(BaseModel):
         default=None,
         description='The query ID of the original Updates API request'
     )
-    origin_id: UUID = Field(
+    origin_id: str = Field(
         description='The ID of the entity that originated the data'
     )
     origin_id_type: IdType = Field(
@@ -435,10 +453,9 @@ class UpdatesResponseModel(BaseModel):
         default=0,
         description='The number of hops the update response has traveled'
     )
-    filter: SingleFilter | None = Field(
-        default=None,
-        description='The filter from the original Updates API request'
-    )
+    action: PubSubMessageAction = PubSubMessageAction.APPEND
+    key: dict | None = None
+    old_counters: dict | None = None
 
 
 # Fixed-configuration class for servers that don't create dataclasses

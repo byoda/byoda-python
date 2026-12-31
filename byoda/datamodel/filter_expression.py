@@ -5,6 +5,7 @@ from dataclasses import dataclass
 from datetime import date, datetime, time
 from uuid import UUID
 
+from byoda.datatypes import AnyScalarType, DataFilterType
 from byoda.limits import MAX_FIELD_NAME_LENGTH
 
 MAX_FILTER_DEPTH = 16
@@ -101,12 +102,28 @@ def validate_single_filter(raw, *, required=False):
 
 
 def validate_counter_filter(raw):
-    validate_single_filter(raw)
-    if raw:
-        condition = next(iter(raw.values()))
-        if next(iter(condition)) != "eq":
-            raise ValueError("counter filter: only equality is supported")
+    flatten_counter_filter(raw)
     return raw
+
+
+def flatten_counter_filter(
+    raw: DataFilterType | None,
+) -> dict[str, AnyScalarType]:
+    """Collect one equality per field from a counter filter."""
+    validate_filter_structure(raw)
+    values: dict[str, AnyScalarType] = {}
+    pending = [raw] if raw else []
+    while pending:
+        field, condition = next(iter(pending.pop().items()))
+        if field == "$and":
+            pending.extend(reversed(condition))
+            continue
+        if field in LOGICAL_OPERATORS or "eq" not in condition:
+            raise ValueError("counter filter: only AND and equality are supported")
+        if field in values:
+            raise ValueError(f"counter filter: duplicate field {field}")
+        values[field] = condition["eq"]
+    return values
 
 
 def has_logical_groups(raw) -> bool:

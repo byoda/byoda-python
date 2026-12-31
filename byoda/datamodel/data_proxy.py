@@ -39,6 +39,7 @@ from byoda.datamodel.filter_expression import validate_filter_structure
 from byoda.models.data_api_models import QueryModel
 from byoda.models.data_api_models import QueryResponseModel
 from byoda.models.data_api_models import AppendModel
+from byoda.models.data_api_models import UpsertModel
 
 from byoda.secrets.member_secret import MemberSecret
 from byoda.secrets.member_data_secret import MemberDataSecret
@@ -79,7 +80,7 @@ class DataProxy:
 
         self.incoming_depth: int | None = None
         self.updated_depth: int | None = None
-        self.incoming_query: QueryModel | AppendModel | None = None
+        self.incoming_query: QueryModel | None = None
         self.data_request_type: DataRequestType | None | None = None
         self.updated_query: QueryModel | None = None
 
@@ -243,71 +244,46 @@ class DataProxy:
 
         return targets
 
-    async def proxy_append_request(self, class_name: str, append: AppendModel
-                                   ) -> int | None:
-        '''
-        Sends the REST Append Data query to a remote pod.
+    async def proxy_write(self, action: DataRequestType, class_name: str,
+                          write: AppendModel | UpsertModel,
+                          ) -> tuple[int, dict | int]:
+        """Forward a write to one pod using this pod's member credentials."""
+        target = write.remote_member_id
+        if action == DataRequestType.APPEND:
+            depth = write.depth
+            if depth < 1:
+                raise ValueError('Requests with depth < 1 are not proxied')
+            if depth > 1:
+                raise ValueError(
+                    'Append requests with depth > 1 are not supported: '
+                    f'{depth}'
+                )
 
-        :param query: the original request that was received
-        :param relations: the relations that the query should be send to
-        :param remote_member_id: the member ID of the pod to send the query to
-        :returns: list of responses per pod member ID
-        '''
-
-        depth: int = append.depth
-        if depth < 1:
-            raise ValueError('Requests with depth < 1 are not proxied')
-
-        if depth > 1:
+        if not target:
             raise ValueError(
-                f'Append requests with depth > 1 are not supported: {depth}'
+                f'{action.value.capitalize()} requests must have a '
+                'remote member ID'
             )
 
-        self.clear()
-
-        self.class_name = class_name
-
-        self.incoming_query = append
-        self.incoming_depth = append.depth
-
-        self.updated_depth = self.incoming_depth - 1
-        self.updated_query = copy(self.incoming_query)
-        self.updated_query.depth = self.updated_depth
-
-        self.data_request_type: DataRequestType = DataRequestType.APPEND
-
-        target: UUID = self.incoming_query.remote_member_id
-        if not target:
-            raise ValueError('Append requests must have a remote member ID')
+        data_query = write.model_dump()
+        data_query['depth'] = 0
+        if action == DataRequestType.UPSERT:
+            data_query['remote_member_id'] = None
 
         member: Member = self.member
-        network: Network = member.network
-        service_id: int = member.service_id
-
-        fqdn: str = MemberSecret.create_commonname(
-            target, service_id, network.name
+        fqdn = MemberSecret.create_commonname(
+            target, member.service_id, member.network.name
         )
-        url: str = DATA_API_URL.format(
+        url = DATA_API_URL.format(
             protocol='https', fqdn=fqdn, port=POD_TO_POD_PORT,
-            service_id=service_id, class_name=self.class_name,
-            action=self.data_request_type.value
+            service_id=member.service_id, class_name=class_name,
+            action=action.value,
         )
-
-        data_query: dict[str, object] = self.updated_query.model_dump()
-        resp: HttpResponse = await ApiClient.call(
-            url, method='POST', secret=member.tls_secret,
-            data=data_query
+        response: HttpResponse = await ApiClient.call(
+            url, method='POST', secret=member.tls_secret, data=data_query,
+            raise_for_error=False,
         )
-
-        if resp.status_code != 200:
-            _LOGGER.debug(
-                f'Got status code {resp.status_code} from remote pod'
-            )
-            return None
-
-        data: dict[str, any] = resp.json()
-
-        return data
+        return response.status_code, response.json()
 
     async def _exec_data_query(self, target: UUID,
                                send_stream: MemoryObjectSendStream,

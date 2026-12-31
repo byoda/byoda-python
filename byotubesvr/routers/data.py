@@ -15,7 +15,7 @@ from fastapi import Request
 from fastapi import HTTPException
 from fastapi.responses import ORJSONResponse
 
-from byoda.models.data_api_models import Channel
+from byoda.models.data_api_models import Asset, Channel
 from byoda.models.data_api_models import PageInfoResponse
 from byoda.models.data_api_models import EdgeResponse
 from byoda.models.data_api_models import QueryResponseModel
@@ -102,7 +102,7 @@ async def get_data(request: Request,
 @router.get('/asset', status_code=200, response_class=ORJSONResponse)
 async def get_asset(request: Request, cursor: str | None = None,
                     asset_id: UUID | None = None,
-                    member_id: UUID | None = None) -> EdgeResponse:
+                    member_id: UUID | None = None) -> EdgeResponse[Asset]:
     '''
     This API is called by pods
 

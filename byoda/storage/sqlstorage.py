@@ -8,8 +8,10 @@ implementations should derive from this class
 :license    : GPLv3
 '''
 
-from uuid import UUID
+from abc import ABC, abstractmethod
+from typing import AsyncContextManager, Protocol
 from typing import TypeVar
+from uuid import UUID
 from datetime import UTC
 from datetime import datetime
 from logging import Logger
@@ -17,15 +19,18 @@ from logging import getLogger
 
 from byoda.datamodel.sqltable import SqlTable
 from byoda.datamodel.datafilter import DataFilterSet
+from byoda.datamodel.origin import Origin
+from byoda.datamodel.selector import Selector
 from byoda.datamodel.table import Table
-from byoda.datamodel.table import QueryResult
+from byoda.datamodel.table import QueryResult, RowChange
 from byoda.datamodel.dataclass import SchemaDataArray
 from byoda.datamodel.dataclass import SchemaDataObject
 
+from byoda.datatypes import AnyScalarType
 from byoda.datatypes import MemberInfo
 from byoda.datatypes import MemberStatus
 
-from byoda.datatypes import IdType
+from byoda.datatypes import IdType, PagingMode
 
 Member = TypeVar('Member')
 Schema = TypeVar('Schema')
@@ -37,7 +42,20 @@ FileStorage = TypeVar('FileStorage')
 _LOGGER: Logger = getLogger(__name__)
 
 
-class Sql:
+class SqlTransaction(Protocol):
+    async def execute(self, command: str,
+                      data: dict[str, AnyScalarType] | None = None,
+                      fetchall: bool | None = None
+                      ) -> int | dict | list[dict] | None:
+        '''Execute SQL on the transaction's connection.
+
+        Return the affected row count by default, one row dict (or None)
+        for fetchall=False, or a list of row dicts for fetchall=True.
+        '''
+        ...
+
+
+class Sql(ABC):
     def __init__(self) -> None:
         self.account_db_file: str | None = None
         self.member_db_files: dict[str, str] = {}
@@ -45,6 +63,13 @@ class Sql:
 
         self.account_sql_table: SqlTable | None = None
         self.member_sql_tables: dict[UUID, dict[str, SqlTable]] = {}
+
+    @abstractmethod
+    def transaction(
+        self, member_id: UUID,
+    ) -> AsyncContextManager[SqlTransaction]:
+        '''Open a transaction that rolls back if the context raises.'''
+        ...
 
     def database_filepath(self, member_id: UUID = None) -> str:
         if not member_id:
@@ -272,7 +297,9 @@ class Sql:
                     filters: DataFilterSet = None,
                     first: int = None, after: str = None,
                     fields: set[str] | None = None,
-                    meta_filters: DataFilterSet | None = None
+                    meta_filters: DataFilterSet | None = None,
+                    paging: PagingMode = PagingMode.CURSOR,
+                    after_rowid: int | None = None
                     ) -> list[QueryResult] | None:
         '''
         Execute the query on the SqlTable for the member_id and class_name
@@ -281,17 +308,18 @@ class Sql:
         :param class_name: the name of the data_class that we query from
         :param filters: filters to apply to the query
         :param first: number of records to return
-        :param after: pagination cursor
+        :param after: content cursor to return records after
         :param fields: fields to include in the response
         :param meta_filters: filters to apply to the metadata
-        'parent' data class
+        :param paging: pagination boundary type
+        :param after_rowid: optional row ID boundary for ROWID pagination
         '''
 
         sql_table: SqlTable = self.get_table(member_id, class_name)
 
         return await sql_table.query(
             filters, first=first, after=after, fields=fields,
-            meta_filters=meta_filters
+            meta_filters=meta_filters, paging=paging, after_rowid=after_rowid
         )
 
     async def mutate(self, member_id: UUID, class_name: str,
@@ -329,42 +357,47 @@ class Sql:
                      data: dict[str, object], cursor: str,
                      origin_id: UUID, origin_id_type: IdType,
                      origin_class_name: str | None) -> int:
-        '''
-        Execute the append on the SqlTable for the member_id and key
+        """Append a row and return the affected row count."""
+        await self.append_row(
+            member_id, class_name, data, cursor, origin_id, origin_id_type,
+            origin_class_name,
+        )
+        return 1
 
-        :param member_id: member_id for the member DB to execute the command on
-        :param class_name: the name of the data_class that we need to append to
-        :param data: k/v pairs for data to be stored in the table
-        :param cursor: pagination cursor calculated for the data
-        :returns: the number of rows added to the table
-        '''
-
-        if member_id not in self.member_sql_tables:
-            raise ValueError(f'No tables found for member {member_id}')
-
-        if class_name not in self.member_sql_tables[member_id]:
-            raise ValueError(f'No table available for {class_name}')
-
-        sql_table: SqlTable = self.member_sql_tables[member_id][class_name]
-
-        if cursor is None:
-            cursor = Table.get_cursor_hash(
-                data, member_id, sql_table.required_fields
-            )
+    async def append_row(self, member_id: UUID, class_name: str,
+                         data: dict[str, object], cursor: str | None,
+                         origin_id: UUID | int | str | None,
+                         origin_id_type: IdType | None,
+                         origin_class_name: str | None) -> RowChange:
+        """Append a row and return its stored data and metadata."""
+        sql_table = self.get_table(member_id, class_name)
 
         return await sql_table.append(
             data, cursor, origin_id, origin_id_type, origin_class_name
         )
 
-    async def delete(self, member_id: UUID, class_name: str,
-                     data_filter_set: DataFilterSet = None) -> int:
-        '''
-        Execute the delete on the SqlTable for the member_id and class
-        '''
+    async def upsert(self, member_id: UUID, class_name: str, data: dict,
+                     origin: Origin, origin_class_name: str | None,
+                     allow_insert: bool, allow_update: bool,
+                     required_fields: set[str]) -> RowChange:
+        sql_table = self.get_table(member_id, class_name)
+        return await sql_table.upsert(
+            data, origin, origin_class_name, allow_insert, allow_update,
+            required_fields,
+        )
 
-        sql_table: SqlTable = self.member_sql_tables[member_id][class_name]
-        return await sql_table.delete(
-            data_filter_set, sql_table.sql_store.get_named_placeholder
+    async def update(self, member_id: UUID, class_name: str,
+                     data: dict, selector: Selector | DataFilterSet,
+                     origin_scope: Origin | None = None) -> list[RowChange]:
+        return await self.get_table(member_id, class_name).update(
+            data=data, selector=selector, origin_scope=origin_scope
+        )
+
+    async def delete(self, member_id: UUID, class_name: str,
+                     selector: Selector | DataFilterSet,
+                     origin_scope: Origin | None = None) -> list[RowChange]:
+        return await self.get_table(member_id, class_name).delete(
+            selector=selector, origin_scope=origin_scope
         )
 
     async def read(self, member: Member, class_name: str,

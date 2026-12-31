@@ -78,9 +78,6 @@ class TestDirectoryApis(unittest.IsolatedAsyncioTestCase):
 
         network_data['account_id'] = get_account_id(network_data)
 
-        # This test case needs pubsub enabled as otherwise counters
-        # do not get updated
-        # config.test_case = 'TEST_CLIENT'
         config.disable_pubsub = False
 
         local_service_contract: str = os.environ.get('LOCAL_SERVICE_CONTRACT')
@@ -130,9 +127,8 @@ class TestDirectoryApis(unittest.IsolatedAsyncioTestCase):
         asset_ids: list[str] = []
 
         counter_cache: CounterCache = member.counter_cache
-        start_counter = await counter_cache.get(class_name)
-        if not start_counter:
-            start_counter = 0
+        table = config.server.data_store.get_table(member.member_id, class_name)
+        start_counter = await counter_cache.get(class_name, table=table)
 
         for count in range(1, 5):
             asset_id: UUID = uuid4()
@@ -160,7 +156,7 @@ class TestDirectoryApis(unittest.IsolatedAsyncioTestCase):
 
             self.assertEqual(resp, 1)
 
-            cache_value = await counter_cache.get(class_name)
+            cache_value = await counter_cache.get(class_name, table=table)
             self.assertEqual(count, cache_value - start_counter)
 
         data_filter: dict[str, object] = {
@@ -174,7 +170,7 @@ class TestDirectoryApis(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(resp, 1)
 
-        cache_value: int = await counter_cache.get(class_name)
+        cache_value: int = await counter_cache.get(class_name, table=table)
         self.assertEqual(cache_value, count + start_counter - 1)
 
         data_filter = {'asset_id': {'eq': str(asset_ids[1])}}
@@ -186,7 +182,7 @@ class TestDirectoryApis(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(resp, 1)
 
-        cache_value = await counter_cache.get(class_name)
+        cache_value = await counter_cache.get(class_name, table=table)
         self.assertEqual(cache_value, count + start_counter - 2)
 
 

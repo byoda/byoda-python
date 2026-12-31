@@ -335,6 +335,6 @@ class TestSqlTableFilters(unittest.IsolatedAsyncioTestCase):
         table.member_id = UUID(int=1)
         with self.assertRaises(ValueError):
             await table.delete(
-                DataFilterSet(EXPRESSION), table.sql_store.get_named_placeholder
+                selector=DataFilterSet(EXPRESSION)
             )
         self.assertEqual(table.sql_store.executions, [])

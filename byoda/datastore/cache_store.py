@@ -33,13 +33,15 @@ from byoda.datamodel.datafilter import DataFilterSet
 from byoda.datamodel.sqltable import SqlTable
 
 from byoda.datamodel.table import Table
-from byoda.datamodel.table import QueryResult
+from byoda.datamodel.origin import Origin
+from byoda.datamodel.selector import Selector
+from byoda.datamodel.table import QueryResult, RowChange
 
 from byoda.datamodel.table import META_ID_COLUMN
 from byoda.datamodel.table import META_ID_TYPE_COLUMN
 from byoda.datamodel.table import CACHE_ORIGIN_CLASS_COLUMN
 
-from byoda.datatypes import IdType
+from byoda.datatypes import IdType, PagingMode
 from byoda.datatypes import DataRequestType
 from byoda.datatypes import DataFilterType
 
@@ -178,7 +180,9 @@ class CacheStore:
                     data_class: SchemaDataArray | SchemaDataObject,
                     filters: DataFilterSet, first: int = None,
                     after: str = None, fields: set[str] | None = None,
-                    meta_filters: DataFilterSet | None = None
+                    meta_filters: DataFilterSet | None = None,
+                    paging: PagingMode = PagingMode.CURSOR,
+                    after_rowid: int | None = None
                     ) -> list[QueryResult] | None:
         '''
         Queries the cache store backend for data matching the specified
@@ -188,7 +192,9 @@ class CacheStore:
         :param data_class: the data class for which to get data
         :param filters: the filters to be applied to the query
         :param first: the number of records to return
-        :param cursor: pagination cursor calculated for the data
+        :param after: content cursor to return records after
+        :param paging: pagination boundary type
+        :param after_rowid: optional row ID boundary for ROWID pagination
         :returns: list of tuples with for each item the data matching the
         specified criteria and the metadata for that data or None if no data
         was found
@@ -197,7 +203,8 @@ class CacheStore:
 
         data: list[QueryResult] = await self.backend.query(
             member_id, data_class.name, filters, first=first, after=after,
-            fields=fields, meta_filters=meta_filters
+            fields=fields, meta_filters=meta_filters, paging=paging,
+            after_rowid=after_rowid
         )
 
         return data
@@ -250,11 +257,43 @@ class CacheStore:
 
         return result
 
+    @TRACER.start_as_current_span('CacheStore.append_row')
+    async def append_row(self, member_id: UUID, data_class: SchemaDataArray,
+                         data: dict[str, object], cursor: str | None,
+                         origin_id: UUID | int | str | None,
+                         origin_id_type: IdType | None,
+                         origin_class_name: str | None,
+                         ) -> RowChange:
+        return await self.backend.append_row(
+            member_id, data_class.name, data, cursor, origin_id,
+            origin_id_type, origin_class_name,
+        )
+
+    @TRACER.start_as_current_span('CacheStore.upsert')
+    async def upsert(self, member_id: UUID, data_class: SchemaDataArray,
+                     data: dict, origin: Origin, origin_class_name: str | None,
+                     allow_insert: bool, allow_update: bool,
+                     required_fields: set[str]) -> RowChange:
+        return await self.backend.upsert(
+            member_id, data_class.name, data, origin, origin_class_name,
+            allow_insert, allow_update, required_fields,
+        )
+
+    @TRACER.start_as_current_span('CacheStore.update')
+    async def update(self, member_id: UUID, class_name: str,
+                     data: dict, selector: Selector | DataFilterSet,
+                     origin_scope: Origin | None = None) -> list[RowChange]:
+        return await self.backend.update(
+            member_id, class_name, data=data, selector=selector,
+            origin_scope=origin_scope,
+        )
+
     @TRACER.start_as_current_span('CacheStore.delete')
     async def delete(self, member_id: UUID, class_name: str,
-                     data_filter_set: DataFilterSet = None) -> int:
+                     selector: Selector | DataFilterSet,
+                     origin_scope: Origin | None = None) -> list[RowChange]:
         return await self.backend.delete(
-            member_id, class_name, data_filter_set
+            member_id, class_name, selector=selector, origin_scope=origin_scope
         )
 
     async def close(self) -> None:
@@ -324,10 +363,15 @@ class CacheStore:
         member_id: UUID = member.member_id
         tls_secret: Secret = member.tls_secret
 
+        origin_scope = (
+            Origin.from_columns(origin_id_type.value, origin_id)
+            if data_class.origin_key else None
+        )
+
         query_results: list[QueryResult]
         for origin_class_name, query_results in stale_items.items():
             stale_data: dict[str, object]
-            for stale_data, _ in query_results:
+            for stale_data, metadata in query_results:
                 filter_items: DataFilterType = {}
 
                 ref_class: SchemaDataObject = data_class.referenced_class
@@ -350,11 +394,8 @@ class CacheStore:
                     predicates[0] if len(predicates) == 1
                     else {'$and': predicates}
                 )
-                stale_cursor = Table.get_cursor_hash(
-                    stale_data, origin_id, required_fields
-                )
                 local_filter = DataFilterSet(
-                    {'cursor': {'eq': stale_cursor}}, is_meta_filter=True
+                    {'cursor': {'eq': metadata['cursor']}}, is_meta_filter=True
                 )
 
                 try:
@@ -391,7 +432,8 @@ class CacheStore:
                     )
 
                     await MemberData.delete_data(
-                        server, member, data_class, local_filter
+                        server, member, data_class, local_filter,
+                        origin_scope=origin_scope,
                     )
 
                     continue
@@ -402,23 +444,20 @@ class CacheStore:
                         'odd, deleting stale item'
                     )
                     await MemberData.delete_data(
-                        server, member, data_class, local_filter
+                        server, member, data_class, local_filter,
+                        origin_scope=origin_scope,
                     )
                     continue
 
                 edges: list[dict[str, object]] = request_data['edges']
                 renewed_data: dict[str, object] = edges[0]['node']
-                cursor: str = Table.get_cursor_hash(
-                    renewed_data, origin_id, required_fields
-                )
-                result: int = await self.mutate(
-                    member_id, data_class.name, renewed_data, cursor,
-                    origin_id=origin_id, origin_id_type=origin_id_type,
-                    origin_class_name=origin_class_name,
-                    data_filter_set=local_filter
+                changes = await self.update(
+                    member_id, data_class.name, data=renewed_data,
+                    selector=Selector.from_filter(local_filter),
+                    origin_scope=origin_scope,
                 )
 
-                return result
+                return len(changes)
 
     async def _get_refreshable_data(self, member_id: UUID, class_name: str,
                                     timestamp: int | float | datetime

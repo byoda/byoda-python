@@ -1,12 +1,37 @@
+{% macro field_type(field) -%}
+    {% if 'enum' in field.schema_data -%}
+        {{ field.enum_literal | safe }}
+    {%- else -%}
+        {{ field.python_type }}
+    {%- endif %}
+{%- endmacro %}
 
 class {{ data_class.name }}(BaseModel):
 {% for field in data_class.fields.values() %}{# for field in data_class.fields.values() #}
 {%     if field.required %}
-    {{ field.name }}: {{ field.python_type }} = Field(description="{{ field.description }}")
+    {{ field.name }}: {{ field_type(field) }} = Field(description="{{ field.description }}")
 {%     endif %}{# if field.required #}
 {% endfor %}{# for field in data_class.fields.values() #}
 {% for field in data_class.fields.values() %}{# for field in data_class.fields.values() #}
 {%     if not field.required %}
-    {{ field.name }}: {{ field.python_type }} | None = Field(default=None, description="{{ field.description }}")
+    {{ field.name }}: {{ field_type(field) }} | None = Field(default=None, description="{{ field.description }}")
 {%     endif %}{# if not field.required #}
 {% endfor %}{# for field in data_class.fields.values() #}
+
+
+class {{ data_class.name }}_update_input(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+{% for field in data_class.fields.values() if not field.is_primary_key %}
+    {{ field.name }}: {{ field_type(field) }} | None = Field(default=None, description="{{ field.description }}")
+{% endfor %}
+
+
+class {{ data_class.name }}_upsert_input(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+{% for field in data_class.fields.values() %}
+{%     if field.is_primary_key %}
+    {{ field.name }}: {{ field_type(field) }} = Field(description="{{ field.description }}")
+{%     else %}
+    {{ field.name }}: {{ field_type(field) }} | None = Field(default=None, description="{{ field.description }}")
+{%     endif %}
+{% endfor %}

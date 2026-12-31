@@ -8,7 +8,7 @@ Non-specific data types
 
 # flake8: noqa=E221
 
-from enum import Enum
+from enum import Enum, StrEnum
 from uuid import UUID
 from typing import Self
 from typing_extensions import TypeAliasType
@@ -49,6 +49,9 @@ MARKER_OBSOLETE: str = 'x-byoda-obsolete'
 
 # The property used to specify access controls for data classes
 MARKER_ACCESS_CONTROL: str = 'x-byoda-accesscontrol'
+
+# Include the authenticated origin in an array's key
+MARKER_ORIGIN_KEY: str = 'x-byoda-origin-key'
 
 # How many records should a Data query return by default
 DEFAULT_QUERY_SIZE: int = 40
@@ -112,6 +115,11 @@ class ClaimStatus(Enum):
     ACCEPTED    = 'accepted'     # when claim is accepted
     WITHDRAWN   = 'withdrawn'    # when previously accepted claim is withdrawn
     REJECTED    = 'rejected'     # when a submitted claim is rejected
+
+
+class PagingMode(StrEnum):
+    CURSOR = 'cursor'
+    ROWID = 'rowid'
 
 
 class IdType(Enum):
@@ -422,6 +430,7 @@ class DataRequestType(Enum):
     QUERY               = 'query'
     MUTATE              = 'mutate'      # mutate an object
     APPEND              = 'append'
+    UPSERT              = 'upsert'
     UPDATE              = 'update'      # mutate an object in an array
     DELETE              = 'delete'
     COUNTER             = 'counter'

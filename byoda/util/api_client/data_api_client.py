@@ -39,7 +39,8 @@ class DataApiClient:
 
     SUPPORTED_REQUEST_TYPES: list[DataRequestType] = [
         DataRequestType.QUERY, DataRequestType.APPEND, DataRequestType.UPDATE,
-        DataRequestType.MUTATE, DataRequestType.DELETE
+        DataRequestType.MUTATE, DataRequestType.DELETE,
+        DataRequestType.UPSERT,
     ]
 
     '''
@@ -64,7 +65,8 @@ class DataApiClient:
                    depth: int = None, relations: list[str] = None,
                    data_filter: DataFilterType | None = None,
                    timeout: int | float = 1,
-                   internal: bool = False, app: FastAPI = None
+                   internal: bool = False, app: FastAPI = None,
+                   raise_for_error: bool = True,
                    ) -> HttpResponse:
 
         '''
@@ -98,6 +100,7 @@ class DataApiClient:
         :param internal: whether to use the internal API or not, also used
         :param app: FastAPI app to use for the request, used for test cases
         for test cases
+        :param raise_for_error: whether to raise on an HTTP error response
         :returns: HttpResponse
         :raises: ValueError
         '''
@@ -142,7 +145,8 @@ class DataApiClient:
             params=params, data=api_data, headers=headers,
             service_id=service_id, member_id=member_id, network_name=network,
             port=port, timeout=timeout, app=app,
-            is_data_api_query=(action == DataRequestType.QUERY)
+            is_data_api_query=(action == DataRequestType.QUERY),
+            raise_for_error=raise_for_error,
         )
 
         return resp
