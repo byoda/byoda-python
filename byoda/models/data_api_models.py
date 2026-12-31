@@ -35,6 +35,7 @@ from byoda.datamodel.filter_expression import (
     validate_single_filter,
     validate_required_single_filter,
     validate_counter_filter,
+    validate_updates_filter,
 )
 from byoda.datatypes import MonetizationType
 
@@ -43,6 +44,7 @@ from byotubesvr.catalogue.row import SourceTable
 
 from byoda.limits import MAX_FIELD_NAME_LENGTH
 from byoda.limits import MAX_OBJECT_FIELD_COUNT
+from byoda.limits import MAX_PAGE_LENGTH
 from byoda.limits import MAX_RELATIONS_QUERY_COUNT
 from byoda.limits import MAX_RELATIONS_QUERY_LEN
 
@@ -55,6 +57,9 @@ ReadFilter = Annotated[
 SingleFilter = Annotated[
     FlatDataFilterType, BeforeValidator(validate_single_filter)
 ]
+UpdatesFilter = Annotated[
+    FlatDataFilterType, BeforeValidator(validate_updates_filter)
+]
 RequiredSingleFilter = Annotated[
     FlatDataFilterType, BeforeValidator(validate_required_single_filter)
 ]
@@ -63,6 +68,9 @@ CounterFilterInput = Annotated[
 ]
 
 DEFAULT_PAGE_LENGTH: int = 20
+
+# Version of the format of the signature of recursive queries
+SIGNATURE_FORMAT_VERSION: int = 4
 
 
 class BaseModel(PydanticBaseModel):
@@ -86,6 +94,16 @@ class NetworkLink(BaseModel):
 
 def check_positive(v: int) -> FieldValidationInfo:
     assert v >= 0
+    return v
+
+
+def check_page_length(v: int | None) -> int:
+    if v is None:
+        return DEFAULT_PAGE_LENGTH
+
+    if not 0 <= v <= MAX_PAGE_LENGTH:
+        raise ValueError(f'first must be between 0 and {MAX_PAGE_LENGTH}')
+
     return v
 
 
@@ -115,7 +133,7 @@ def check_relations(v: str) -> FieldValidationInfo:
 
 
 def check_signature_format_version(v: int | None) -> int | None:
-    if v is not None and v != 3:
+    if v is not None and v != SIGNATURE_FORMAT_VERSION:
         raise ValueError('Unsupported signature format version')
     return v
 
@@ -136,8 +154,30 @@ def check_origin_signature_fields(
             'origin_signature, origin_pq_signature and '
             'signature_format_version must all be present or all absent'
         )
-    if all(present) and signature_format_version != 3:
+    if (all(present)
+            and signature_format_version != SIGNATURE_FORMAT_VERSION):
         raise ValueError('Unsupported signature format version')
+
+
+def check_signed_request(request: 'QueryModel | RemoteWriteModel') -> None:
+    check_origin_signature_fields(
+        request.origin_signature,
+        request.origin_pq_signature,
+        request.signature_format_version,
+    )
+
+    if request.origin_signature is None:
+        if (request.origin_member_id is not None
+                or request.origin_depth is not None):
+            raise ValueError(
+                'origin_member_id and origin_depth require a signature'
+            )
+    elif (request.origin_member_id is None or request.origin_depth is None
+            or request.query_id is None or request.timestamp is None):
+        raise ValueError(
+            'A signed request must have values for origin_member_id, '
+            'origin_depth, query_id and timestamp'
+        )
 
 
 class QueryModel(BaseModel):
@@ -164,10 +204,10 @@ class QueryModel(BaseModel):
         description='filter to apply to the results of the query'
     )
 
-    first: Annotated[int | None, AfterValidator(check_positive_or_none)] = \
+    first: Annotated[int | None, AfterValidator(check_page_length)] = \
         Field(
             default=DEFAULT_PAGE_LENGTH,
-            description='number of records to return'
+            description=f'number of records to return, up to {MAX_PAGE_LENGTH}'
         )
 
     after: str | None = Field(
@@ -203,6 +243,15 @@ class QueryModel(BaseModel):
         default=None, description='origin member id of a recursive query'
     )
 
+    origin_depth: Annotated[
+        int | None, AfterValidator(check_positive_or_none)
+    ] = Field(
+        default=None, description=(
+            'depth of the recursive query as requested by the originator. '
+            'Unlike depth, it does not change when the query is forwarded'
+        )
+    )
+
     origin_signature: str | None = Field(
         default=None, description=(
             'signature of a recursive query, '
@@ -225,11 +274,7 @@ class QueryModel(BaseModel):
 
     @model_validator(mode='after')
     def check_origin_signatures(self) -> 'QueryModel':
-        check_origin_signature_fields(
-            self.origin_signature,
-            self.origin_pq_signature,
-            self.signature_format_version,
-        )
+        check_signed_request(self)
         return self
 
 
@@ -263,10 +308,10 @@ class ProxyQueryModel(BaseModel):
         description='filter to apply to the results of the query'
     )
 
-    first: Annotated[int | None, AfterValidator(check_positive_or_none)] = \
+    first: Annotated[int | None, AfterValidator(check_page_length)] = \
         Field(
             default=DEFAULT_PAGE_LENGTH,
-            description='number of records to return'
+            description=f'number of records to return, up to {MAX_PAGE_LENGTH}'
         )
 
     after: str | None = Field(
@@ -303,12 +348,50 @@ class QueryResponseModel(BaseModel, Generic[TypeX]):
     page_info: PageInfoResponse
 
 
-class AppendModel(BaseModel, Generic[TypeX]):
+class RemoteWriteModel(BaseModel, Generic[TypeX]):
+    '''
+    Fields for requests to write data that other pods can forward
+    '''
+
     data: TypeX
     query_id: UUID | None = None
-    depth: int = 0
+    depth: Annotated[int, AfterValidator(check_positive)] = Field(
+        default=0, description=(
+            'maximum number of times the request can be forwarded to reach '
+            'the remote member'
+        )
+    )
+    relations: Annotated[list[str] | None, AfterValidator(check_relations)] = \
+        Field(
+            default=None, description=(
+                'relations of the members that may be asked to forward the '
+                'request to the remote member, for requests with depth > 1'
+            )
+        )
     remote_member_id: UUID | None = None
 
+    # The remaining fields are set by the pod of the originator, see QueryModel
+    timestamp: datetime | None = None
+    origin_member_id: UUID | None = None
+    origin_depth: Annotated[
+        int | None, AfterValidator(check_positive_or_none)
+    ] = None
+    origin_signature: str | None = None
+    origin_pq_signature: str | None = None
+    signature_format_version: Annotated[
+        int | None, AfterValidator(check_signature_format_version)
+    ] = None
+
+    @model_validator(mode='after')
+    def check_origin_signatures(self) -> 'RemoteWriteModel':
+        check_signed_request(self)
+        if self.origin_signature and not self.remote_member_id:
+            raise ValueError('A signed write must have a remote_member_id')
+
+        return self
+
+
+class AppendModel(RemoteWriteModel[TypeX], Generic[TypeX]):
     origin_class_name: str | None = Field(
         default=None, description=(
             'the class from which the data originates, can only be specified '
@@ -317,11 +400,8 @@ class AppendModel(BaseModel, Generic[TypeX]):
     )
 
 
-class UpsertModel(BaseModel, Generic[TypeX]):
-    data: TypeX
-    query_id: UUID | None = None
-    depth: int = 0
-    remote_member_id: UUID | None = None
+class UpsertModel(RemoteWriteModel[TypeX], Generic[TypeX]):
+    pass
 
 
 class UpsertResponse(BaseModel):
@@ -380,7 +460,7 @@ class CounterModel(BaseModel):
 
 
 class UpdatesModel(BaseModel):
-    filter: SingleFilter | None = Field(
+    filter: UpdatesFilter | None = Field(
         default=None,
         description='filter to select what data to receive counters for'
     )

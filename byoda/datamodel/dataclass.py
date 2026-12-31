@@ -35,6 +35,7 @@ from byoda.datatypes import DataType
 from byoda.datatypes import MARKER_ACCESS_CONTROL
 from byoda.datatypes import MARKER_OBSOLETE
 from byoda.datatypes import MARKER_ORIGIN_KEY
+from byoda.datatypes import MARKER_PROPERTIES
 from byoda.storage.pubsub import PubSub
 
 from byoda import config
@@ -66,8 +67,6 @@ PYTHON_SCALAR_TYPE_MAP: dict[DataType, str] = {
     DataType.DATETIME: 'datetime',
     DataType.UUID: 'UUID',
 }
-
-MARKER_PROPERTIES: str = 'x-byoda-properties'
 
 SECONDS_PER_UNIT: dict[str, int] = {
     's': 1, 'm': 60, 'h': 3600, 'd': 86400, 'w': 604800

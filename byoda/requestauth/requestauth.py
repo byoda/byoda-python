@@ -165,6 +165,13 @@ class RequestAuth:
 
         self.id: UUID | None = None
 
+        # For recursive requests, these are set after the signature of the
+        # originator has been verified. The relay is the pod that forwarded
+        # the request to us, if that is not the pod of the originator
+        self.origin_member_id: UUID | None = None
+        self.relay_member_id: UUID | None = None
+        self.hops: int = 0
+
         self.tls_status: TlsStatus | None = None
         self.client_dn: str | None = None
         self.issuing_ca_dn: str | None = None

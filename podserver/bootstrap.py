@@ -21,6 +21,8 @@ ACCOUNT_ID
 ACCOUNT_USERNAME
 ACCOUNT_SECRET
 PRIVATE_KEY_SECRET: secret to protect the private key
+PROXY_SHARED_SECRETS: comma-separated list of secrets that the reverse proxy
+may use to authenticate to the pod
 LOGLEVEL: DEBUG, INFO, WARNING, ERROR, CRITICAL
 ROOT_DIR: where files need to be cached (if object storage is used) or stored
 CDN_APP_ID: the UUID of the CDN app
@@ -60,6 +62,7 @@ from byoda.servers.pod_server import PodServer
 from byoda.util.angieconfig import AngieConfig, ANGIE_SITE_CONFIG_DIR
 
 from byoda.util.logger import Logger as ByodaLogger
+from byoda.util.proxy_auth import get_proxy_secrets
 
 from byoda import config
 
@@ -213,6 +216,7 @@ async def main(argv) -> None:
             private_bucket=network.paths.storage_driver.get_bucket(
                 StorageType.PRIVATE
             ),
+            proxy_secret=get_proxy_secrets()[0],
         )
 
         angie_config.create()

@@ -41,6 +41,8 @@ from opentelemetry.exporter.prometheus import PrometheusMetricReader
 
 from prometheus_client import start_http_server
 
+from byoda.util.proxy_auth import ProxyAuthMiddleware
+
 from byoda import config
 
 _LOGGER: Logger = getLogger(__name__)
@@ -48,7 +50,15 @@ _LOGGER: Logger = getLogger(__name__)
 
 def setup_api(title: str, description: str, version: str, routers: list,
               lifespan: callable, trace_server: str = '127.0.0.1',
-              cors: list[str] = []) -> FastAPI:
+              cors: list[str] = [],
+              proxy_secrets: list[str] | None = None) -> FastAPI:
+    '''
+    Sets up the FastAPI app
+
+    :param proxy_secrets: the secrets shared with the reverse proxy. If
+    specified, headers set by the reverse proxy are only trusted for requests
+    with one of these secrets
+    '''
 
     updated_cors_hosts: list[str] = review_cors_hosts(cors)
 
@@ -66,6 +76,12 @@ def setup_api(title: str, description: str, version: str, routers: list,
             )
         )
     ]
+
+    if proxy_secrets is not None:
+        # This must come first so nothing uses the headers before the review
+        middleware.insert(
+            0, Middleware(ProxyAuthMiddleware, secrets=proxy_secrets)
+        )
 
     app = FastAPI(
         title=title, description=description, version=version,

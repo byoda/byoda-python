@@ -37,6 +37,7 @@ from byoda.servers.pod_server import PodServer
 
 from byoda.util.logger import Logger as ByodaLogger
 from byoda.util.fastapi import setup_api
+from byoda.util.proxy_auth import get_proxy_secrets
 
 from podserver.util import get_environment_vars
 
@@ -204,6 +205,8 @@ app: FastAPI = setup_api(
         AccountDataRouter, ContentTokenRouter
     ],
     lifespan=lifespan, trace_server=config.trace_server,
+    # The pod does not start without a secret for the reverse proxy
+    proxy_secrets=get_proxy_secrets()
 )
 
 config.app = app

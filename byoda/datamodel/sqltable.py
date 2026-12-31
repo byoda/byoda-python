@@ -48,6 +48,8 @@ from byoda.datamodel.selector import Selector, SelectorKind
 
 from byoda.exceptions import ByodaRuntimeError, ByodaValueError
 
+from byoda.limits import MAX_REGEX_QUERY_TIME
+
 _LOGGER: Logger = getLogger(__name__)
 
 Sql = TypeVar('Sql')
@@ -821,6 +823,26 @@ class ArraySqlTable(SqlTable):
             return float(stored)
         return stored
 
+    @staticmethod
+    def _get_timeout(*filter_sets: DataFilterSet | None) -> float | None:
+        '''
+        Gets the maximum duration for a SQL command. Only commands with a
+        'regex' filter have one, as the caller of the API provides the regular
+        expression and some of those take a very long time to evaluate
+        '''
+
+        if any(filters and filters.uses('regex') for filters in filter_sets):
+            return MAX_REGEX_QUERY_TIME
+
+        return None
+
+    @staticmethod
+    def _get_selector_timeout(selector: Selector | DataFilterSet
+                              ) -> float | None:
+        if isinstance(selector, Selector):
+            selector = selector.filter
+        return ArraySqlTable._get_timeout(selector)
+
     async def count(self, counter_filter: CounterFilter) -> int:
         '''
         Gets the number of items from the array stored in the table
@@ -925,7 +947,8 @@ class ArraySqlTable(SqlTable):
 
         rows: list[dict[str, any]] = await self.sql_store.execute(
             stmt, member_id=self.member_id, data=placeholders,
-            autocommit=False, fetchall=True
+            autocommit=False, fetchall=True,
+            timeout=self._get_timeout(data_filters, meta_filters)
         )
 
         if len(rows) == 0:
@@ -1215,7 +1238,10 @@ class ArraySqlTable(SqlTable):
 
         changes = []
         async with self.sql_store.transaction(self.member_id) as txn:
-            rows = await txn.execute(select, select_values, fetchall=True)
+            rows = await txn.execute(
+                select, select_values, fetchall=True,
+                timeout=self._get_selector_timeout(selector),
+            )
             for row in rows:
                 old, old_meta = row_to_change_side(self, row)
                 values[META_CURSOR_COLUMN] = Table.get_cursor_hash(
@@ -1235,7 +1261,10 @@ class ArraySqlTable(SqlTable):
         select, values = self._capture_statement(selector, origin_scope)
         placeholder = self.sql_store.get_named_placeholder
         async with self.sql_store.transaction(self.member_id) as txn:
-            captured = await txn.execute(select, values, fetchall=True)
+            captured = await txn.execute(
+                select, values, fetchall=True,
+                timeout=self._get_selector_timeout(selector),
+            )
             if not captured:
                 return []
 

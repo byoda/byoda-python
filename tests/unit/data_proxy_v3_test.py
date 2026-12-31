@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 
 '''
-Test cases for data-proxy signature format version 3
+Test cases for data-proxy signature format version 4
 
 :maintainer : Steven Hessing <steven@byoda.org>
 :copyright  : Copyright 2026
@@ -23,6 +23,7 @@ from types import ModuleType
 from types import SimpleNamespace
 from uuid import UUID
 from uuid import uuid4
+from unittest.mock import ANY
 from unittest.mock import AsyncMock
 from unittest.mock import patch
 
@@ -44,14 +45,17 @@ from byoda.datamodel.schema import Schema
 from byoda.datamodel.service import Service
 from byoda.datatypes import DataOperationType, DataRequestType, IdType
 from byoda.datatypes import ServerRole
+from byoda.exceptions import ByodaRuntimeError
+from byoda.models.data_api_models import AppendModel
 from byoda.models.data_api_models import QueryModel
+from byoda.models.data_api_models import SIGNATURE_FORMAT_VERSION
 from byoda.models.data_api_models import UpdatesModel, UpsertResponse
 from byoda.secrets.hybrid_signature import HybridSignature
 from byoda.secrets.member_data_secret import MemberDataSecret
 from byoda.util.api_client.api_client import ApiClient, HttpResponse
 from podserver.dependencies.pod_api_request_auth import PodApiRequestAuth
 
-TEST_DIR: str = '/tmp/byoda-tests/data-proxy-v3'
+TEST_DIR: str = '/tmp/byoda-tests/data-proxy-signature'
 NETWORK: str = 'test.net'
 SCHEMA_PATH: str = 'tests/collateral/dummy-unsigned-service-schema.json'
 SCHEMA_FILE: str = 'schema.json'
@@ -124,7 +128,7 @@ def _load_generated_module(filename: str) -> ModuleType:
     setattr(dependency_module, f'{CLASS_NAME}_update_input', _FakeObject)
     setattr(dependency_module, f'{CLASS_NAME}_upsert_input', _FakeObject)
 
-    module_name: str = f'generated_data_proxy_v3_{uuid4().hex}'
+    module_name: str = f'generated_data_proxy_{uuid4().hex}'
     spec = importlib.util.spec_from_file_location(module_name, filename)
     module: ModuleType = importlib.util.module_from_spec(spec)
     sys.modules[module_name] = module
@@ -133,21 +137,37 @@ def _load_generated_module(filename: str) -> ModuleType:
     return module
 
 
+class _FakeItem(BaseModel):
+    item_id: UUID | None = None
+    created: datetime | None = None
+    score: float | None = None
+    tags: list[str] | None = None
+    child: '_FakeItem | None' = None
+
+
 class _StubAuth:
     def __init__(self) -> None:
         self.id: UUID = UUID('22222222-2222-2222-2222-222222222222')
         self.id_type: IdType = IdType.MEMBER
+        self.member_id: UUID = MEMBER_ID
+
+    async def review_upsert_request(
+        self, *args: object
+    ) -> tuple[bool, bool]:
+        self.review_args: tuple[object, ...] = args
+        return True, True
 
     async def review_data_request(
         self, *args: object, **kwargs: object
     ) -> bool:
+        self.review_args: tuple[object, ...] = args
         return True
 
     async def authorize_data_request(self, *args: object) -> bool:
         return True
 
 
-class TestDataProxyV3(unittest.IsolatedAsyncioTestCase):
+class TestDataProxySignature(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self) -> None:
         self.original_server: object = getattr(config, 'server', None)
         config.server = SimpleNamespace(
@@ -193,80 +213,65 @@ class TestDataProxyV3(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(secret.validated)
         return network, service, secret
 
-    async def test_v3_plaintext(self) -> None:
-        timestamp: datetime = datetime(
-            2026, 12, 20, 12, 0, 0, tzinfo=timezone.utc
-        )
-        filters_cases: dict[str, object] = {
-            'plain': PLAIN_FILTER,
-            'nested': NESTED_FILTER,
+    def _query(self, **kwargs: object) -> QueryModel:
+        values: dict[str, object] = {
+            'query_id': uuid4(), 'filter': NESTED_FILTER, 'depth': 2,
+            'relations': ['friend'], 'fields': {'score', 'creator'},
         }
-        for name, filters in filters_cases.items():
-            with self.subTest(filter=name):
-                actual: bytes = DataProxy._create_plaintext(
-                    SERVICE_ID,
-                    ['friend'],
-                    filters,
-                    timestamp,
-                    MEMBER_ID,
-                    signature_format_version=3,
-                )
-                expected: bytes = orjson.dumps(
-                    {
-                        'signature_format_version': 3,
-                        'service_id': SERVICE_ID,
-                        'relations': ['friend'],
-                        'timestamp': timestamp,
-                        'origin_member_id': MEMBER_ID,
-                        'filters': filters,
-                    },
-                    option=orjson.OPT_SORT_KEYS,
-                )
-                self.assertEqual(actual, expected)
+        return QueryModel(**(values | kwargs))
 
-    async def test_round_trip(self) -> None:
-        network, service, secret = await self._create_fixture()
-        member = SimpleNamespace(
-            schema=object(),
-            data_secret=secret,
-            member_id=MEMBER_ID,
-            service_id=service.service_id,
-        )
-        proxy = DataProxy(member)
-        timestamp: datetime = datetime(
-            2026, 12, 20, 12, 0, 0, tzinfo=timezone.utc
-        )
-        signature: HybridSignature = proxy.create_signature(
-            service.service_id,
-            ['friend'],
-            PLAIN_FILTER,
-            timestamp,
-            MEMBER_ID,
-            member_data_secret=secret,
-            signature_format_version=3,
-        )
-        self.assertGreater(len(signature.ecdsa), 0)
-        self.assertEqual(len(signature.mldsa), 3309)
+    def _proxy(self, service_id: int, secret: MemberDataSecret) -> DataProxy:
+        return DataProxy(SimpleNamespace(
+            schema=object(), data_secret=secret, member_id=MEMBER_ID,
+            service_id=service_id,
+        ))
 
+    async def test_signature_covers_query(self) -> None:
+        _, service, secret = await self._create_fixture()
+        service_id: int = service.service_id
+        query: QueryModel = self._query()
+        self._proxy(service_id, secret).sign_query(CLASS_NAME, query)
+        self.assertEqual(query.origin_depth, 2)
+
+        # What a pod receives after the query has been forwarded
+        received: QueryModel = QueryModel.model_validate_json(
+            orjson.dumps(query.model_copy(update={'depth': 1}).model_dump(),
+                         default=list)
+        )
         with patch(
             'byoda.datamodel.data_proxy.MemberDataSecret.download',
             new=AsyncMock(return_value=secret),
         ):
-            await proxy.verify_signature(
-                service.service_id,
-                ['friend'],
-                PLAIN_FILTER,
-                timestamp,
-                MEMBER_ID,
-                signature.ecdsa_b64(),
-                signature.mldsa_b64(),
-                3,
-            )
+            await DataProxy.verify_signature(service_id, CLASS_NAME, received)
+
+            with self.assertRaises(InvalidSignature):
+                await DataProxy.verify_signature(
+                    service_id, 'other_class', received
+                )
+            with self.assertRaises(InvalidSignature):
+                await DataProxy.verify_signature(
+                    service_id + 1, CLASS_NAME, received
+                )
+
+            changes: dict[str, object] = {
+                'query_id': uuid4(), 'origin_member_id': uuid4(),
+                'origin_depth': 3, 'remote_member_id': uuid4(),
+                'relations': ['family'], 'filter': PLAIN_FILTER,
+                'fields': {'score'}, 'first': 1000, 'after': '12345678',
+                'timestamp': datetime.now(timezone.utc),
+            }
+            for field, value in changes.items():
+                with self.subTest(field=field):
+                    with self.assertRaises(InvalidSignature):
+                        await DataProxy.verify_signature(
+                            service_id, CLASS_NAME,
+                            received.model_copy(update={field: value})
+                        )
 
     async def test_versions_rejected(self) -> None:
         ecdsa: str = _b64(b'ecdsa-signature')
         mldsa: str = _b64(b'mldsa-signature')
-        for version in (1, 2):
+        for version in (1, 2, 3):
             with self.subTest(version=version):
                 with self.assertRaises(ValidationError):
                     QueryModel(
@@ -292,21 +297,17 @@ class TestDataProxyV3(unittest.IsolatedAsyncioTestCase):
                 origin_pq_signature=mldsa,
             )
 
-        timestamp: datetime = datetime(
-            2026, 12, 20, 12, 0, 0, tzinfo=timezone.utc
-        )
-        for version in (None, 1, 2):
+        for version in (None, 1, 2, 3):
             with self.subTest(verify_version=version):
                 with self.assertRaises(ValueError):
                     await DataProxy.verify_signature(
-                        SERVICE_ID,
-                        None,
-                        None,
-                        timestamp,
-                        MEMBER_ID,
-                        ecdsa,
-                        mldsa,
-                        version,
+                        SERVICE_ID, CLASS_NAME, self._query().model_copy(
+                            update={
+                                'origin_signature': ecdsa,
+                                'origin_pq_signature': mldsa,
+                                'signature_format_version': version,
+                            }
+                        )
                     )
 
     async def test_unsigned_query_valid(self) -> None:
@@ -330,110 +331,60 @@ class TestDataProxyV3(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(ValidationError):
             QueryModel(
                 origin_signature=ecdsa,
-                signature_format_version=3,
+                signature_format_version=4,
             )
         with self.assertRaises(ValidationError):
             UpdatesModel(
                 origin_signature=ecdsa,
-                signature_format_version=3,
+                signature_format_version=4,
             )
         with self.assertRaises(ValidationError):
             QueryModel(
                 origin_pq_signature=_b64(b'mldsa-signature'),
-                signature_format_version=3,
+                signature_format_version=4,
             )
 
-        timestamp: datetime = datetime(
-            2026, 12, 20, 12, 0, 0, tzinfo=timezone.utc
-        )
-        with self.assertRaises(ValueError):
-            await DataProxy.verify_signature(
-                SERVICE_ID,
-                None,
-                None,
-                timestamp,
-                MEMBER_ID,
-                ecdsa,
-                None,
-                3,
-            )
-        with self.assertRaises(ValueError):
-            await DataProxy.verify_signature(
-                SERVICE_ID,
-                None,
-                None,
-                timestamp,
-                MEMBER_ID,
-                None,
-                _b64(b'mldsa-signature'),
-                3,
-            )
+        for ecdsa_value, mldsa_value in ((ecdsa, None), (None, ecdsa)):
+            with self.assertRaises(ValueError):
+                await DataProxy.verify_signature(
+                    SERVICE_ID, CLASS_NAME, self._query().model_copy(update={
+                        'origin_signature': ecdsa_value,
+                        'origin_pq_signature': mldsa_value,
+                        'signature_format_version': 4,
+                    })
+                )
 
-    async def test_memberdata_uses_v3(self) -> None:
+    async def test_origin_requires_signature(self) -> None:
+        for values in ({'origin_member_id': MEMBER_ID}, {'origin_depth': 1}):
+            with self.subTest(values=values):
+                with self.assertRaises(ValidationError):
+                    QueryModel(**values)
+
+    async def test_memberdata_signs_query(self) -> None:
+        signature = HybridSignature(ecdsa=b'ecdsa', mldsa=b'mldsa')
         member = SimpleNamespace(
             schema=object(),
             member_id=MEMBER_ID,
             service_id=SERVICE_ID,
+            data_secret=SimpleNamespace(
+                sign_message=lambda message, purpose: signature
+            ),
         )
-        created: list[dict[str, object]] = []
-        forwarded: list[QueryModel] = []
-
-        def fake_create_signature(
-            proxy_self: DataProxy,
-            service_id: int,
-            relations: list[str] | None,
-            filters: dict[str, str] | None,
-            timestamp: datetime,
-            origin_member_id: UUID | str,
-            member_data_secret: MemberDataSecret | None = None,
-            log_data: dict[str, object] = {},
-            signature_format_version: int | None = None,
-        ) -> HybridSignature:
-            created.append({'version': signature_format_version})
-            return HybridSignature(ecdsa=b'ecdsa', mldsa=b'mldsa')
-
-        async def fake_proxy_query_request(
-            proxy_self: DataProxy,
-            class_name: str,
-            query: QueryModel,
-            sending_member_id: UUID,
-            log_data: dict[str, object],
-        ) -> list[dict[str, object]]:
-            forwarded.append(query)
-            return []
-
-        cases: dict[str, object] = {
-            'plain': PLAIN_FILTER,
-            'nested': NESTED_FILTER,
-        }
-        with patch.object(
-            DataProxy, 'create_signature', new=fake_create_signature
-        ), patch.object(
-            DataProxy, 'proxy_query_request', new=fake_proxy_query_request
-        ):
-            for name, filter_expression in cases.items():
-                with self.subTest(filter=name):
-                    query: QueryModel = QueryModel(
-                        filter=filter_expression,
-                        relations=['friend'],
-                        depth=1,
-                    )
-                    await MemberData._get_data_from_pods_recursively(
-                        member,
-                        CLASS_NAME,
-                        query,
-                        MEMBER_ID,
-                        {},
-                    )
-                    self.assertEqual(created[-1]['version'], 3)
-                    self.assertEqual(query.signature_format_version, 3)
-                    self.assertEqual(
-                        query.origin_signature, _b64(b'ecdsa')
-                    )
-                    self.assertEqual(
-                        query.origin_pq_signature, _b64(b'mldsa')
-                    )
-                    self.assertIs(forwarded[-1], query)
+        for filters in (PLAIN_FILTER, NESTED_FILTER):
+            with self.subTest(filter=filters), patch.object(
+                DataProxy, 'proxy_query_request',
+                new=AsyncMock(return_value=[])
+            ) as forward:
+                query: QueryModel = self._query(filter=filters)
+                await MemberData._get_data_from_pods_recursively(
+                    member, CLASS_NAME, query, MEMBER_ID, {}
+                )
+                self.assertEqual(query.signature_format_version, 4)
+                self.assertEqual(query.origin_member_id, MEMBER_ID)
+                self.assertEqual(query.origin_depth, query.depth)
+                self.assertEqual(query.origin_signature, _b64(b'ecdsa'))
+                self.assertEqual(query.origin_pq_signature, _b64(b'mldsa'))
+                self.assertIs(forward.call_args.args[1], query)
 
     async def test_forwarded_request_verifies(self) -> None:
         network, service, secret = await self._create_fixture()
@@ -448,35 +399,13 @@ class TestDataProxyV3(unittest.IsolatedAsyncioTestCase):
                 module,
                 f'{CLASS_NAME}_query_{SERVICE_ID}_{VERSION}',
             )
-            timestamp: datetime = datetime(
-                2026, 12, 20, 12, 0, 0, tzinfo=timezone.utc
+            query: QueryModel = self._query()
+            self._proxy(service.service_id, secret).sign_query(
+                CLASS_NAME, query
             )
-            member = SimpleNamespace(
-                schema=object(),
-                data_secret=secret,
-                member_id=MEMBER_ID,
-                service_id=service.service_id,
-            )
-            proxy = DataProxy(member)
-            signature: HybridSignature = proxy.create_signature(
-                service.service_id,
-                ['friend'],
-                NESTED_FILTER,
-                timestamp,
-                MEMBER_ID,
-                member_data_secret=secret,
-                signature_format_version=3,
-            )
-            query: QueryModel = QueryModel(
-                query_id=uuid4(),
-                filter=NESTED_FILTER,
-                depth=1,
-                relations=['friend'],
-                timestamp=timestamp,
-                origin_member_id=MEMBER_ID,
-                origin_signature=signature.ecdsa_b64(),
-                origin_pq_signature=signature.mldsa_b64(),
-                signature_format_version=3,
+            query.depth = 1
+            signature: HybridSignature = HybridSignature.from_b64(
+                query.origin_signature, query.origin_pq_signature
             )
             forwarded: dict[str, object] = query.model_dump()
 
@@ -511,14 +440,7 @@ class TestDataProxyV3(unittest.IsolatedAsyncioTestCase):
                     signature_format_version
                 )
                 await DataProxy.verify_signature(
-                    service_id,
-                    relations,
-                    data_filter,
-                    query_timestamp,
-                    origin_member_id,
-                    origin_signature,
-                    origin_pq_signature,
-                    signature_format_version,
+                    service_id, class_name, query_model
                 )
                 return []
 
@@ -541,6 +463,12 @@ class TestDataProxyV3(unittest.IsolatedAsyncioTestCase):
                     QueryModel.model_validate(forwarded),
                 )
                 self.assertEqual(response.total_count, 0)
+                # Access is based on the originator so the authorization
+                # needs the signed query
+                self.assertEqual(
+                    auth.review_args[-1].origin_signature,
+                    signature.ecdsa_b64(),
+                )
                 self.assertEqual(
                     received['origin_signature'],
                     signature.ecdsa_b64(),
@@ -550,7 +478,7 @@ class TestDataProxyV3(unittest.IsolatedAsyncioTestCase):
                     signature.mldsa_b64(),
                 )
                 self.assertEqual(
-                    received['signature_format_version'], 3
+                    received['signature_format_version'], 4
                 )
 
                 altered_cases: dict[str, tuple[bytes, bytes]] = {
@@ -585,6 +513,67 @@ class TestDataProxyV3(unittest.IsolatedAsyncioTestCase):
                         del removed[field_name]
                         with self.assertRaises(ValidationError):
                             QueryModel.model_validate(removed)
+
+    async def test_generated_append_route(self) -> None:
+        '''
+        The signature must still match after the data went through JSON and
+        the model of the data class, and authorization needs the request
+        '''
+
+        _, service, secret = await self._create_fixture()
+        data_class = _fake_data_class()
+        data_class.type.value = 'array'
+        with tempfile.TemporaryDirectory() as directory:
+            filename: str = _write_rendered_module(
+                directory, _render_template(data_class)
+            )
+            with (
+                patch.object(config, 'app', FastAPI(), create=True),
+                patch.object(sys.modules[__name__], '_FakeObject', _FakeItem)
+            ):
+                module: ModuleType = _load_generated_module(filename)
+
+        route = getattr(module, f'{CLASS_NAME}_append_{SERVICE_ID}_{VERSION}')
+        append = AppendModel[_FakeItem](
+            data={
+                'item_id': uuid4(), 'created': '2026-12-31T12:00:00.5+02:00',
+                'score': 1.10, 'tags': ['b', 'a'],
+                'child': {'created': '2026-12-31T12:00:00Z'},
+            }, query_id=uuid4(), depth=2, remote_member_id=uuid4()
+        )
+        config.server.account = SimpleNamespace(
+            get_membership=AsyncMock(return_value=SimpleNamespace(
+                member_id=append.remote_member_id
+            ))
+        )
+        self._proxy(service.service_id, secret).sign_query(CLASS_NAME, append)
+        append.depth = 1
+        received = AppendModel[_FakeItem].model_validate_json(
+            orjson.dumps(append.model_dump())
+        )
+        auth = _StubAuth()
+        request = SimpleNamespace(
+            headers={}, client=SimpleNamespace(host='localhost')
+        )
+        with patch.object(
+            MemberData, 'append', new=AsyncMock(return_value=1)
+        ) as mock_append:
+            self.assertEqual(await route(request, auth, received), 1)
+        self.assertIs(auth.review_args[-1], received)
+        self.assertIs(mock_append.call_args.args[2], received)
+
+        with patch(
+            'byoda.datamodel.data_proxy.MemberDataSecret.download',
+            new=AsyncMock(return_value=secret),
+        ):
+            await DataProxy.verify_signature(
+                service.service_id, CLASS_NAME, received
+            )
+            received.data.score = 2.0
+            with self.assertRaises(InvalidSignature):
+                await DataProxy.verify_signature(
+                    service.service_id, CLASS_NAME, received
+                )
 
     async def test_template_passes_pq_signature(self) -> None:
         data_class = _fake_data_class()
@@ -634,7 +623,14 @@ class TestDataProxyWrites(unittest.IsolatedAsyncioTestCase):
         self.member = SimpleNamespace(
             member_id=MEMBER_ID, network=SimpleNamespace(name=NETWORK),
             service_id=SERVICE_ID, tls_secret=object(),
-            schema=SimpleNamespace(data_classes={CLASS_NAME: data_class}),
+            schema=SimpleNamespace(
+                data_classes={CLASS_NAME: data_class}, max_query_depth=3
+            ),
+            data_secret=SimpleNamespace(
+                sign_message=lambda *_: SimpleNamespace(
+                    ecdsa_b64=lambda: 'ecdsa', mldsa_b64=lambda: 'mldsa'
+                )
+            ),
             data=SimpleNamespace(add_log_entry=AsyncMock()),
         )
         self.enterContext(patch.object(config, 'app', self.app))
@@ -667,9 +663,31 @@ class TestDataProxyWrites(unittest.IsolatedAsyncioTestCase):
     async def post_upsert(self, member_id, **envelope):
         return await self.client.post(
             f'/api/v1/data/{SERVICE_ID}/{CLASS_NAME}/upsert',
-            json={'data': {'item_id': 'example'},
+            json={'data': {'item_id': 'example'}, 'depth': 1,
                   'remote_member_id': str(member_id), **envelope},
         )
+
+    def signed_envelope(self, query_id: UUID, **kwargs: object
+                        ) -> dict[str, object]:
+        return {
+            'data': {'item_id': 'example'}, 'query_id': query_id,
+            'remote_member_id': self.remote_id, 'timestamp': ANY,
+            'origin_member_id': MEMBER_ID, 'origin_signature': 'ecdsa',
+            'origin_pq_signature': 'mldsa',
+            'signature_format_version': SIGNATURE_FORMAT_VERSION,
+        } | kwargs
+
+    async def test_unreachable_member(self):
+        self.transport.side_effect = ByodaRuntimeError('no connection')
+        for post in (self.post_append, self.post_upsert):
+            response = await post(self.remote_id)
+            self.assertEqual(response.status_code, 502)
+
+    async def test_invalid_response(self):
+        self.transport.return_value = HttpResponse(200, json={'count': 'a'})
+        for post in (self.post_append, self.post_upsert):
+            response = await post(self.remote_id)
+            self.assertEqual(response.status_code, 502)
 
     async def test_proxied_upsert_409_passed_through(self):
         body = {'detail': 'duplicate key'}
@@ -695,21 +713,21 @@ class TestDataProxyWrites(unittest.IsolatedAsyncioTestCase):
         query_id = uuid4()
         response = await self.post_upsert(
             self.remote_id, query_id=str(query_id), depth=3,
+            relations=['friend'],
         )
         self.assertEqual(response.status_code, 200)
         self.transport.assert_awaited_once_with(
             f'https://{self.remote_id}.mem-{SERVICE_ID}.{NETWORK}:444'
             f'/api/v1/data/{SERVICE_ID}/{CLASS_NAME}/upsert',
             method='POST', secret=self.member.tls_secret, raise_for_error=False,
-            data={
-                'data': {'item_id': 'example'}, 'remote_member_id': None,
-                'query_id': query_id, 'depth': 0,
-            },
+            data=self.signed_envelope(
+                query_id, depth=2, origin_depth=3, relations=['friend']
+            ),
         )
 
     async def test_upsert_to_self_not_proxied(self):
         self.local_upsert.return_value = UpsertResponse(count=1, created=True)
-        response = await self.post_upsert(MEMBER_ID, depth=2)
+        response = await self.post_upsert(MEMBER_ID, depth=0)
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json(), {'count': 1, 'created': True})
         self.local_upsert.assert_awaited_once()
@@ -750,11 +768,9 @@ class TestDataProxyWrites(unittest.IsolatedAsyncioTestCase):
             f'https://{self.remote_id}.mem-{SERVICE_ID}.{NETWORK}:444'
             f'/api/v1/data/{SERVICE_ID}/{CLASS_NAME}/append',
             method='POST', secret=self.member.tls_secret, raise_for_error=False,
-            data={
-                'data': {'item_id': 'example'},
-                'remote_member_id': self.remote_id,
-                'query_id': query_id, 'depth': 0, 'origin_class_name': 'source',
-            },
+            data=self.signed_envelope(
+                query_id, depth=0, origin_depth=1, relations=None
+            ) | {'origin_class_name': 'source'},
         )
         log_entry = self.member.data.add_log_entry
         log_entry.assert_awaited_once()
@@ -769,14 +785,15 @@ class TestDataProxyWrites(unittest.IsolatedAsyncioTestCase):
         with patch.object(
             _StubAuth, 'review_data_request', return_value=True,
         ) as review:
-            for depth in (0, 2):
+            for depth in (0, 4):
                 with self.subTest(depth=depth):
                     response = await self.post_append(
                         self.remote_id, depth=depth,
                     )
                     self.assertEqual(response.status_code, 400)
                     review.assert_awaited_with(
-                        SERVICE_ID, CLASS_NAME, DataOperationType.APPEND, 1,
+                        SERVICE_ID, CLASS_NAME, DataOperationType.APPEND,
+                        depth, ANY
                     )
         self.transport.assert_not_called()
         self.local_append.assert_not_called()

@@ -36,6 +36,7 @@ from byoda.datatypes import AuthSource
 
 from byoda.datamodel.service import Service
 from byoda.datamodel.schema import Schema
+from byoda.datamodel.contract_validation import validate_contract
 from byoda.servers.directory_server import DirectoryServer
 from byoda.datamodel.network import Network
 
@@ -441,8 +442,19 @@ async def patch_service(request: Request, schema: SchemaModel, service_id: int,
         status = ReviewStatusType.REJECTED
         errors.append('network signature already present')
 
+    # Pods generate code from the names in the contract, and ignoring mistakes
+    # in access controls can expose data, so we must not sign such a contract
+    contract_error: str | None = None
+    try:
+        validate_contract(schema.as_dict())
+    except ValueError as exc:
+        contract_error = str(exc)
+
     service_id = schema.service_id
-    if service_id != auth.service_id:
+    if contract_error:
+        status = ReviewStatusType.REJECTED
+        errors.append(contract_error)
+    elif service_id != auth.service_id:
         status = ReviewStatusType.REJECTED
         errors.append(
             f'Service ID {service_id} in schema does not match service '

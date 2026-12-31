@@ -41,10 +41,12 @@ from psycopg.errors import CheckViolation
 from psycopg.errors import UniqueViolation
 from psycopg.errors import SyntaxError
 from psycopg.errors import InvalidCatalogName
+from psycopg.errors import InvalidRegularExpression
 from psycopg.errors import DuplicateDatabase
 from psycopg.errors import DuplicateObject
 from psycopg.errors import ObjectInUse
 from psycopg.errors import OperationalError
+from psycopg.errors import QueryCanceled
 
 from psycopg.types.json import set_json_dumps
 from psycopg.types.json import set_json_loads
@@ -57,6 +59,8 @@ from byoda.exceptions import ByodaDuplicateKeyError
 from byoda.secrets.data_secret import DataSecret
 
 from byoda.util.paths import Paths
+
+from byoda.exceptions import ByodaValueError
 
 from byoda import config
 
@@ -81,6 +85,9 @@ PROTECTED_FILE_EXTENSION: str = '.prot'
 # encryption context of a backup does not depend on the connection string
 BACKUP_ENCRYPTION_CONTEXT: str = 'postgres-backup:byoda'
 
+# Sets the maximum duration of commands, only for the current transaction
+SET_TIMEOUT_STMT: str = "SELECT set_config('statement_timeout', %s, true)"
+
 
 class _PostgresTransaction:
     def __init__(self, conn: AsyncConnection) -> None:
@@ -88,11 +95,21 @@ class _PostgresTransaction:
 
     async def execute(self, command: str,
                       data: dict[str, AnyScalarType] | None = None,
-                      fetchall: bool | None = None
+                      fetchall: bool | None = None,
+                      timeout: float | None = None
                       ) -> int | dict | list[dict] | None:
         try:
             async with self._conn.cursor(row_factory=dict_row) as cursor:
+                if timeout:
+                    await self._conn.execute(
+                        SET_TIMEOUT_STMT, (str(int(timeout * 1000)),)
+                    )
                 await cursor.execute(command, data)
+                if timeout:
+                    # The timeout is only for this command
+                    await self._conn.execute(
+                        'SET LOCAL statement_timeout TO DEFAULT'
+                    )
                 if fetchall is None:
                     return cursor.rowcount
                 if fetchall is False:
@@ -102,6 +119,10 @@ class _PostgresTransaction:
             raise ByodaDuplicateKeyError(str(exc)) from exc
         except CheckViolation as exc:
             raise ValueError(exc) from exc
+        except QueryCanceled as exc:
+            raise ByodaValueError('The query took too long') from exc
+        except InvalidRegularExpression as exc:
+            raise ByodaValueError('Invalid regular expression') from exc
 
 
 class PostgresStorage(Sql):
@@ -337,8 +358,17 @@ class PostgresStorage(Sql):
     async def execute(self, command: str, member_id: UUID | None = None,
                       data: dict[str, AnyScalarType] = None,
                       autocommit: bool = True,
-                      fetchall: bool | None = None
+                      fetchall: bool | None = None,
+                      timeout: float | None = None
                       ) -> int | dict | list[dict] | None:
+        '''
+        Executes the SQL command
+
+        :param timeout: maximum duration of the command in seconds
+        :raises: ValueError if the command violates a constraint or exceeds
+        the timeout, RuntimeError for other failures
+        '''
+
         _LOGGER.debug(
             f'Executing SQL for member {member_id}: {command} using '
             f'values {data}'
@@ -346,11 +376,19 @@ class PostgresStorage(Sql):
 
         try:
             async with self.pool.connection() as conn:
+                if timeout:
+                    await conn.execute(
+                        SET_TIMEOUT_STMT, (str(int(timeout * 1000)),)
+                    )
                 result: AsyncCursor[dict] = await conn.execute(command, data)
         except UniqueViolation as exc:
             raise ByodaDuplicateKeyError(str(exc)) from exc
         except CheckViolation as exc:
             raise ValueError(exc)
+        except QueryCanceled as exc:
+            raise ByodaValueError('The query took too long') from exc
+        except InvalidRegularExpression as exc:
+            raise ByodaValueError('Invalid regular expression') from exc
         except Exception as exc:
             _LOGGER.debug(f'SQL command failed for DB {self.connection_string}: {exc}')
             raise RuntimeError(f'SQL command failed for DB {self.connection_string}: {exc}')

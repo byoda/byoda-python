@@ -41,8 +41,18 @@ configured complexity limits are rejected.
 
 `get()` and recursive reads support expressions. `update()`, `delete()`,
 update subscriptions, and counter subscriptions require a single comparison;
-counter subscriptions also require `eq`. This keeps mutation and notification
+counter subscriptions also require `eq` and update subscriptions do not support
+`regex`. This keeps mutation and notification
 side effects unambiguous.
 
-Nested recursive requests use signature format version 2. Flat requests keep
-the existing version 1 signature format.
+Patterns for `regex` and `glob` can have up to 256 characters. Postgres
+evaluates `regex` filters and the pod cancels commands with such a filter after
+2 seconds. The pod itself evaluates the filters of update subscriptions, where
+it can't limit the time for a regular expression, so those can use `glob` but not
+`regex`.
+
+A query returns at most 1000 objects (`first`), and 20 if `first` is not
+specified. Use `after` to get the next page.
+
+Recursive requests use signature format version 4, for both nested and flat
+filters. Older versions are rejected.

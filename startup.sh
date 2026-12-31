@@ -21,15 +21,12 @@ cat <<EOF
         "NETWORK": "${NETWORK}",
         "ACCOUNT_ID": "${ACCOUNT_ID}",
         "ACCOUNT_USERNAME": "${ACCOUNT_USERNAME}",
-        "ACCOUNT_SECRET": "${ACCOUNT_SECRET}",
-        "PRIVATE_KEY_SECRET": "${PRIVATE_KEY_SECRET}",
         "BOOTSTRAP": "${BOOTSTRAP}",
         "CUSTOM_DOMAIN": "${CUSTOM_DOMAIN}",
         "SHARED_WEBSERVER": "${SHARED_WEBSERVER}",
         "MANAGE_CUSTOM_DOMAIN_CERT": "${MANAGE_CUSTOM_DOMAIN_CERT}",
         "Let's Encrypt directory": "${LETSENCRYPT_DIRECTORY}",
         "YouTube channel": "${YOUTUBE_CHANNEL}",
-        "YouTube API key": "${YOUTUBE_API_KEY}",
         "YouTube polling interval": "${YOUTUBE_IMPORT_INTERVAL}",
         "FastAPI workers": "${WORKERS}"
     }

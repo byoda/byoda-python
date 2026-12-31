@@ -20,12 +20,12 @@ work
 
 from collections import Counter
 from uuid import UUID
+from uuid import uuid4
 from typing import TypeVar
 from logging import Logger
 from logging import getLogger
 from datetime import datetime
 from datetime import timezone
-from datetime import timedelta
 from itertools import combinations as iter_combinations
 
 import orjson
@@ -48,6 +48,7 @@ from byoda.datamodel.filter_expression import (
     flatten_counter_filter,
     validate_filter_structure,
     validate_single_filter,
+    validate_updates_filter,
 )
 
 from byoda.datamodel.origin import Origin
@@ -58,6 +59,7 @@ from byoda.datamodel.table import QueryResult
 from byoda.datamodel.table import RowChange
 
 from byoda.datamodel.data_proxy import DataProxy
+from byoda.datamodel.data_proxy import WriteResult
 
 
 from byoda.datamodel.pubsub_message import PubSubDataMessage
@@ -71,14 +73,14 @@ from byoda.datatypes import MARKER_NETWORK_LINKS
 from byoda.datatypes import MARKER_DATA_LOGS
 
 from byoda.models.data_api_models import QueryModel
+from byoda.models.data_api_models import AppendModel
+from byoda.models.data_api_models import RemoteWriteModel
+from byoda.models.data_api_models import UpsertModel
 from byoda.models.data_api_models import UpsertResponse
 
 from byoda.datacache.counter_cache import CounterCache
 
 from byoda.requestauth.requestauth import RequestAuth
-
-from byoda.secrets.data_secret import InvalidSignature
-from byoda.secrets.hybrid_signature import HybridSignature
 
 from byoda.storage import FileMode
 
@@ -106,8 +108,6 @@ TRACER: Tracer = get_tracer(__name__)
 
 MAX_FILE_SIZE = 65536
 
-RECURSIVE_QUERY_TTL = 300
-QUERY_EXPIRATION = timedelta(seconds=RECURSIVE_QUERY_TTL)
 
 
 class MemberData(dict):
@@ -478,38 +478,31 @@ class MemberData(dict):
                 raise ByodaValueError(f'Duplicate query id: {query_id}')
 
         if origin_member_id or origin_signature:
-            try:
-                await DataProxy.verify_signature(
-                    service_id, relations, data_filter,
-                    timestamp, origin_member_id,
-                    origin_signature, origin_pq_signature,
-                    signature_format_version
-                )
-            except InvalidSignature:
+            # The signature was verified by PodApiRequestAuth, as access to
+            # the data is based on the originator of the query
+            if (not origin_member_id
+                    or auth.origin_member_id != origin_member_id):
                 raise ByodaValueError(
-                    'Failed verification of signature for recursive query '
-                    f'received from {auth.id} with IP {auth.remote_addr} '
+                    'The originator of the recursive query was not verified'
                 )
-
-            timestamp = timestamp.replace(tzinfo=timezone.utc)
-            if abs(timestamp - datetime.now(timezone.utc)) > QUERY_EXPIRATION:
-                _LOGGER.debug(
-                    f'TTL of {RECURSIVE_QUERY_TTL} seconds expired, '
-                    'not proxying this request', extra=log_data
-                )
-                depth = 0
         elif depth > 0:
             # If no origin_member_id has been provided then the request
             # must come from our own membership
 
             if not query_id:
-                raise ValueError('Recursive query without query_id')
+                raise ByodaValueError('Recursive query without query_id')
 
             if (auth.id_type != IdType.MEMBER or
                     auth.member_id != member.member_id):
                 raise ByodaValueError(
                     'Received a recursive query without signature '
                     'submitted by someone else than our membership'
+                )
+
+            if depth > member.schema.max_query_depth:
+                raise ByodaValueError(
+                    f'Query depth {depth} exceeds the maximum of '
+                    f'{member.schema.max_query_depth}'
                 )
 
         schema: Schema = member.schema
@@ -542,7 +535,7 @@ class MemberData(dict):
             # We intentionally do not update the query.fields before
             # proxying recursive queries as that would invalidate the
             # signature of the query
-            fields |= set(required_fields)
+            fields = fields | set(required_fields)
 
         all_data: list[edge_class_ref] = []
 
@@ -641,16 +634,7 @@ class MemberData(dict):
         if not query.origin_member_id:
             # Our membership submitted the query so let's
             # add needed data and sign the request
-            query.origin_member_id = member.member_id
-            query.signature_format_version = 3
-
-            signature: HybridSignature = proxy.create_signature(
-                member.service_id, query.relations, query.filter,
-                query.timestamp, query.origin_member_id, log_data=log_data,
-                signature_format_version=query.signature_format_version
-            )
-            query.origin_signature = signature.ecdsa_b64()
-            query.origin_pq_signature = signature.mldsa_b64()
+            proxy.sign_query(class_name, query)
 
         all_data: list[dict[str, any]] = await proxy.proxy_query_request(
             class_name, query, sending_member_id, log_data
@@ -688,7 +672,7 @@ class MemberData(dict):
         :returns: None
         '''
 
-        validate_single_filter(updates_filter)
+        validate_updates_filter(updates_filter)
 
         remote_addr: str = websocket.client.host
         log_data: dict[str, any] = {
@@ -944,30 +928,121 @@ class MemberData(dict):
         return records_affected
 
     @staticmethod
-    @TRACER.start_as_current_span('MemberData.append')
-    async def append(service_id, class_name: str,
-                     query_id: UUID, depth: int, remote_member_id: UUID | None,
-                     data: dict[str, object],
-                     remote_addr: str, auth: RequestAuth,
-                     origin_id: UUID | None = None,
-                     origin_id_type: IdType | None = None,
-                     origin_class_name: str | None = None,
-                     log_data: dict[str, any] = {}
-                     ) -> int:
+    def _get_write_origin(write: RemoteWriteModel, auth: RequestAuth) -> Origin:
         '''
-        Appends the provided data
+        Gets the author of the data. For a signed request, that is the member
+        that originated the request and not the pod that forwarded it to us
+        '''
 
+        if not write.origin_signature:
+            return Origin.from_auth(auth)
+
+        # The signature was verified by PodApiRequestAuth
+        if (not write.origin_member_id
+                or auth.origin_member_id != write.origin_member_id):
+            raise ByodaValueError(
+                'The originator of the request was not verified'
+            )
+
+        return Origin(IdType.MEMBER, str(write.origin_member_id))
+
+    @staticmethod
+    async def _claim_write(member: Member, action: DataRequestType,
+                           write: RemoteWriteModel, origin: Origin
+                           ) -> tuple[bool, str | None]:
+        '''
+        A signed request may reach us through multiple pods, and pods could
+        replay it. We only process it once.
+
+        :returns: whether to process the request and the key to release when
+        that fails, so that a copy received through another pod can succeed
+        '''
+
+        if not write.origin_signature:
+            return True, None
+
+        key: str = f'{action.value}-{origin.id}-{write.query_id}'
+        return await member.query_cache.set(key, origin.id), key
+
+    @staticmethod
+    @TRACER.start_as_current_span('MemberData.proxy_write')
+    async def proxy_write(member: Member, action: DataRequestType,
+                          class_name: str, write: RemoteWriteModel,
+                          remote_addr: str, auth: RequestAuth,
+                          log_data: dict[str, any] = {}
+                          ) -> tuple[int, WriteResult]:
+        '''
+        Forwards a request to append or upsert data to another member. We sign
+        the request if it originates from our own membership.
+
+        :returns: HTTP status and body of the response of the remote member
+        :raises: ByodaValueError if the request can't be forwarded
+        '''
+
+        await member.data.add_log_entry(
+            remote_addr, auth, action, 'REST Data', class_name,
+            query_id=write.query_id, depth=write.depth,
+            remote_member_id=write.remote_member_id
+        )
+
+        origin: Origin = MemberData._get_write_origin(write, auth)
+        is_first: bool
+        key: str | None
+        is_first, key = await MemberData._claim_write(
+            member, action, write, origin
+        )
+        if not is_first:
+            _LOGGER.debug('Received duplicate request', extra=log_data)
+            if action == DataRequestType.UPSERT:
+                return 200, {'count': 0, 'created': False}
+            return 200, 0
+
+        proxy: DataProxy = DataProxy(member)
+        if not write.origin_signature:
+            if (auth.id_type != IdType.MEMBER
+                    or auth.member_id != member.member_id):
+                raise ByodaValueError(
+                    'Only our own membership can originate a request to '
+                    'write to another member'
+                )
+
+            max_depth: int = member.schema.max_query_depth
+            if not 1 <= write.depth <= max_depth:
+                raise ByodaValueError(
+                    'Depth for writing to another member must be between 1 '
+                    f'and {max_depth}'
+                )
+
+            if not write.query_id:
+                write.query_id = uuid4()
+
+            proxy.sign_query(class_name, write)
+
+        status: int | None = None
+        try:
+            body: WriteResult
+            status, body = await proxy.proxy_write(
+                action, class_name, write, auth.member_id
+            )
+        finally:
+            if key and status != 200:
+                await member.query_cache.delete(key)
+
+        return status, body
+
+    @staticmethod
+    @TRACER.start_as_current_span('MemberData.append')
+    async def append(service_id: int, class_name: str, append: AppendModel,
+                     remote_addr: str, auth: RequestAuth,
+                     log_data: dict[str, any] = {}) -> int:
+        '''
+        Appends the provided data to our own data
 
         :param service_id: Service ID for which the Data API was called
         :param class_name: the name of the data class to which to append
-        :param query_id: the query id of the incoming request
-        :param depth: level of requested recursion for the request
-        :param remote_member_id: the requested member ID, used for logging
-        :param data: the data of the request
+        :param append: the request
         :param remote_addr: host that originated the Data query
         :param auth: provides information on the authentication for the request
-        :param origin_class_name: the name of the class from which the data
-        was sourced, used for cache-only data classes
         :param log_data: additional data for logging messages
         :returns: the number of objects appended
         :raises: ValueError
@@ -983,18 +1058,41 @@ class MemberData(dict):
 
         await member.data.add_log_entry(
             remote_addr, auth, DataRequestType.APPEND, 'REST Data', class_name,
-            query_id=query_id, depth=depth, remote_member_id=remote_member_id
+            query_id=append.query_id, depth=append.depth,
+            remote_member_id=append.remote_member_id
         )
 
-        if depth != 0:
-            raise ValueError('Must specify depth=0 for appending locally')
+        MemberData._check_local_write(member, append)
 
-        result: int = await MemberData.append_data(
-            server, member, class_name, data, auth.id, auth.id_type,
-            origin_class_name, log_data=log_data
+        origin: Origin = MemberData._get_write_origin(append, auth)
+        is_first: bool
+        key: str | None
+        is_first, key = await MemberData._claim_write(
+            member, DataRequestType.APPEND, append, origin
         )
+        if not is_first:
+            _LOGGER.debug('Received duplicate append', extra=log_data)
+            return 0
 
-        return result
+        try:
+            return await MemberData.append_data(
+                server, member, class_name, append.data.model_dump(),
+                origin.id, origin.id_type, append.origin_class_name,
+                log_data=log_data
+            )
+        except Exception:
+            if key:
+                await member.query_cache.delete(key)
+            raise
+
+    @staticmethod
+    def _check_local_write(member: Member, write: RemoteWriteModel) -> None:
+        if write.remote_member_id not in (None, member.member_id):
+            raise ByodaValueError('The request is for another member')
+
+        # A signed request can have depth left when it reaches its target
+        if write.depth != 0 and not write.origin_signature:
+            raise ByodaValueError('Must specify depth=0 for writing locally')
 
     @staticmethod
     async def append_data(server: PodServer, member: Member, class_name: str,
@@ -1106,19 +1204,37 @@ class MemberData(dict):
     @staticmethod
     @TRACER.start_as_current_span('MemberData.upsert')
     async def upsert(member: Member, data_class: SchemaDataArray,
-                     data: dict[str, object], query_id: UUID | None,
-                     remote_addr: str, auth: RequestAuth,
+                     upsert: UpsertModel, remote_addr: str, auth: RequestAuth,
                      allow_insert: bool, allow_update: bool,
                      log_data: dict[str, object]) -> UpsertResponse:
-        """Upsert one row using the authenticated caller as its origin."""
+        """Upsert one row with the author of the request as its origin."""
         await member.data.add_log_entry(
             remote_addr, auth, DataRequestType.UPSERT, 'REST Data',
-            data_class.name, query_id=query_id,
+            data_class.name, query_id=upsert.query_id, depth=upsert.depth,
+            remote_member_id=upsert.remote_member_id
         )
-        change = await MemberData.upsert_data(
-            config.server, member, data_class, data, Origin.from_auth(auth),
-            allow_insert, allow_update, log_data,
+
+        MemberData._check_local_write(member, upsert)
+
+        origin = MemberData._get_write_origin(upsert, auth)
+        is_first, key = await MemberData._claim_write(
+            member, DataRequestType.UPSERT, upsert, origin
         )
+        if not is_first:
+            _LOGGER.debug('Received duplicate upsert', extra=log_data)
+            return UpsertResponse(count=0, created=False)
+
+        try:
+            change = await MemberData.upsert_data(
+                config.server, member, data_class,
+                upsert.data.model_dump(exclude_none=True), origin,
+                allow_insert, allow_update, log_data,
+            )
+        except Exception:
+            if key:
+                await member.query_cache.delete(key)
+            raise
+
         return UpsertResponse(count=1, created=change.created)
 
     @staticmethod

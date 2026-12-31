@@ -1106,6 +1106,13 @@ class DataFilterSet:
     def matches(self, record) -> bool:
         return self.root is None or self.root.matches(record)
 
+    def uses(self, operator: str) -> bool:
+        '''
+        Does any of the comparisons use the operator?
+        '''
+
+        return self.root is not None and self.root.uses(operator)
+
     def __str__(self) -> str:
         return str(self.root) if self.root else ''
 
@@ -1212,20 +1219,24 @@ def _glob2regex(value: str) -> str:
     Converts a glob pattern to a regular expression
 
     Only supports '?' and '*' pattern-matches
+
+    The text after a '*' is matched at the first possible position. A later
+    position can never be needed for a glob, so we use atomic groups to stop
+    the regex engine from trying those. Without that, a short pattern like
+    '*a*a*a*a*b' can take minutes.
     '''
 
-    i: int
-    n: int
-    i, n = 0, len(value)
-    res = '^'
-    while i < n:
-        c: str = value[i]
-        i = i+1
-        if c == '*':
-            res: str = res + '.*'
-        elif c == '?':
-            res = res + '.'
-        else:
-            res = res + re.escape(c)
+    segments: list[str] = [
+        ''.join('.' if char == '?' else re.escape(char) for char in segment)
+        for segment in value.split('*')
+    ]
 
-    return res + '$'
+    # (?s) because '?' and '*' also match newlines
+    result: str = '(?s)^' + segments[0]
+    if len(segments) > 1:
+        result += ''.join(
+            f'(?>.*?{segment})' for segment in segments[1:-1] if segment
+        )
+        result += '.*' + segments[-1]
+
+    return result + r'\Z'

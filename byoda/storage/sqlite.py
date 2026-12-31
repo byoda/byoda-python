@@ -77,8 +77,10 @@ class _SqliteTransaction:
 
     async def execute(self, command: str,
                       data: dict[str, AnyScalarType] | None = None,
-                      fetchall: bool | None = None
+                      fetchall: bool | None = None,
+                      timeout: float | None = None
                       ) -> int | dict | list[dict] | None:
+        # SQLite does not support a timeout, nor regular expressions
         try:
             async with self._conn.execute(command, data) as cursor:
                 if fetchall is None:
@@ -159,7 +161,8 @@ class SqliteStorage(Sql):
 
     async def execute(self, command: str, member_id: UUID = None,
                       data: dict[str, AnyScalarType] = None,
-                      autocommit: bool = True, fetchall: bool = False
+                      autocommit: bool = True, fetchall: bool = False,
+                      timeout: float | None = None
                       ) -> aiosqlite.cursor.Cursor | list[aiosqlite.Row]:
         '''
         Executes the SQL command.
@@ -169,6 +172,8 @@ class SqliteStorage(Sql):
         :param data: data to use for the named placeholders in the SQL command
         :param autocommit: whether to commit the transaction after executing
         :param fetchall: should rows be fetched and returned
+        :param timeout: not supported for SQLite, which does not have regular
+        expressions either
         :returns: if 'fetchall' is False, the Cursor to the result, otherwise
         a list of rows returned by the query
         '''
