@@ -8,6 +8,9 @@ provides helper functions to authenticate the client making the request
 :license    : GPLv3
 '''
 
+from copy import copy
+from uuid import UUID
+from typing import Self
 from typing import TypeVar
 from typing import Annotated
 from logging import Logger
@@ -20,10 +23,15 @@ from fastapi import Depends
 from fastapi import HTTPException
 
 from byoda.datamodel.dataclass import SchemaDataItem
+from byoda.datamodel.data_proxy import DataProxy
 
 from byoda.datatypes import IdType
 from byoda.datatypes import AuthSource
 from byoda.datatypes import DataOperationType
+
+from byoda.models.data_api_models import RemoteWriteModel
+from byoda.models.data_api_models import UpsertModel
+from byoda.models.data_api_models import QueryModel
 
 from byoda.requestauth.jwt import JWT
 from byoda.requestauth.requestauth import RequestAuth
@@ -165,29 +173,28 @@ class PodApiRequestAuth(RequestAuth):
     async def review_data_request(self, service_id: int,
                                   class_name: str,
                                   data_op: DataOperationType,
-                                  depth: int) -> bool:
+                                  depth: int,
+                                  query: QueryModel | RemoteWriteModel | None = None
+                                  ) -> bool:
         '''
-        Authenticate a request to CRUD data.
+        Authenticate and authorize a request to CRUD data.
+
+        A recursive request is authorized for the member that originated the
+        request and not for the member whose pod forwarded it to us.
+
+        :param query: the request, only provided for requests to read or
+        append data
         '''
 
-        # Checks that a client cert was provided and that the cert and
-        # certchain is correct
-        try:
-            await self.authenticate_data_request(service_id)
-            self._log_auth_message()
-        except Exception as exc:
-            _LOGGER.debug(
-                f'Authentication failed for request from {self.remote_addr}'
-                f': {exc}'
-            )
-            raise HTTPException(
-                status_code=400, detail='Authentication failed'
-            )
+        principal: Self
+        principal, depth = await self._authenticate_principal(
+            service_id, class_name, depth, query
+        )
 
         try:
             # Check whether the authenticated client is authorized to request
             # the data
-            result = await self.authorize_data_request(
+            result = await principal.authorize_data_request(
                 data_op, class_name, service_id, depth
             )
 
@@ -205,6 +212,121 @@ class PodApiRequestAuth(RequestAuth):
                         f'on class {class_name}'
                     )
                 )
+
+    async def review_upsert_request(self, service_id: int, class_name: str,
+                                    upsert: UpsertModel
+                                    ) -> tuple[bool, bool]:
+        '''
+        Authenticates a request to upsert data and reviews which permissions
+        the originator of the request has
+
+        :returns: whether the originator can insert and can update data
+        '''
+
+        principal: Self
+        depth: int
+        principal, depth = await self._authenticate_principal(
+            service_id, class_name, upsert.depth, upsert
+        )
+        results: list[bool] = []
+        for data_op in (DataOperationType.APPEND, DataOperationType.UPDATE):
+            result: bool = await principal.authorize_data_request(
+                data_op, class_name, service_id, depth
+            )
+            self._log_authorization_message(class_name, data_op, result)
+            results.append(bool(result))
+
+        return results[0], results[1]
+
+    async def _authenticate_principal(
+        self, service_id: int, class_name: str, depth: int,
+        query: QueryModel | RemoteWriteModel | None
+    ) -> tuple[Self, int]:
+        '''
+        Authenticates the request
+
+        :returns: whose access rights apply to the request and the depth to
+        use for its authorization
+        :raises: HTTPException
+        '''
+
+        principal: Self = self
+
+        # Checks that a client cert was provided and that the cert and
+        # certchain is correct
+        try:
+            await self.authenticate_data_request(service_id)
+            self._log_auth_message()
+            if query and query.origin_signature:
+                principal = await self._authenticate_origin(
+                    service_id, class_name, query
+                )
+                if (isinstance(query, RemoteWriteModel)
+                        and query.remote_member_id == self.our_member_id):
+                    # We are the target so there is no further recursion
+                    depth = 0
+        except Exception as exc:
+            _LOGGER.debug(
+                f'Authentication failed for request from {self.remote_addr}'
+                f': {exc}'
+            )
+            raise HTTPException(
+                status_code=400, detail='Authentication failed'
+            )
+
+        return principal, depth
+
+    async def _authenticate_origin(self, service_id: int, class_name: str,
+                                   query: QueryModel | RemoteWriteModel) -> Self:
+        '''
+        Verifies who originated a signed, recursive request
+
+        :returns: auth object for the originator, for use with authorization
+        :raises: HTTPException, ValueError, InvalidSignature
+        '''
+
+        if not self.is_authenticated or self.id_type != IdType.MEMBER:
+            raise HTTPException(
+                status_code=401,
+                detail='Recursive queries can only be forwarded by members'
+            )
+
+        account: Account = config.server.account
+        member: Member = await account.get_membership(service_id)
+
+        self.our_member_id = member.member_id
+
+        origin_member_id: UUID = query.origin_member_id
+        is_relayed: bool = origin_member_id != self.member_id
+
+        if is_relayed and origin_member_id == member.member_id:
+            # Without this check, pods receiving our recursive queries could
+            # send them back to us to get access as the owner of this pod
+            raise HTTPException(
+                status_code=403,
+                detail='Our own queries can not be forwarded to us'
+            )
+
+        # The originator and at least one relay have decremented the depth
+        if is_relayed and query.origin_depth - query.depth < 2:
+            raise HTTPException(
+                status_code=403, detail='Incorrect depth for relayed query'
+            )
+
+        # The cheap checks come first as verifying the signature requires
+        # downloading the certificate of the originator
+        DataProxy.check_limits(query, member.schema.max_query_depth)
+        await DataProxy.verify_signature(service_id, class_name, query)
+
+        self.origin_member_id = origin_member_id
+
+        origin: Self = copy(self)
+        origin.id = origin_member_id
+        origin.member_id = origin_member_id
+        origin.relay_member_id = self.member_id if is_relayed else None
+        origin.hops = query.origin_depth - query.depth
+
+        return origin
 
     async def authenticate_data_request(self, service_id: int) -> None:
         '''

@@ -20,7 +20,6 @@ from fastapi import Depends
 
 from fastapi.responses import ORJSONResponse
 
-from fastapi_limiter.depends import RateLimiter
 
 from byoda.datatypes import IdType
 
@@ -33,6 +32,8 @@ from byotubesvr.auth.lite_app_jwt import LiteAppJWT
 
 from byotubesvr.auth.password import verify_password
 from byotubesvr.auth.request_auth import LiteRequestAuth
+
+from byotubesvr.ratelimit import rate_limit
 
 from ..models.lite_account import LiteAccountSqlModel
 from ..models.lite_account import LiteAccountApiModel
@@ -54,8 +55,8 @@ router = APIRouter(prefix='/api/v1/lite/account', dependencies=[])
 
 
 @router.post('/signup', response_class=ORJSONResponse, dependencies=[
-        Depends(RateLimiter(times=1, seconds=10)),
-        Depends(RateLimiter(times=100, seconds=86400)),
+        rate_limit(times=1, seconds=10),
+        rate_limit(times=100, seconds=86400),
     ]
 )
 async def create_account(request: Request, account: LiteAccountApiModel
@@ -166,9 +167,11 @@ async def verify_email(request: Request, lite_id: UUID, token: str) -> dict:
     return {'status': 'enabled'}
 
 
-@router.post("/auth", response_class=ORJSONResponse)
-async def auth_token(request: Request, auth_request: LiteAuthApiModel,
-                     dependencies=[Depends(RateLimiter(times=2, seconds=5))]
+@router.post('/auth', response_class=ORJSONResponse, dependencies=[
+        rate_limit(times=2, seconds=5),
+    ]
+)
+async def auth_token(request: Request, auth_request: LiteAuthApiModel
                      ) -> LiteAuthApiResponseModel:
     '''
     User authentication API

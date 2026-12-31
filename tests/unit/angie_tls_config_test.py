@@ -188,6 +188,7 @@ class TestAngieTlsConfig(unittest.TestCase):
             'port': 444,
             'public_bucket': 'public_bucket',
             'restricted_bucket': 'restricted_bucket',
+            'proxy_secret': '00',
         }
         common.update(kwargs)
         angie = AngieConfig(**common)

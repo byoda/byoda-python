@@ -22,6 +22,14 @@ DEFAULT_DB_CONNECTION_STRING: str = \
     'postgresql://postgres:byoda@postgres/byoda'
 
 
+# Settings with values that must not be logged. The connection string for the
+# database includes the password
+SECRET_SETTINGS: set[str] = {
+    'account_secret', 'private_key_password', 'aws_access_key_id',
+    'aws_secret_access_key', 'db_connection'
+}
+
+
 def get_environment_vars() -> dict:
     '''
     Parses environment variables. Returns dict with:
@@ -126,5 +134,10 @@ def get_environment_vars() -> dict:
     else:
         data['daemonize'] = True
 
-    _LOGGER.debug(f'Collected settings: {data}')
+    # The values of the secrets must not end up in the logs
+    loggable: dict[str, any] = {
+        key: '***' if key in SECRET_SETTINGS and value else value
+        for key, value in data.items()
+    }
+    _LOGGER.debug(f'Collected settings: {loggable}')
     return data

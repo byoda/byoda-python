@@ -41,7 +41,6 @@ class ServerConfig:
         cache: str              # used by appserver
         dnsdb: str              # only for dirserver and byohost.host_server
         member_cache: str       # only for svc{server, worker}
-        asset_cache: str        # only for svc{server, worker}
     '''
 
     def __init__(self, config_block: str, filepath: str = None,

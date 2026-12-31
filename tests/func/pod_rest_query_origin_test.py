@@ -7,7 +7,9 @@ from unittest.mock import AsyncMock, patch
 from uuid import uuid4
 
 from byoda import config
-from byoda.datamodel.memberdata import MemberData, QUERY_EXPIRATION
+from byoda.datamodel.data_proxy import QUERY_EXPIRATION
+from byoda.datamodel.memberdata import MemberData
+from byoda.models.data_api_models import SIGNATURE_FORMAT_VERSION
 from byoda.datamodel.origin import Origin
 from byoda.datamodel.table import Table
 from byoda.datastore.data_store import DataStoreType
@@ -50,8 +52,10 @@ class QueryOriginTests:
         self.assertEqual(result.status_code, status, result.text)
         return result.json()
 
-    async def query(self, *, name=VOTES, status=200, **body):
-        return await self.post('query', body, name=name, status=status)
+    async def query(self, *, name=VOTES, status=200, caller=None, **body):
+        return await self.post(
+            'query', body, name=name, status=status, caller=caller,
+        )
 
     async def append_votes(self, count):
         for index in range(count):
@@ -154,7 +158,9 @@ class QueryOriginTests:
             'origin_member_id': str(origin),
             'origin_signature': 'c2ln',
             'origin_pq_signature': 'c2ln',
-            'signature_format_version': 3,
+            'signature_format_version': SIGNATURE_FORMAT_VERSION,
+            'origin_depth': 1,
+            'query_id': str(uuid4()),
             'timestamp': (timestamp or datetime.now(UTC)).isoformat(),
         }
 
@@ -184,38 +190,33 @@ class QueryOriginTests:
 
     async def test_forwarded_subrequest_not_rowid_paged(self):
         await self.append_votes(3)
-        with patch('byoda.datamodel.memberdata.DataProxy.verify_signature'):
-            first = await self.query(first=1, **self.forwarded())
+        with patch('byoda.datamodel.data_proxy.DataProxy.verify_signature'):
+            first = await self.query(
+                first=1, caller=REMOTE, **self.forwarded()
+            )
             second = await self.query(
                 first=1, after=first['page_info']['end_cursor'],
-                **self.forwarded(),
+                caller=REMOTE, **self.forwarded(),
             )
         self.assertIsNone(first['page_info']['end_rowid'])
         self.assertEqual(second['edges'][0]['node']['score'], 1)
 
     async def test_after_rowid_on_recursive_query_400(self):
         await self.query(status=400, depth=1, after_rowid=1)
-        await self.query(status=400, after_rowid=1, **self.forwarded())
-
-    async def test_expired_signature_keeps_cursor_paging(self):
-        await self.append_votes(3)
-        first = await self.query(first=1)
-        signed = self.forwarded(
-            origin=self.owner[1],
-            timestamp=datetime.now(UTC) - QUERY_EXPIRATION - timedelta(minutes=1),
-        )
-        with (
-            patch('byoda.datamodel.memberdata.DataProxy.verify_signature'),
-            patch.object(MemberData, '_get_data_from_pods_recursively',
-                         new_callable=AsyncMock) as proxy,
-        ):
-            result = await self.query(
-                depth=1, first=1, after=first['page_info']['end_cursor'],
-                **signed,
+        with patch('byoda.datamodel.data_proxy.DataProxy.verify_signature'):
+            await self.query(
+                status=400, after_rowid=1, caller=REMOTE, **self.forwarded()
             )
-            proxy.assert_not_awaited()
-        self.assertIsNone(result['page_info']['end_rowid'])
-        self.assertEqual(result['edges'][0]['node']['score'], 1)
+
+    async def test_expired_signature_rejected(self):
+        await self.append_votes(1)
+        with patch('byoda.datamodel.data_proxy.DataProxy.verify_signature'):
+            await self.query(caller=REMOTE, **self.forwarded())
+            await self.query(caller=REMOTE, status=400, **self.forwarded(
+                timestamp=(
+                    datetime.now(UTC) - QUERY_EXPIRATION - timedelta(minutes=1)
+                ),
+            ))
 
     async def test_end_rowid_after_trim(self):
         await self.append_votes(3)

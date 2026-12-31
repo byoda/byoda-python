@@ -14,14 +14,15 @@ import shutil
 import unittest
 
 from logging import Logger
-from datetime import datetime
-from datetime import timezone
+from uuid import uuid4
 
 from fastapi import FastAPI
 
 from byoda.datamodel.account import Account
 from byoda.datamodel.member import Member
 from byoda.datamodel.data_proxy import DataProxy
+
+from byoda.models.data_api_models import QueryModel
 
 from byoda.util.message_signature import MessageSignature
 
@@ -164,22 +165,14 @@ class TestAccountManager(unittest.IsolatedAsyncioTestCase):
 
         azure_member.schema = account_member.schema
         data_proxy = DataProxy(azure_member)
-        relations: list[str] = ['friend']
-        filters = None
-        timestamp: datetime = datetime.now(timezone.utc)
-        origin_member_id: str = AZURE_POD_MEMBER_ID
-
-        hybrid_signature: HybridSignature = data_proxy.create_signature(
-            BYOTUBE_SERVICE_ID, relations, filters, timestamp,
-            origin_member_id, member_data_secret=data_secret,
-            signature_format_version=3,
+        azure_member.data_secret = data_secret
+        query: QueryModel = QueryModel(
+            query_id=uuid4(), depth=1, relations=['friend']
         )
-        origin_signature: str = hybrid_signature.ecdsa_b64()
-        origin_pq_signature: str = hybrid_signature.mldsa_b64()
+        data_proxy.sign_query('network_assets', query)
 
-        await data_proxy.verify_signature(
-            BYOTUBE_SERVICE_ID, relations, filters, timestamp,
-            origin_member_id, origin_signature, origin_pq_signature, 3
+        await DataProxy.verify_signature(
+            BYOTUBE_SERVICE_ID, 'network_assets', query
         )
 
 

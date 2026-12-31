@@ -163,15 +163,15 @@ permitted. Each of the actions may support some specifiers that provide addition
 - member: The membership in the Pod of the service, or, with other words, you; the owner of the pod
 - service: The person or organization hosting the service
 - network: someone that you have a network relation with. This entity supports two specifiers:
-  - distance (integer, n>=1, default=1): some other member who you have a network path in your social graph with, with a maximum distance of 'n'
-  - relation (string with regular expression, defaults to None): the relation with the members in your social graph must match this regular expression. If not specified, all relations are permitted access
+  - distance (integer, n>=1, default=1): some other member who you have a network path in your social graph with, with a maximum distance of 'n'. With a distance of 1, only members that you have a network link with have access. With a distance of 2 or more, your pod also gives access to the originator of a recursive request if you have a link with the member whose pod forwarded it to you. Your pod then relies on that pod to have checked its own link with the member that sent the request to it. The distance can be set for a single permission, or next to 'permissions' to set it for all permissions of the entity
+  - relation (string or list of strings, defaults to None): your network link with the other member must have one of these relations, ignoring case. For requests forwarded by another pod, this applies to each of the links between you and the originator. If not specified, all relations are permitted access. Like the distance, it can be set for a single permission or next to 'permissions'
 - any_member: Any person who has joined the service
 - anonymous: Anyone, regardless whether or not they provided credentials to authenticate their data request
 
 The following actions are supported:
 
 - read with specifier:
-  - cache (int: seconds or string with "4h", "600s", "1d" etc., defaults to 1 week, which is 604800 seconds): how long may the requesting entity cache the data
+  - cache (int: seconds or string with "4h", "600s", "1d" etc., defaults to 1 week, which is 604800 seconds): how long may the requesting entity cache the data. This specifier is not yet implemented, so contracts can not use it
 - update, no specifiers
 - delete: delete the records matching the value of the specified filters
 - append: add an entry to an array
@@ -180,6 +180,18 @@ The following actions are supported:
 - subscribe: allow the requesting entity to subscribe to updates for this data using websockets
 
 The access controls can only be defined for the 'properties' defined for the 'jsonschema' in the service contract and not for the data structures defined under the '$defs' section
+
+A pod does not load, and the directory server does not sign, a contract with unknown or misplaced keys, entities or permissions in the access controls, as ignoring them could expose data. The 'distance' and 'relation' specifiers are only supported for the 'network' entity.
+
+### Recursive queries
+A query with a 'depth' of 1 or more is forwarded by the pod to the pods in its network. The pod of the member that originated the query signs it, and each pod that receives the query verifies that signature and applies the access controls to the originator, not to the pod that forwarded the query. The signature covers the data class, filter, fields, relations, pagination, target and requested depth. A signed query expires after 5 minutes and its depth can not exceed the 'max_query_depth' of the service contract.
+
+The pods that forward a query can see the data returned by the pods they forward it to.
+
+### Recursive appends and upserts
+A member can append or upsert data to the pod of another member by calling the append or upsert API of their own pod with the 'remote_member_id' and a 'depth' of 1 or more. The pod of the member signs the request, including the data, and sends it to the remote pod. If the remote pod can not be reached or refuses access, and the depth is 2 or more, then the pod asks the pods in its network to forward the request, optionally limited to the members with one of the specified 'relations'. The remote pod applies the access controls to the originator, stores the data once and records the originator as the author. For friends of friends to append data, the 'network' entity must have the 'append' permission with a distance of 2 or more. To change data with an upsert, they need the 'update' permission.
+
+The pods that are asked to forward the request can see the data.
 
 ### Listen relations
 The service schema may have an array 'listen_relations' at the root level of the schema. The pod uses listen relations to subscribe to updates from other pods using websockets. The pod caches content it receives in a 'cache-only' data class so that the owner of the pod only needs to connect to their own pod to get content, instead of connecting to many pods. It also ensures that data is immediately available to the owner of the subscribing pod.

@@ -9,12 +9,12 @@
 class {{ data_class.name }}(BaseModel):
 {% for field in data_class.fields.values() %}{# for field in data_class.fields.values() #}
 {%     if field.required %}
-    {{ field.name }}: {{ field_type(field) }} = Field(description="{{ field.description }}")
+    {{ field.name }}: {{ field_type(field) }} = Field(description={{ field.description | python_string }})
 {%     endif %}{# if field.required #}
 {% endfor %}{# for field in data_class.fields.values() #}
 {% for field in data_class.fields.values() %}{# for field in data_class.fields.values() #}
 {%     if not field.required %}
-    {{ field.name }}: {{ field_type(field) }} | None = Field(default=None, description="{{ field.description }}")
+    {{ field.name }}: {{ field_type(field) }} | None = Field(default=None, description={{ field.description | python_string }})
 {%     endif %}{# if not field.required #}
 {% endfor %}{# for field in data_class.fields.values() #}
 
@@ -22,7 +22,7 @@ class {{ data_class.name }}(BaseModel):
 class {{ data_class.name }}_update_input(BaseModel):
     model_config = ConfigDict(extra='forbid')
 {% for field in data_class.fields.values() if not field.is_primary_key %}
-    {{ field.name }}: {{ field_type(field) }} | None = Field(default=None, description="{{ field.description }}")
+    {{ field.name }}: {{ field_type(field) }} | None = Field(default=None, description={{ field.description | python_string }})
 {% endfor %}
 
 
@@ -30,8 +30,8 @@ class {{ data_class.name }}_upsert_input(BaseModel):
     model_config = ConfigDict(extra='forbid')
 {% for field in data_class.fields.values() %}
 {%     if field.is_primary_key %}
-    {{ field.name }}: {{ field_type(field) }} = Field(description="{{ field.description }}")
+    {{ field.name }}: {{ field_type(field) }} = Field(description={{ field.description | python_string }})
 {%     else %}
-    {{ field.name }}: {{ field_type(field) }} | None = Field(default=None, description="{{ field.description }}")
+    {{ field.name }}: {{ field_type(field) }} | None = Field(default=None, description={{ field.description | python_string }})
 {%     endif %}
 {% endfor %}

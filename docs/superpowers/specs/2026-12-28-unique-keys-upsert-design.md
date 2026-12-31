@@ -201,15 +201,24 @@ A service-only permission must also check that the caller's ID type is
 
 ### Proxied writes
 
-Proxied writes stay open to the same callers as today. The destination pod
-records the forwarding pod as the origin, so a proxied upsert counts as
-that pod's vote or message, and only that pod can change or delete it
-later. This is accepted: a pod that forwards a write vouches for it.
+Only a pod's own member can start a proxied append or upsert. Its pod signs the
+request, including the data and whether it is an append or upsert. The
+destination verifies the signature, applies the access controls to the signer
+and records the signer as the origin. A pod that forwards the write is never
+the origin, so it can't change or delete the row later.
 
-The forwarding pod passes back the destination's HTTP status and result
-unchanged, including a 409 for a duplicate key and the `created` flag of an
-upsert. Today the append proxy drops non-200 responses
-(`byoda/datamodel/data_proxy.py`, around line 277).
+The pod sends the request to the destination first. It only asks the pods in
+its network to forward the request if the destination can't be reached or
+refuses access, and the `depth` of the request allows that. The destination
+processes a signed request once: copies that arrive through other pods return
+a count of 0.
+
+The caller gets the destination's HTTP status and result unchanged, including
+a 409 for a duplicate key and the `created` flag of an upsert, or a 502 if no
+pod could reach the destination.
+
+Updates and deletes are not proxied. A member that only has access through
+another pod can change its row with an upsert, but can't delete it.
 
 ### Reaction targets
 

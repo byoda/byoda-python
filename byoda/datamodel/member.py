@@ -55,6 +55,7 @@ from byoda.servers.pod_server import PodServer
 
 from byoda.util.paths import Paths
 
+from byoda.util.proxy_auth import get_proxy_secrets
 from byoda.util.angieconfig import AngieConfig
 from byoda.util.angieconfig import ANGIE_SITE_CONFIG_DIR
 
@@ -486,7 +487,8 @@ class Member:
             private_bucket=self.paths.storage_driver.get_bucket(
                 StorageType.PRIVATE
             ),
-            cors_origins=self.schema.cors_origins
+            cors_origins=self.schema.cors_origins,
+            proxy_secret=get_proxy_secrets()[0]
         )
 
         angie_config.create()

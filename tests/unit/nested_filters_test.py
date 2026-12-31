@@ -31,6 +31,19 @@ ROWS = [
 ]
 
 
+def signed_query(**kwargs):
+    return QueryModel(
+        query_id=UUID("00000000-0000-0000-0000-000000000002"),
+        timestamp=datetime(2026, 10, 14, tzinfo=timezone.utc),
+        origin_member_id=UUID("00000000-0000-0000-0000-000000000001"),
+        origin_depth=1,
+        origin_signature="ecdsa",
+        origin_pq_signature="mldsa",
+        signature_format_version=4,
+        **kwargs,
+    )
+
+
 class TestNestedFilters(unittest.TestCase):
     def test_nested_memory_and_sql(self):
         filters = DataFilterSet(EXPRESSION)
@@ -164,18 +177,10 @@ class TestNestedFilters(unittest.TestCase):
         for model in (DeleteModel, UpdatesModel, CounterModel):
             with self.subTest(model=model), self.assertRaises(ValidationError):
                 model(filter={"$not": {"score": {"eq": 0}}})
-        now = datetime(2026, 10, 14, tzinfo=timezone.utc)
-        origin = UUID("00000000-0000-0000-0000-000000000001")
         text = DataProxy._create_plaintext(
-            1, None, expression, now, origin, signature_format_version=3
+            1, "items", signed_query(filter=expression)
         )
         self.assertIn(b'"$not"', text)
-        for version in (1, 2, None):
-            with self.subTest(version=version), self.assertRaises(ValueError):
-                DataProxy._create_plaintext(
-                    1, None, expression, now, origin,
-                    signature_format_version=version,
-                )
 
     def test_no_implicit_and(self):
         invalid = [
@@ -225,46 +230,33 @@ class TestNestedFilters(unittest.TestCase):
         self.assertEqual(remaining, [ROWS[1], ROWS[2]])
         self.assertEqual(DataFilterSet.filter(None, ROWS, None), ROWS)
 
-    def test_signature_v3_covers_nested_payload(self):
+    def test_signature_covers_nested_payload(self):
         from byoda.datamodel.data_proxy import DataProxy
 
-        now = datetime(2026, 10, 14, tzinfo=timezone.utc)
-        origin = UUID("00000000-0000-0000-0000-000000000001")
-        args = (1, None, EXPRESSION, now, origin)
-        text = DataProxy._create_plaintext(*args, signature_format_version=3)
+        query = signed_query(filter=EXPRESSION)
+        text = DataProxy._create_plaintext(1, "items", query)
         self.assertIn(b'"$or"', text)
-        changed = DataProxy._create_plaintext(
-            1,
-            None,
-            EXPRESSION,
-            now.replace(day=15),
-            origin,
-            signature_format_version=3,
+        changed = query.model_copy(
+            update={"timestamp": query.timestamp.replace(day=15)}
         )
-        self.assertNotEqual(text, changed)
-        for version in (1, 2, None):
-            with self.subTest(version=version), self.assertRaises(ValueError):
-                DataProxy._create_plaintext(
-                    *args, signature_format_version=version
-                )
+        self.assertNotEqual(
+            text, DataProxy._create_plaintext(1, "items", changed)
+        )
 
-    def test_flat_signature_requires_version_three(self):
+    def test_signature_requires_version_four(self):
         from byoda.datamodel.data_proxy import DataProxy
 
-        now = datetime(2026, 10, 14, tzinfo=timezone.utc)
-        origin = UUID("00000000-0000-0000-0000-000000000001")
-        flat = {"creator": {"eq": "alice"}}
-        plaintext = DataProxy._create_plaintext(
-            1, None, flat, now, origin, signature_format_version=3
-        )
-        self.assertEqual(
-            plaintext,
-            DataProxy._create_plaintext(
-                1, None, flat, now, origin, signature_format_version=3
-            ),
-        )
-        with self.assertRaises(TypeError):
-            DataProxy._create_plaintext(1, None, flat, now, origin)
+        for expression in (EXPRESSION, {"creator": {"eq": "alice"}}):
+            query = signed_query(filter=expression)
+            for version in (1, 2, 3, None):
+                changed = query.model_copy(
+                    update={"signature_format_version": version}
+                )
+                with (
+                    self.subTest(version=version),
+                    self.assertRaises(ValueError),
+                ):
+                    DataProxy._create_plaintext(1, "items", changed)
 
 
 if __name__ == "__main__":

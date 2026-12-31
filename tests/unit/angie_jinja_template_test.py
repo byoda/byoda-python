@@ -23,7 +23,8 @@ angie = AngieConfig(
     '/test/cert.pem', '/test/key.pem',  'some-alias?', 'test-network',
     'public_cloud_endpoint', 'restricted_cloud_endpoint',
     'private_cloud_endpoint', cloud='Azure', service_id=999, port=444,
-    public_bucket='public_bucket', restricted_bucket='restricted_bucket'
+    public_bucket='public_bucket', restricted_bucket='restricted_bucket',
+    proxy_secret='00'
 )
 data: None = angie.create()
 
@@ -32,7 +33,8 @@ angie = AngieConfig(
     '/test/cert.pem', '/test/key.pem',  'some-alias?', 'test-network',
     'public_clout_endpoint', 'restricted_cloud_endpoint',
     'private_cloud_endpoint', cloud='Azure', service_id=999, port=444,
-    public_bucket='public_bucket', restricted_bucket='restricted_bucket'
+    public_bucket='public_bucket', restricted_bucket='restricted_bucket',
+    proxy_secret='00'
 )
 
 data = angie.create()
@@ -43,7 +45,8 @@ angie = AngieConfig(
     'public_clout_endpoint', 'restricted_cloud_endpoint',
     'private_cloud_endpoint', cloud='Azure', service_id=999, port=444,
     custom_domain='byoda.me', public_bucket='public_bucket',
-    restricted_bucket='restricted_bucket'
+    restricted_bucket='restricted_bucket',
+    proxy_secret='00'
 )
 
 data = angie.create()
@@ -54,7 +57,8 @@ angie = AngieConfig(
     'public_clout_endpoint', 'restricted_cloud_endpoint',
     'private_cloud_endpoint', cloud='Azure', service_id=999, port=444,
     custom_domain='byoda.me', public_bucket='public_bucket',
-    restricted_bucket='restricted_bucket'
+    restricted_bucket='restricted_bucket',
+    proxy_secret='00'
 )
 
 data = angie.create()
@@ -65,7 +69,8 @@ angie = AngieConfig(
     'public_clout_endpoint', 'restricted_cloud_endpoint',
     'private_cloud_endpoint', cloud='LOCAL', service_id=999, port=444,
     custom_domain='byoda.me', public_bucket='public_bucket',
-    restricted_bucket='restricted_bucket'
+    restricted_bucket='restricted_bucket',
+    proxy_secret='00'
 )
 
 data = angie.create()

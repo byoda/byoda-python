@@ -9,6 +9,7 @@ from unittest.mock import patch
 from uuid import UUID
 
 from fastapi import FastAPI, Request, WebSocket
+import orjson
 
 from byoda import config
 from byoda.datamodel.account import Account
@@ -48,6 +49,10 @@ async def setup_upsert_pod(
     network_data = await setup_network(delete_tmp_dir=True)
     config.test_case = True if pubsub else 'TEST_CLIENT'
     config.disable_pubsub = not pubsub
+
+    contract_version = orjson.loads(
+        Path(local_service_contract).read_bytes()
+    )['version']
 
     server = config.server
     if store_type == DataStoreType.SQLITE:
@@ -99,7 +104,7 @@ async def setup_upsert_pod(
         pod_account = await setup_account(
             network_data, test_dir=test_dir, store_type=store_type,
             local_service_contract=local_service_contract, clean_pubsub=pubsub,
-            service_id=SERVICE_ID, version=3,
+            service_id=SERVICE_ID, version=contract_version,
         )
 
     app = setup_api(

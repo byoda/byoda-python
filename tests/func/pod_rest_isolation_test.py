@@ -234,8 +234,9 @@ class TestPostgresIsolation(RestIsolationTests, unittest.IsolatedAsyncioTestCase
             async with transaction(*args, **kwargs) as txn:
                 execute = txn.execute
 
-                async def wait_on_select(command, data=None, fetchall=None):
-                    result = await execute(command, data, fetchall)
+                async def wait_on_select(command, data=None, fetchall=None,
+                                         **kwargs):
+                    result = await execute(command, data, fetchall, **kwargs)
                     if (command.startswith('SELECT rowid, *')
                             and command.endswith(' FOR UPDATE')):
                         captured.set()

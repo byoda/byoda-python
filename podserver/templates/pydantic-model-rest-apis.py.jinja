@@ -29,7 +29,6 @@ from fastapi.responses import JSONResponse
 from starlette.websockets import WebSocketDisconnect
 from websockets.exceptions import ConnectionClosedError
 
-from byoda.datamodel.data_proxy import DataProxy
 from byoda.datamodel.filter_expression import flatten_counter_filter
 from byoda.datamodel.memberdata import MemberData
 from byoda.datamodel.table import UpsertDenied
@@ -123,7 +122,7 @@ async def {{ data_class.name }}_query_{{ data_class.service_id }}_{{ data_class.
     }
     result: bool = await auth.review_data_request(
         {{ data_class.service_id }}, '{{ data_class.name }}',
-        DataOperationType.READ, query.depth
+        DataOperationType.READ, query.depth, query
     )
     log_data['auth_result'] = result
     if not result:
@@ -241,7 +240,7 @@ async def {{ data_class.name }}_append_{{ data_class.service_id }}_{{ data_class
         'auth_id_type': auth.id_type,
     }
     result: bool = await auth.review_data_request(
-        service_id, class_name, DataOperationType.APPEND, 1 if proxy else 0,
+        service_id, class_name, DataOperationType.APPEND, append.depth, append
     )
     log_data['auth_result'] = result
     if not result:
@@ -252,20 +251,14 @@ async def {{ data_class.name }}_append_{{ data_class.service_id }}_{{ data_class
 
     try:
         if proxy:
-            await member.data.add_log_entry(
-                host, auth, DataRequestType.APPEND, 'REST Data', class_name,
-                query_id=append.query_id, depth=append.depth,
-                remote_member_id=append.remote_member_id,
-            )
-            status, body = await DataProxy(member).proxy_write(
-                DataRequestType.APPEND, class_name, append,
+            status, body = await MemberData.proxy_write(
+                member, DataRequestType.APPEND, class_name, append, host,
+                auth, log_data=log_data,
             )
             return JSONResponse(status_code=status, content=body)
 
         return await MemberData.append(
-            service_id, class_name, append.query_id, append.depth,
-            append.remote_member_id, append.data.model_dump(), host, auth,
-            origin_class_name=append.origin_class_name, log_data=log_data,
+            service_id, class_name, append, host, auth, log_data=log_data,
         )
     except ByodaDuplicateKeyError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
@@ -290,12 +283,8 @@ async def {{ data_class.name }}_upsert_{{ data_class.service_id }}_{{ data_class
         upsert.remote_member_id is not None
         and upsert.remote_member_id != member.member_id
     )
-    depth = 1 if proxy else 0
-    allow_insert = await auth.review_data_request(
-        service_id, class_name, DataOperationType.APPEND, depth,
-    )
-    allow_update = await auth.authorize_data_request(
-        DataOperationType.UPDATE, class_name, service_id, depth,
+    allow_insert, allow_update = await auth.review_upsert_request(
+        service_id, class_name, upsert,
     )
     if not (allow_insert or allow_update):
         raise HTTPException(
@@ -315,14 +304,15 @@ async def {{ data_class.name }}_upsert_{{ data_class.service_id }}_{{ data_class
     }
     try:
         if proxy:
-            status, body = await DataProxy(member).proxy_write(
-                DataRequestType.UPSERT, class_name, upsert,
+            status, body = await MemberData.proxy_write(
+                member, DataRequestType.UPSERT, class_name, upsert, host,
+                auth, log_data=log_data,
             )
             return JSONResponse(status_code=status, content=body)
 
         return await MemberData.upsert(
-            member, data_class, upsert.data.model_dump(exclude_none=True),
-            upsert.query_id, host, auth, allow_insert, allow_update, log_data,
+            member, data_class, upsert, host, auth,
+            allow_insert, allow_update, log_data,
         )
     except UpsertDenied as exc:
         raise HTTPException(status_code=403, detail=str(exc)) from exc

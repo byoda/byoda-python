@@ -20,5 +20,15 @@ MAX_RELATIONS_QUERY_COUNT: int = 1024
 # Maxmimum lenght of the relations in a query
 MAX_RELATIONS_QUERY_LEN: int = 1024
 
+# Maximum number of objects that a pod returns for a query
+MAX_PAGE_LENGTH: int = 1000
+
+# Maximum length of the patterns for the 'regex' and 'glob' filters
+MAX_PATTERN_LENGTH: int = 256
+
+# Maximum duration in seconds of a query with a 'regex' filter, as some regular
+# expressions take a very long time to evaluate
+MAX_REGEX_QUERY_TIME: float = 2.0
+
 # Maximum lifetime in seconds of a 3rd-party access token
 MAX_APP_TOKEN_EXPIRATION: int = 15

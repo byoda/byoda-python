@@ -12,8 +12,14 @@ svcserver:
   logfile: '/tmp/byoda-service-SERVICE_ID.log'
   root_dir: 'BYODA_HOME'
   member_cache: 'redis://<hostname>:<port>:<password>'
-  asset_cache: 'redis://<hostname>:<port>:<password>'
-    roles:
+  dragonfly_cache_url: 'redis://<hostname>:6379/0'
+  dragonfly_store_url: 'redis://<hostname>:6379/0'
+  manticore_url: 'http://<hostname>:9308'
+  scrape_exchange_url: 'https://scrape.exchange'
+  cursor_secret: 'CURSOR_SECRET'
+  lite_db: 'postgresql://<user>:<password>@<hostname>:5432/<database>'
+  archive_dir: '/archive'
+  roles:
     - service
   service_id: SERVICE_ID
   private_key_password: 'PASSWORD'

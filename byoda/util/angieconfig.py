@@ -52,8 +52,8 @@ class AngieConfig(TargetConfig):
                  root_dir: str = '/byoda', host_root_dir: str = '/byoda',
                  custom_domain: str = None, shared_webserver: bool = False,
                  public_bucket: str = None, restricted_bucket: str = None,
-                 private_bucket: str = None, cors_origins: list[str] = []
-                 ) -> None:
+                 private_bucket: str = None, cors_origins: list[str] = [],
+                 *, proxy_secret: str) -> None:
         '''
         Manages angie configuration files for virtual servers
 
@@ -89,6 +89,8 @@ class AngieConfig(TargetConfig):
         storage
         :param private_bucket: the FQDN for the AWS/GCP bucket or Azure storage
         :param cors_origins: list of CORS hosts to allow
+        :param proxy_secret: the secret that shows to the pod that a request
+        came through the reverse proxy
         '''
 
         self.identifier: str = str(identifier)
@@ -110,6 +112,10 @@ class AngieConfig(TargetConfig):
         self.restricted_bucket: str = restricted_bucket
         self.private_bucket: str = private_bucket
         self.cors_origins: list[str] = cors_origins
+
+        if not proxy_secret:
+            raise ValueError('The secret for the reverse proxy is required')
+        self.proxy_secret: str = proxy_secret
 
         if self.custom_domain:
             cors_origins.append(f'https://{self.custom_domain}')
@@ -192,11 +198,18 @@ class AngieConfig(TargetConfig):
             restricted_bucket=self.restricted_bucket,
             private_bucket=self.private_bucket,
             hostname=self.hostname,
-            cors_hosts=self.cors_origins
+            cors_hosts=self.cors_origins,
+            proxy_secret=self.proxy_secret
         )
 
         _LOGGER.debug(
             f'Writing angie configuration file {self.config_filepath}'
         )
-        with open(self.config_filepath, 'w') as file_desc:
+        # The file contains the proxy secret. Angie reads its configuration as
+        # root. The mode is only used for new files, hence the fchmod
+        with open(
+            self.config_filepath, 'w',
+            opener=lambda path, flags: os.open(path, flags, 0o600)
+        ) as file_desc:
+            os.fchmod(file_desc.fileno(), 0o600)
             file_desc.write(output)

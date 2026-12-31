@@ -49,8 +49,11 @@ from byoda.secrets.secret import Secret
 from byoda.util.api_client.data_api_client import DataApiClient
 from byoda.util.api_client.api_client import HttpResponse
 
-from byoda.datacache.asset_cache import AssetCache
-from byoda.datacache.channel_cache import ChannelCache
+from byotubesvr.catalogue.categories import CategoryDictionary
+from byotubesvr.catalogue.pod_mapper import pod_node_to_row
+from byotubesvr.catalogue.write_queue import WriteOp
+from byotubesvr.catalogue.write_queue import WriteQueue
+from byotubesvr.catalogue.write_queue import WriteRequest
 
 from byoda.datacache.kv_cache import KVCache
 
@@ -65,6 +68,14 @@ from byoda.exceptions import ByodaRuntimeError
 from byoda import config
 
 _LOGGER: Logger = getLogger(__name__)
+
+
+def _now_ms() -> int:
+    '''
+    Return the current time in milliseconds since the epoch.
+    '''
+
+    return int(datetime.now(tz=UTC).timestamp() * 1000)
 
 
 class UpdatesListener:
@@ -334,6 +345,16 @@ class UpdatesListener:
 
         return True
 
+    def _should_store_update(self, node: dict) -> bool:
+        creator: str | None = node['creator']
+        ingest_status: str | None = node.get('ingest_status')
+        return (
+            ingest_status != IngestStatus.UNAVAILABLE.value
+            and (not self.annotations
+                 or (isinstance(self.annotations, list)
+                     and creator in self.annotations))
+        )
+
     async def setup_listen_assets(self, task_group: TaskGroup) -> None:
         '''
         Initiates listening for updates to a table (ie. 'public_assets') table
@@ -414,12 +435,7 @@ class UpdatesListener:
                         _LOGGER.debug('Ignoring data', extra=self.log_extra)
                         continue
 
-                    creator: str | None = edge.node['creator']
-                    ingest_status: str | None = edge.node.get('ingest_status')
-                    if (ingest_status != IngestStatus.UNAVAILABLE.value
-                            and (not self.annotations
-                                 or (isinstance(self.annotations, list)
-                                     and creator in self.annotations))):
+                    if self._should_store_update(edge.node):
                         _LOGGER.debug(
                             'Appending data from member to asset cache',
                             extra=self.log_extra
@@ -536,7 +552,7 @@ class UpdatesListener:
 class UpdateListenerService(UpdatesListener):
     def __init__(self, class_name: str, service_id: int, member_id: UUID,
                  network_name: str, tls_secret: Secret,
-                 asset_cache: AssetCache, channel_cache: ChannelCache,
+                 queue: WriteQueue, categories: CategoryDictionary,
                  cache_expiration: int = KVCache.DEFAULT_CACHE_EXPIRATION,
                  max_asset_age: int = 0) -> Self:
         '''
@@ -544,8 +560,8 @@ class UpdateListenerService(UpdatesListener):
 
         :param data_class: class to retrieve data from
         :param member: the member to retrieve the data from
-        :param asset_cache: the cache to store the data in
-        :param target_lists: the lists to add the asset to
+        :param queue: the index-writes queue to enqueue updates on
+        :param categories: the category dictionary
         :returns: self
         :raises: (none)
         '''
@@ -556,7 +572,6 @@ class UpdateListenerService(UpdatesListener):
         )
 
         self.annotations: list[str] = []
-        self.channel_cache: ChannelCache = channel_cache
         metrics: dict[str, Counter | Gauge] = config.metrics
 
         metric = 'updateslistener_members_seen'
@@ -733,12 +748,13 @@ class UpdateListenerService(UpdatesListener):
                 ['member_id']
             )
 
-        self.asset_cache: AssetCache = asset_cache
+        self.queue: WriteQueue = queue
+        self.categories: CategoryDictionary = categories
 
     @staticmethod
     async def setup(class_name: str, service_id: int, member_id: UUID,
                     network_name: str, tls_secret: Secret,
-                    asset_cache: AssetCache, channel_cache: ChannelCache,
+                    queue: WriteQueue, categories: CategoryDictionary,
                     cache_expiration: int = KVCache.DEFAULT_CACHE_EXPIRATION,
                     max_asset_age: int = 0) -> Self:
         '''
@@ -746,18 +762,15 @@ class UpdateListenerService(UpdatesListener):
 
         :param data_class: name of the class to retrieve data from
         :param member: the member to retrieve the data from
-        :param asset_cache: the cache to store the data in
-        :param target_lists: the lists to add the asset to
-        :param exclude_false_values: the fields to check for False values,
-        the value of the field in the data of an asset is False than that asset
-        will not be stored in cache
+        :param queue: the index-writes queue to enqueue updates on
+        :param categories: the category dictionary
         :returns: self
         :raises: (none)
         '''
 
         self = UpdateListenerService(
             class_name, service_id, member_id, network_name, tls_secret,
-            asset_cache, channel_cache, cache_expiration, max_asset_age
+            queue, categories, cache_expiration, max_asset_age
         )
 
         return self
@@ -780,15 +793,106 @@ class UpdateListenerService(UpdatesListener):
         else:
             metrics['updateslistener_members_unseen'].inc()
 
+    def _should_store_update(self, node: dict) -> bool:
+        publisher_channel: str | None = node.get('publisher_channel')
+        return (
+            not self.annotations
+            or (isinstance(self.annotations, list)
+                and publisher_channel in self.annotations)
+        )
+
+    async def _process_asset_edge(self, edge: Edge,
+                                  log_extra: dict[str, any],
+                                  metrics: dict[str, object]) -> bool:
+        if edge.origin_id_type != IdType.MEMBER:
+            return False
+
+        publisher_channel: str | None = edge.node.get('publisher_channel')
+        ingest_status: str | None = edge.node.get('ingest_status')
+
+        log_extra['publisher_channel'] = publisher_channel
+        log_extra['ingest_status'] = ingest_status
+
+        metric: str
+
+        if (self.annotations and isinstance(self.annotations, list)
+                and publisher_channel not in self.annotations):
+            _LOGGER.debug(
+                'Publisher channel not in annotations', extra=log_extra
+            )
+            metric = 'creator_not_in_annotations'
+            if metrics and metric in metrics:
+                metrics[metric].labels(
+                    member_id=self.remote_member_id
+                ).inc()
+            return False
+
+        if ingest_status == IngestStatus.UNAVAILABLE.value:
+            metric = 'asset_status_unavailable'
+            if metrics and metric in metrics:
+                metrics[metric].labels(member_id=self.remote_member_id).inc()
+
+        published_timestamp: float | int | datetime = edge.node.get(
+            'published_timestamp'
+        )
+        if published_timestamp is None:
+            published_timestamp = edge.node.get('created_timestamp')
+        if type(published_timestamp) in (float, int):
+            published_timestamp = datetime.fromtimestamp(
+                published_timestamp, tz=UTC
+            )
+        elif isinstance(published_timestamp, str):
+            published_timestamp = datetime.fromisoformat(
+                published_timestamp
+            )
+
+        log_extra['published_timestamp'] = published_timestamp
+        log_extra['max_asset_age'] = self.max_asset_age
+
+        now: datetime = datetime.now(tz=UTC)
+        if (self.max_asset_age
+                and isinstance(published_timestamp, datetime)
+                and now - published_timestamp > timedelta(
+                    seconds=self.max_asset_age)):
+            _LOGGER.info('Skipping import of older asset', extra=log_extra)
+            metric = 'asset_too_old_to_store_in_cache'
+            if metrics and metric in metrics:
+                metrics[metric].labels(member_id=self.remote_member_id).inc()
+            return False
+
+        _LOGGER.info(
+            'Storing imported asset in cache', extra=log_extra
+        )
+        result: bool = await self.store_asset_in_cache(
+            edge.node, edge.origin_id, edge.cursor
+        )
+        if result:
+            if metrics:
+                metric = 'updateslistener_assets_stored_in_cache'
+                if metric in metrics:
+                    metrics[metric].labels(
+                        member_id=self.remote_member_id,
+                        ingest_status=ingest_status
+                    ).inc()
+        else:
+            _LOGGER.debug('Skipping import of asset', extra=log_extra)
+
+        if metrics:
+            metric = 'updateslistener_assets_skipped'
+            if metric in metrics:
+                metrics[metric].labels(member_id=self.remote_member_id).inc()
+
+        return True
+
     async def store_asset_in_cache(self, data: dict[str, object],
                                    origin_id: str, cursor: str) -> bool:
         '''
-        Stores the asset in the AssetCache of the service
+        Enqueues the asset as an index-writes request
 
         :param data: the asset to store
         :param origin_id: the member_id originating the asset
         :param cursor: the cursor of the asset
-        :returns: whether the data was stored successfully
+        :returns: whether the update was enqueued successfully
         :raises: (none)
         '''
 
@@ -796,62 +900,109 @@ class UpdateListenerService(UpdatesListener):
         if not data:
             _LOGGER.debug('Ignoring empty data', extra=self.log_extra)
             metric: str = 'updateslistener_received_assets_without_data'
-            metrics[metric].labels(member_id=self.remote_member_id).inc()
+            if metrics and metric in metrics:
+                metrics[metric].labels(
+                    member_id=self.remote_member_id
+                ).inc()
             return False
 
-        if is_test_uuid(data['asset_id']):
-            if not data.get('video_thumbnails') or not data.get['title']:
+        if is_test_uuid(data.get('asset_id', '')):
+            if not data.get('video_thumbnails') or not data.get('title'):
                 _LOGGER.debug(
                     'Not importing test asset without thumbnails',
-                    extra=self.log_extra | {'asset_id': data['asset_id']}
+                    extra=self.log_extra | {
+                        'asset_id': data.get('asset_id')
+                    }
                 )
                 return False
 
+        asset_id_raw: object = data.get('asset_id')
+        if not asset_id_raw:
+            _LOGGER.debug(
+                'Ignoring asset without asset_id', extra=self.log_extra
+            )
+            return False
+        try:
+            asset_id: UUID = UUID(str(asset_id_raw))
+        except (ValueError, AttributeError, TypeError):
+            _LOGGER.debug(
+                'Ignoring asset with invalid asset_id', extra=self.log_extra
+            )
+            return False
+
+        member_id: UUID = (
+            UUID(str(origin_id)) if origin_id else self.remote_member_id
+        )
+
         ingest_status: str | None = data.get('ingest_status')
-        log_extra: dict[str, str | UUID | int] = copy(self.log_extra)
+        log_extra: dict[str, str | UUID | int | None] = copy(self.log_extra)
         log_extra['ingest_status'] = ingest_status
         log_extra['origin_id'] = origin_id
         log_extra['cursor'] = cursor
-        log_extra['asset_id'] = data['asset_id']
-        if (ingest_status not in (IngestStatus.PUBLISHED.value,
-                                  IngestStatus.EXTERNAL.value)):
-            _LOGGER.debug(
-                'Not importing asset for ingest_status', extra=self.log_extra
-            )
-            metrics['updateslistener_assets_failed_to_store_in_cache'].labels(
-                member_id=self.remote_member_id, ingest_status=ingest_status
-            ).inc()
-            return False
+        log_extra['asset_id'] = asset_id_raw
+        now: int = _now_ms()
 
-        metrics: dict[str, Counter | Gauge] = config.metrics
-        try:
-            member_id = UUID(origin_id)
-            result: bool = await self.asset_cache.add_newest_asset(
-                member_id, data, host_member_id=self.remote_member_id
+        if ingest_status == IngestStatus.UNAVAILABLE.value:
+            request: WriteRequest = WriteRequest(
+                op=WriteOp.POD_UNAVAILABLE,
+                member_id=member_id,
+                asset_id=asset_id,
+                version_ts=now,
             )
-            if metrics:
-                if result:
-                    metrics['updateslistener_assets_stored_in_cache'].labels(
-                        member_id=self.remote_member_id,
-                        ingest_status=ingest_status
-                    ).inc()
-                else:
-                    metric: str = \
-                        'updateslistener_assets_failed_to_store_in_cache'
+        elif ingest_status in (IngestStatus.PUBLISHED.value,
+                               IngestStatus.EXTERNAL.value):
+            try:
+                row = await pod_node_to_row(
+                    member_id, data, self.categories, now
+                )
+            except Exception as exc:
+                log_extra['exception'] = str(exc)
+                _LOGGER.exception(
+                    'Failed to map pod asset to an index row',
+                    extra=log_extra
+                )
+                metric = 'updateslistener_assets_failed_to_store_in_cache'
+                if metrics and metric in metrics:
                     metrics[metric].labels(
                         member_id=self.remote_member_id,
                         ingest_status=ingest_status
                     ).inc()
+                return False
+            request = WriteRequest(op=WriteOp.POD_UPSERT, row=row)
+        else:
+            _LOGGER.debug(
+                'Not importing asset for ingest_status',
+                extra=self.log_extra
+            )
+            metric = 'updateslistener_assets_failed_to_store_in_cache'
+            if metrics and metric in metrics:
+                metrics[metric].labels(
+                    member_id=self.remote_member_id,
+                    ingest_status=ingest_status
+                ).inc()
+            return False
+
+        try:
+            await self.queue.put(request)
         except Exception as exc:
             log_extra['exception'] = str(exc)
             _LOGGER.exception(
-                'Failed to store asset in cache', extra=log_extra
+                'Failed to enqueue pod asset update', extra=log_extra
             )
+            metric = 'updateslistener_assets_failed_to_store_in_cache'
+            if metrics and metric in metrics:
+                metrics[metric].labels(
+                    member_id=self.remote_member_id,
+                    ingest_status=ingest_status
+                ).inc()
             return False
 
-        self.channel_cache.append_channel(
-            member_id, {'creator': data['creator']}
-        )
+        metric = 'updateslistener_assets_stored_in_cache'
+        if metrics and metric in metrics:
+            metrics[metric].labels(
+                member_id=self.remote_member_id,
+                ingest_status=ingest_status
+            ).inc()
         return True
 
 
@@ -946,7 +1097,7 @@ class UpdateListenerMember(UpdatesListener):
     async def store_asset_in_cache(self, data: dict[str, object],
                                    origin_id: str, _: str) -> bool:
         '''
-        Stores the asset in the AssetCache of the service
+        Stores the asset in the catalogue of the service
 
         :param data: the asset to store
         :param origin_id: the member_id originating the asset

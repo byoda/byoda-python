@@ -16,8 +16,6 @@ import tempfile
 import time
 import unittest
 
-from datetime import UTC
-from datetime import datetime
 from types import SimpleNamespace
 from uuid import UUID
 from uuid import uuid4
@@ -37,6 +35,7 @@ from byoda.datatypes import ServerRole
 from byoda.secrets.cert_validator import CertProfile
 from byoda.secrets.cert_validator import CertValidator
 from byoda.secrets.cert_validator import ExpectedIdentity
+from byoda.models.data_api_models import QueryModel
 from byoda.secrets.hybrid_signature import HybridSignature
 from byoda.secrets.hybrid_signature import SignaturePurpose
 from byoda.secrets.hybrid_signature import hybrid_sign
@@ -59,6 +58,7 @@ FILTER: dict[str, dict[str, str]] = {
     'creator': {'eq': 'alice'},
 }
 RELATIONS: list[str] = ['friend']
+CLASS_NAME: str = 'items'
 UUID_PATTERN: re.Pattern[str] = re.compile(
     r'[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-'
     r'[0-9a-f]{4}-[0-9a-f]{12}'
@@ -73,12 +73,11 @@ class _Pod:
     def __init__(
         self,
         secret: MemberDataSecret,
-        signature: HybridSignature,
+        query: QueryModel,
         cert_pem: str,
     ) -> None:
         self.member_id: UUID = secret.member_id
-        self.ecdsa_b64: str = signature.ecdsa_b64()
-        self.mldsa_b64: str = signature.mldsa_b64()
+        self.query: QueryModel = query
         self.cert_pem: str = cert_pem
 
 
@@ -107,7 +106,6 @@ class TestHybridBenchmark(unittest.IsolatedAsyncioTestCase):
             self.network.services_ca, local=True
         )
         self.data_secret: MemberDataSecret = await self._issue_data_secret()
-        self.timestamp: datetime = datetime.now(tz=UTC)
 
     async def asyncTearDown(self) -> None:
         config.server = self.original_server
@@ -194,29 +192,20 @@ class TestHybridBenchmark(unittest.IsolatedAsyncioTestCase):
         for _ in range(POD_COUNT):
             secret: MemberDataSecret = await self._issue_data_secret()
             secret.validate_cached()
-            plaintext: bytes = DataProxy._create_plaintext(
-                SERVICE_ID, RELATIONS, FILTER, self.timestamp,
-                secret.member_id, signature_format_version=3,
+            query: QueryModel = QueryModel(
+                query_id=uuid4(), relations=RELATIONS, filter=FILTER, depth=1
             )
-            signature: HybridSignature = secret.sign_message(
-                plaintext, SignaturePurpose.DATA_PROXY_REQUEST
-            )
-            pods.append(
-                _Pod(secret, signature, secret.certchain_as_pem())
-            )
+            DataProxy(SimpleNamespace(
+                schema=object(), data_secret=secret, service_id=SERVICE_ID,
+                member_id=secret.member_id,
+            )).sign_query(CLASS_NAME, query)
+            pods.append(_Pod(secret, query, secret.certchain_as_pem()))
         return pods
 
     async def _run_recursive_queries(self, pods: list[_Pod]) -> None:
         for pod in pods:
             await DataProxy.verify_signature(
-                SERVICE_ID,
-                RELATIONS,
-                FILTER,
-                self.timestamp,
-                pod.member_id,
-                pod.ecdsa_b64,
-                pod.mldsa_b64,
-                3,
+                SERVICE_ID, CLASS_NAME, pod.query
             )
 
     async def _measure_queries(

@@ -8,16 +8,21 @@ API search APIs for both addressbook and byo.tube
 
 from logging import Logger
 from logging import getLogger
+from uuid import UUID
 
 from fastapi import APIRouter
+from fastapi import HTTPException
 from fastapi import Request
 from fastapi.responses import ORJSONResponse
 
-from byoda.datacache.asset_cache import AssetCache
-
 from byoda.models.data_api_models import EdgeResponse as Edge
+from byoda.models.data_api_models import ListingAsset
 
 from byoda import config
+
+from byotubesvr.catalogue.identity import edge_origin
+from byotubesvr.catalogue.queries import search_videos
+from byotubesvr.catalogue.row import IndexRow
 
 _LOGGER: Logger = getLogger(__name__)
 
@@ -26,9 +31,10 @@ router = APIRouter(prefix='/api/v1/service', dependencies=[])
 
 @router.get('/search/asset', response_class=ORJSONResponse)
 async def get_asset(request: Request, text: str, offset: int = 0,
-                    num: int = 10) -> list[Edge]:
+                    num: int = 10) -> list[Edge[ListingAsset]]:
     '''
-    Submit an asset for adding to the search index
+    Search the catalogue by title and channel name.
+
     This API does not require authentication, it needs to be rate
     limited by the reverse proxy (TODO: security)
     '''
@@ -38,8 +44,24 @@ async def get_asset(request: Request, text: str, offset: int = 0,
         f'parameter {text}'
     )
 
-    asset_cache: AssetCache = config.asset_cache
+    try:
+        rows: list[tuple[IndexRow, str]] = await search_videos(
+            config.manticore, text, offset, num
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
 
-    assets: list[Edge] = await asset_cache.search(text, offset, num)
+    edges: list[Edge[ListingAsset]] = []
+    for row, cursor in rows:
+        names: list[str] = await config.category_dictionary.names_for(
+            row.category_ids
+        )
+        edges.append(
+            Edge(
+                cursor=cursor,
+                **edge_origin(UUID(row.origin)),
+                node=ListingAsset.from_row(row, names),
+            )
+        )
 
-    return assets
+    return edges

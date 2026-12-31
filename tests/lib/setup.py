@@ -82,6 +82,7 @@ def mock_environment_vars(test_dir: str, hash_password: bool = True,
 
     os.environ['LOGLEVEL'] = 'DEBUG'
     os.environ['PRIVATE_KEY_SECRET'] = password
+    os.environ['PROXY_SHARED_SECRETS'] = 'test-proxy-secret-' + '0' * 32
     os.environ['BOOTSTRAP'] = 'BOOTSTRAP'
     os.environ['MODERATION_FQDN'] = MODTEST_FQDN
     os.environ['MODERATION_APP_ID'] = str(MODTEST_APP_ID)

@@ -13,9 +13,10 @@ from typing import TypeVar
 from logging import Logger
 from logging import getLogger
 
+from byoda.datatypes import IdType
 from byoda.datatypes import RightsEntityType
 from byoda.datatypes import DataOperationType
-from byoda.datatypes import IdType, NetworkLink
+from byoda.datatypes import NetworkLink
 
 from byoda import config
 
@@ -42,7 +43,7 @@ class DataAccessRight:
 
     def __init__(self, permission_data: str | dict):
         self.distance: int | None = None
-        self.relations: set(str) | None = None
+        self.relations: set[str] | None = None
         self.source_signature_required: bool | None = None
         self.anonimized_responses: bool | None = None
         self.search_condition: str | None = None
@@ -60,13 +61,7 @@ class DataAccessRight:
         self.distance = permission_data.get('distance', 0)
 
         # Relations are converted to lower case
-        relations: str | None = permission_data.get('relation')
-        if isinstance(relations, str):
-            self.relations = set(relations.lower())
-        else:
-            self.relations = [
-                relation.lower() for relation in relations or []
-            ]
+        self.relations = self._parse_relations(permission_data)
 
         self.source_signature_required = \
             permission_data.get('source_signature_required')
@@ -82,6 +77,19 @@ class DataAccessRight:
                 )
             self.search_condition = permission_data.get('match', 'exact')
             self.casesensitive = permission_data.get('casesensitive', True)
+
+    @staticmethod
+    def _parse_relations(rights: dict[str, object]) -> set[str]:
+        '''
+        Gets the relations, in lower case, from an access right. The contract
+        can specify a single relation or a list of relations
+        '''
+
+        relations: str | list[str] = rights.get('relation') or []
+        if isinstance(relations, str):
+            relations = [relations]
+
+        return {relation.lower() for relation in relations}
 
     @staticmethod
     def get_access_rights(entity_type_data: str, permission_data: str | dict
@@ -106,6 +114,15 @@ class DataAccessRight:
                 permission = AnyMemberDataAccessRight(action)
             elif entity_type == RightsEntityType.ANONYMOUS:
                 permission = AnonymousDataAccessRight(action)
+
+            # The distance and relation can be set for all permissions of
+            # the entity
+            if not permission.distance:
+                permission.distance = permission_data.get('distance')
+            if not permission.relations:
+                permission.relations = DataAccessRight._parse_relations(
+                    permission_data
+                )
 
             permissions.append(permission)
 
@@ -268,6 +285,12 @@ class NetworkDataAccessRight(DataAccessRight):
         '''
         Authorizes Data API requests by people that are in your network
 
+        For recursive requests, 'auth' is for the originator of the request.
+        If we do not have a link with the originator then the originator is
+        only authorized if this access right permits a distance of more than
+        1 and we have a link with the pod that forwarded the request to us.
+        That pod performed the same check for the originator.
+
         :param auth: the object with info about the authentication of the
         client
         :param service_id: service membership that received the Data API
@@ -310,48 +333,41 @@ class NetworkDataAccessRight(DataAccessRight):
             )
             return False
 
-        network = None
         if auth.member_id:
-            links: list[NetworkLink] = await member.load_network_links()
+            links: list[NetworkLink] = await member.load_network_links() or []
+            log_extra['links'] = len(links)
 
-            log_extra['links'] = len(links or [])
-            _LOGGER.debug(
-                f'Found total of {len(links or [])} network links',
-                extra=log_extra
-            )
-
-            network: list = []
-            link: NetworkLink
-            for link in links or []:
-                relation = link.relation
-                log_extra['relation'] = relation
+            if self._has_link(links, auth.member_id):
                 _LOGGER.debug(
-                    f'Found link to {link.member_id}', extra=log_extra
+                    'Network authorization successful', extra=log_extra
                 )
-                if (link.member_id == auth.member_id
-                        and (not self.relations
-                             or relation.lower() in self.relations)):
-                    _LOGGER.debug(
-                        f'Link {relation} is in '
-                        f'{", ".join(self.relations or {})}', extra=log_extra
-                    )
-                    network.append(link)
-                else:
-                    _LOGGER.debug(
-                        f'Link {relation} not in '
-                        f'{", ".join(self.relations or {})}', extra=log_extra
-                    )
+                return True
 
-        log_extra['filtered_links'] = len(network or [])
-        _LOGGER.debug(
-            'Found applicable network links', extra=log_extra)
-
-        if len(network or []):
-            _LOGGER.debug('Network authorization successful', extra=log_extra)
-            return True
+            max_distance: int = self.distance or 1
+            if (auth.relay_member_id and 1 < auth.hops <= max_distance
+                    and self._has_link(links, auth.relay_member_id)):
+                _LOGGER.debug(
+                    'Network authorization successful through relay',
+                    extra=log_extra | {
+                        'relay_member_id': auth.relay_member_id,
+                        'hops': auth.hops
+                    }
+                )
+                return True
 
         _LOGGER.debug('Network authorization rejected', extra=log_extra)
         return False
+
+    def _has_link(self, links: list[NetworkLink], member_id: UUID) -> bool:
+        '''
+        Do we have a link with the member with one of the permitted relations?
+        '''
+
+        return any(
+            link.member_id == member_id
+            and (not self.relations or link.relation.lower() in self.relations)
+            for link in links
+        )
 
 
 class ServiceDataAccessRight(DataAccessRight):

@@ -294,7 +294,7 @@
                     },
                     "network": {
                         "permissions": ["read", "subscribe"],
-                        "distance": 1,
+                        "distance": 2,
                         "relation": "subscriber"
                     }
                 },
@@ -2077,7 +2077,7 @@
     "service_id": 16384,
     "signatures": {},
     "supportemail": "support@byo.tube",
-    "version": 3,
+    "version": 5,
     "website": "https://byo.tube/",
     "cors_origins": [
         "byo.tube",

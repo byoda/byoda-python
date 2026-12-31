@@ -1,20 +1,21 @@
 #!/usr/bin/python3
 
 '''
-Worker that performs queries against registered members of
-the service
+Worker that refreshes pod rows that are due for verification
 
 :maintainer : Steven Hessing <steven@byoda.org>
-:copyright  : Copyright 2021, 2022, 2023, 2024, 2025, 2026, 2024
+:copyright  : Copyright 2021, 2022, 2023, 2024, 2025, 2026
 :license    : GPLv3
 '''
 
 import os
 import sys
+import time
 
+from collections.abc import Callable
+from logging import Logger
+from logging import getLogger
 from uuid import UUID
-from datetime import UTC
-from datetime import datetime
 
 from anyio import run
 from anyio import sleep
@@ -28,8 +29,6 @@ from byoda.datamodel.service import Service
 from byoda.datamodel.schema import Schema
 from byoda.datamodel.config import ServerConfig
 
-from byoda.models.data_api_models import EdgeResponse as Edge
-
 from byoda.storage.filestorage import FileStorage
 
 from byoda.util.paths import Paths
@@ -39,130 +38,190 @@ from byoda.servers.service_server import ServiceServer
 from byoda.util.logger import Logger as ByodaLogger
 
 from byoda import config
-from byoda.datatypes import IdType
 
-from byoda.datacache.asset_cache import AssetCache
-
-# Time out waiting for a member from the list of members to
-# get info from the Person table
-MAX_WAIT: int = 3 * 60
-
-CACHE_STALE_THRESHOLD: int = 4 * 60 * 60
+from byotubesvr.catalogue.categories import CategoryDictionary
+from byotubesvr.catalogue.detail import DetailUnavailable
+from byotubesvr.catalogue.detail import query_pod_asset
+from byotubesvr.catalogue.manticore import ManticoreClient
+from byotubesvr.catalogue.pod_mapper import pod_node_to_row
+from byotubesvr.catalogue.queries import due_pod_rows_query
+from byotubesvr.catalogue.row import IndexRow
+from byotubesvr.catalogue.write_queue import WriteOp
+from byotubesvr.catalogue.write_queue import WriteQueue
+from byotubesvr.catalogue.write_queue import WriteRequest
 
 ASSET_CLASS: str = 'public_assets'
 
 PROMETHEUS_EXPORTER_PORT: int = 5010
 
+REFRESH_BATCH_SIZE: int = 100
+
+# Do not re-send a row whose bookkeeping has not been advanced yet
+REFRESH_SKIP_SECONDS: int = 300
+
+IDLE_SLEEP_SECONDS: int = 30
+
+_LOGGER: Logger = getLogger(__name__)
+
+
+def _now_ms() -> int:
+    '''
+    Return the current time in milliseconds since the epoch.
+    '''
+
+    return int(time.time() * 1000)
+
+
+async def refresh_cycle(
+    mc: ManticoreClient,
+    queue: WriteQueue,
+    categories: CategoryDictionary,
+    tls_secret: any,
+    recently_sent: dict[int, float] | None = None,
+    clock: Callable[[], float] = time.monotonic,
+) -> int:
+    '''
+    Run one refresh pass: query due pod rows, re-query each pod and put
+    the outcome on the index-writes queue.
+    '''
+
+    if recently_sent is None:
+        recently_sent = {}
+
+    rows: list[IndexRow] = await due_pod_rows_query(
+        mc, _now_ms(), REFRESH_BATCH_SIZE
+    )
+
+    now_seconds: float = clock()
+    for doc_id, sent_at in list(recently_sent.items()):
+        if now_seconds - sent_at >= REFRESH_SKIP_SECONDS:
+            del recently_sent[doc_id]
+
+    sent: int = 0
+    for row in rows:
+        if row.doc_id in recently_sent:
+            continue
+
+        member_id: UUID = UUID(row.origin)
+        asset_id: UUID = UUID(row.asset_id)
+        log_data: dict[str, any] = {
+            'member_id': str(member_id),
+            'asset_id': str(asset_id),
+            'doc_id': row.doc_id,
+        }
+
+        request: WriteRequest
+        try:
+            asset = await query_pod_asset(
+                member_id, asset_id, ASSET_CLASS, tls_secret
+            )
+        except DetailUnavailable as exc:
+            _LOGGER.debug(
+                'Pod asset refresh failed',
+                extra=log_data | {'exception': str(exc)}
+            )
+            request = WriteRequest(
+                op=WriteOp.POD_REFRESH_FAILED,
+                member_id=member_id,
+                asset_id=asset_id,
+            )
+        except Exception as exc:
+            _LOGGER.debug(
+                'Pod asset refresh failed',
+                extra=log_data | {'exception': str(exc)}
+            )
+            request = WriteRequest(
+                op=WriteOp.POD_REFRESH_FAILED,
+                member_id=member_id,
+                asset_id=asset_id,
+            )
+        else:
+            if asset is None:
+                _LOGGER.debug(
+                    'Pod asset no longer present', extra=log_data
+                )
+                request = WriteRequest(
+                    op=WriteOp.POD_REMOVED,
+                    member_id=member_id,
+                    asset_id=asset_id,
+                )
+            else:
+                observed_ms: int = _now_ms()
+                try:
+                    mapped: IndexRow = await pod_node_to_row(
+                        member_id,
+                        asset.model_dump(mode='json'),
+                        categories,
+                        observed_ms,
+                    )
+                except Exception as exc:
+                    _LOGGER.debug(
+                        'Pod asset mapping failed',
+                        extra=log_data | {'exception': str(exc)}
+                    )
+                    request = WriteRequest(
+                        op=WriteOp.POD_REFRESH_FAILED,
+                        member_id=member_id,
+                        asset_id=asset_id,
+                    )
+                else:
+                    request = WriteRequest(
+                        op=WriteOp.POD_REFRESH_OK,
+                        member_id=member_id,
+                        asset_id=asset_id,
+                        row=mapped,
+                    )
+
+        try:
+            await queue.put(request)
+        except Exception as exc:
+            _LOGGER.debug(
+                'Failed to enqueue refresh result',
+                extra=log_data | {'exception': str(exc)}
+            )
+            continue
+
+        recently_sent[row.doc_id] = now_seconds
+        sent += 1
+
+    return sent
+
 
 async def main() -> None:
     '''
-    Takes the oldest asset from the list:all_assets list and refresh it
-    if it is about to expire.
-    - If the asset is not about to expire, it puts the oldest asset back
-    - If it is stale and gets refreshed, it pushes the asset back as
-    newest asset
-    - If it is stale and fails to get refreshed then the item does not
-    get back in the list of all_assets
-
-    :param time_available: the time we have to refresh assets before returning
-    :param tls_secret: the secret to use to refresh the asset against the pod
+    Refresh pod rows that are due for verification.
     '''
 
     service: Service
     server: ServiceServer
 
     service, server = await setup_server()
-    asset_cache: AssetCache = server.asset_cache
 
     log_data: dict[str, any] = {
         'service_id': service.service_id,
     }
     _LOGGER.debug('Starting service refresh worker', extra=log_data)
 
-    metrics: dict[str, Counter | Gauge] = config.metrics
-
-    wait_time: float = 0.0
+    recently_sent: dict[int, float] = {}
     while True:
-        log_data['wait_time'] = wait_time
-        if wait_time:
-            _LOGGER.debug('Sleeping', extra=log_data)
-            await sleep(wait_time)
-
-        edge: Edge | None = None
+        sent: int = 0
         try:
-            metrics['svc_refresh_getting_oldest_asset'].inc()
-            cursor: str
-            expires_at: float | int
-            cursor, expires_at = await asset_cache.get_oldest_expired_item(
-                stale_window=CACHE_STALE_THRESHOLD
+            sent = await refresh_cycle(
+                server.manticore,
+                server.write_queue,
+                server.category_dictionary,
+                service.tls_secret,
+                recently_sent,
             )
-            if not cursor:
-                _LOGGER.debug(
-                    'No stale or expired assets to refresh', extra=log_data
-                )
-                metrics['svc_refresh_no_expired_assets_available'].inc()
-                wait_time = min(wait_time * 2, MAX_WAIT)
-                wait_time = max(wait_time, 1)
-                continue
-            log_data['cursor'] = cursor
-            log_data['expires_at'] = expires_at
-            edge = await asset_cache.get_asset_by_key(cursor)
-        except FileNotFoundError:
-            _LOGGER.debug(
-                'Expired or stale asset not found', extra=log_data
-            )
-            metrics['svc_refresh_assets_not_found'].inc()
-            wait_time = min(wait_time * 2, MAX_WAIT)
-            wait_time = max(wait_time, 1)
-            continue
         except Exception as exc:
             _LOGGER.debug(
-                'Failed to get oldest asset from the all_assets list',
-                extra=log_data | {'exception': exc}
+                'Refresh cycle failed',
+                extra=log_data | {'exception': str(exc)}
             )
-            metrics['svc_refresh_getting_oldest_asset_failures'].inc()
-            # Double wait time to at least 1 but do not exceed MAX_WAIT
-            wait_time = min(wait_time * 2, MAX_WAIT)
-            wait_time = max(wait_time, 1)
-            continue
 
-        if edge.origin_id_type != IdType.MEMBER:
-            continue
-
-        member_id = UUID(edge.origin_id)
-        log_data['asset_id'] = edge.node.asset_id
-        log_data['origin_id'] = edge.origin_id
-        wait_time = expires_at - datetime.now(tz=UTC).timestamp()
-
-        metrics['svc_refresh_assets_oldest_asset_expires_in'].set(wait_time)
-
-        try:
-            _LOGGER.debug('We need to refresh asset', extra=log_data)
-            metrics['svc_refresh_assets_needing'].inc()
-            refreshed = await asset_cache.refresh_asset(
-                edge, ASSET_CLASS, service.tls_secret
-            )
-            metrics['svc_refresh_assets_runs'].inc()
-            if refreshed is None:
-                continue
-            if not await asset_cache.add_newest_asset(
-                UUID(refreshed.origin_id), refreshed.node.model_dump(),
-                host_member_id=refreshed.host_member_id,
-            ):
-                _LOGGER.debug('Failed to store asset in cache', extra=log_data)
-                metrics['svc_refresh_assets_failures'].labels(
-                    member_id=member_id
-                ).inc()
-        except Exception as exc:
-            # Currently, we do not put the asset back in the list
-            # if the refresh fails. TODO: have 'retry' lists
-            # to process failed refreshes
-            _LOGGER.debug(
-                'Failed to refresh asset', extra=log_data | {'exception': exc}
-            )
-            metrics['svc_refresh_assets_failures'].labels(
-                member_id=member_id
-            ).inc()
+        if not sent:
+            _LOGGER.debug('No pod rows due for refresh', extra=log_data)
+            await sleep(IDLE_SLEEP_SECONDS)
 
 
 async def setup_server() -> tuple[Service, ServiceServer]:
@@ -178,10 +237,6 @@ async def setup_server() -> tuple[Service, ServiceServer]:
         debug=server_config.debug, verbose=verbose,
         logfile=server_config.logfile, loglevel=server_config.loglevel
     )
-
-    if server_config.debug:
-        global MAX_WAIT
-        MAX_WAIT = 300
 
     network = Network(
         server_config.server_config, server_config.app_config
@@ -221,54 +276,32 @@ async def setup_server() -> tuple[Service, ServiceServer]:
     schema.get_data_classes(with_pubsub=False)
     schema.generate_data_models('svcserver/codegen', datamodels_only=True)
 
-    await server.setup_asset_cache(
-        server_config.server_config['asset_cache'],
-        server_config.server_config['asset_cache_readwrite']
+    keys: dict[str, any] = server_config.server_config
+    server.manticore = await ManticoreClient.setup(keys['manticore_url'])
+    server.write_queue = await WriteQueue.setup(
+        keys['dragonfly_store_url']
+    )
+    server.category_dictionary = await CategoryDictionary.setup(
+        keys['dragonfly_store_url']
     )
 
     return service, server
 
 
 def setup_exporter_metrics() -> None:
-    config.metrics = {
-        'svc_refresh_getting_oldest_asset': Counter(
-            'svc_refresh_getting_oldest_asset',
-            'Getting the oldest asset from the all_assets list'
-        ),
-        'svc_refresh_getting_oldest_asset_failures': Counter(
-            'svc_refresh_getting_oldest_asset_failures',
-            'Getting the oldest asset from the all_assets list failed'
-        ),
-        'svc_refresh_no_expired_assets_available': Counter(
-            'svc_refresh_no_expired_assets_available',
-            'number of times no assets had expired'
-        ),
-        'svc_refresh_no_assets_available_at_all': Counter(
-            'svc_refresh_no_assets_available_at_all',
-            'number of times we did not have to run the refresh any assets'
-        ),
-        'svc_refresh_assets_runs': Counter(
+    existing: dict[str, Counter | Gauge] = config.metrics or {}
+    if 'svc_refresh_assets_runs' not in existing:
+        existing['svc_refresh_assets_runs'] = Counter(
             'svc_refresh_assets_runs',
             'number of times the refresh asset procedure has run'
-        ),
-        'svc_refresh_assets_needing': Counter(
-            'svc_refresh_assets_needing',
-            'Number of assets needing refresh'
-        ),
-        'svc_refresh_assets_oldest_asset_expires_in': Gauge(
-            'svc_refresh_assets_oldest_asset_expires_in',
-            'Seconds until the oldest asset expires'
-        ),
-        'svc_refresh_assets_failures': Counter(
+        )
+    if 'svc_refresh_assets_failures' not in existing:
+        existing['svc_refresh_assets_failures'] = Counter(
             'svc_refresh_assets_failures',
             'Number of times we failed to refresh an asset',
             ['member_id']
-        ),
-        'svc_refresh_assets_not_found': Counter(
-            'svc_refresh_assets_not_found',
-            'Number of times an asset was not in the cache'
         )
-    }
+    config.metrics = existing
 
 
 if __name__ == '__main__':

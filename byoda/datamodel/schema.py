@@ -24,7 +24,9 @@ from logging import getLogger
 import jinja2
 
 from fastapi import FastAPI
+from markupsafe import Markup
 
+from byoda.datamodel.contract_validation import validate_contract
 from byoda.datamodel.dataclass import SchemaDataItem
 
 from byoda.storage import FileStorage
@@ -89,6 +91,8 @@ class Schema:
 
         # This is the schema as read and deserialized from a file to a dict
         self.json_schema: dict = schema
+
+        validate_contract(schema)
 
         self.data_classes: dict[str:SchemaDataItem] = {}
 
@@ -355,6 +359,10 @@ class Schema:
         # TODO: SECURITY check that urlparse.netloc matches the entity_id for
         # the service
 
+        # The names are used in the code that we generate and execute. We check
+        # again as the contract may have changed after it was loaded
+        validate_contract(self.json_schema)
+
         # First we go over the 'defined' classes
         classes: dict[str, dict] = self.json_schema['jsonschema'].get(
             "$defs", {}
@@ -575,6 +583,11 @@ class Schema:
             loader=loader, trim_blocks=True, autoescape=True,
             extensions=['jinja2.ext.do', 'jinja2.ext.loopcontrols'],
         )
+
+        # Text from the contract must be a Python string literal. HTML escaping
+        # does not take care of backslashes and newlines
+        environment.filters['python_string'] = \
+            lambda value: Markup(repr(str(value or '')))
 
         return environment
 

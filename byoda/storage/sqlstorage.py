@@ -45,9 +45,12 @@ _LOGGER: Logger = getLogger(__name__)
 class SqlTransaction(Protocol):
     async def execute(self, command: str,
                       data: dict[str, AnyScalarType] | None = None,
-                      fetchall: bool | None = None
+                      fetchall: bool | None = None,
+                      timeout: float | None = None
                       ) -> int | dict | list[dict] | None:
         '''Execute SQL on the transaction's connection.
+
+        The timeout is the maximum duration of this command in seconds.
 
         Return the affected row count by default, one row dict (or None)
         for fetchall=False, or a list of row dicts for fetchall=True.

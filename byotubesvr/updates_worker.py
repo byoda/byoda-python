@@ -1,11 +1,10 @@
 #!/usr/bin/python3
 
 '''
-Worker that performs queries against registered members of
-the service
+Worker that discovers service members and enqueues their pod updates
 
 :maintainer : Steven Hessing <steven@byoda.org>
-:copyright  : Copyright 2021, 2022, 2023, 2024, 2025, 2026, 2024
+:copyright  : Copyright 2021, 2022, 2023, 2024, 2025, 2026
 :license    : GPLv3
 '''
 
@@ -14,25 +13,18 @@ import sys
 
 from uuid import UUID
 from random import shuffle
-from datetime import datetime
-from datetime import timedelta
-from datetime import timezone
-
-import orjson
+from logging import Logger
+from logging import getLogger
 
 from anyio import run
 from anyio import sleep
 from anyio import create_task_group
+from anyio import CancelScope
 from anyio.abc import TaskGroup
-
-from httpx2 import ConnectError
-from httpx2 import HTTPError
 
 from prometheus_client import start_http_server
 from prometheus_client import Counter
 from prometheus_client import Gauge
-
-from byoda.datatypes import DataRequestType
 
 from byoda.datamodel.network import Network
 from byoda.datamodel.service import Service
@@ -45,14 +37,9 @@ from byoda.storage.filestorage import FileStorage
 
 from byoda.util.updates_listener import UpdateListenerService
 
-from byoda.util.api_client.data_api_client import DataApiClient
-from byoda.util.api_client.api_client import HttpResponse
-
 from byoda.util.paths import Paths
 
 from byoda.servers.service_server import ServiceServer
-
-from byoda.exceptions import ByodaRuntimeError
 
 from byoda.util.test_tooling import is_test_uuid
 
@@ -60,27 +47,46 @@ from byoda.util.logger import Logger as ByodaLogger
 
 from byoda import config
 
-from byoda.datacache.asset_cache import AssetCache
-from byoda.datacache.channel_cache import ChannelCache
-
-from tests.lib.defines import ADDRESSBOOK_SERVICE_ID
-
-# Time out waiting for a member from the list of members to
-# get info from the Person table
-MAX_WAIT: int = 1 * 60
-
-# Max time to wait before connecting to the next member again
-# to get info from the Person table
-MEMBER_PROCESS_INTERVAL: int = 8 * 60 * 60
-
-CACHE_STALE_THRESHOLD: int = 4 * 60 * 60
+from byotubesvr.catalogue.categories import CategoryDictionary
+from byotubesvr.catalogue.write_queue import WriteQueue
 
 ASSET_CLASS: str = 'public_assets'
 
 PROMETHEUS_EXPORTER_PORT: int = 5000
 
-# Only assets newer than this will be stored in the cache
+# Only assets newer than this will be stored in the index
 MAX_ASSET_AGE: int = 2 * 365 * 24 * 60 * 60
+
+# How often to discover the current list of service members
+DISCOVERY_INTERVAL_SECONDS: int = 60
+
+_LOGGER: Logger = getLogger(__name__)
+
+
+async def _run_listener(
+    listener: UpdateListenerService, cancel_scope: CancelScope,
+    member_id: UUID, members_seen: dict[UUID, UpdateListenerService],
+    cancel_scopes: dict[UUID, CancelScope]
+) -> None:
+    '''
+    Sync a member's assets, then listen for updates, under the member's
+    own cancel scope. A failing pod only ends its own listener; the member
+    is forgotten so the next discovery cycle retries it.
+    '''
+
+    try:
+        with cancel_scope:
+            await listener.get_all_data()
+            await listener.get_updates()
+    except Exception as exc:
+        _LOGGER.info(
+            'Listener for member ended',
+            extra={'remote_member_id': member_id, 'exception': str(exc)}
+        )
+    finally:
+        if cancel_scopes.get(member_id) is cancel_scope:
+            cancel_scopes.pop(member_id, None)
+            members_seen.pop(member_id, None)
 
 
 async def main() -> None:
@@ -94,94 +100,59 @@ async def main() -> None:
     _LOGGER.debug('Starting service worker for service ID', extra=log_data)
 
     member_db: MemberDb = server.member_db
-    wait_time: float = 0.0
+    queue: WriteQueue = server.write_queue
+    categories: CategoryDictionary = server.category_dictionary
+    members_seen: dict[UUID, UpdateListenerService] = {}
+    cancel_scopes: dict[UUID, CancelScope] = {}
 
     async with create_task_group() as task_group:
-        log_data['members_seen'] = 0
-        # Set up the listeners for the members that are already in the cache
-        _LOGGER.debug('Start up reconciliation for members', extra=log_data)
-        members_seen: dict[UUID, UpdateListenerService] = {}
-        await reconcile_member_listeners(
-            member_db, members_seen, service, ASSET_CLASS, server.asset_cache,
-            server.channel_cache_readwrite, task_group
-        )
         while True:
             log_data['members_seen'] = len(members_seen)
-            _LOGGER.debug('Members seen', extra=log_data)
-            wait_time = MAX_WAIT
-
-            member_id: UUID | None = None
+            _LOGGER.debug('Discovering members', extra=log_data)
             try:
-                member_id = await member_db.get_next(timeout=MAX_WAIT)
-                if not member_id:
-                    _LOGGER.debug(
-                        'No member available in list of members',
-                        extra=log_data
-                    )
-                    await sleep(1)
-                    continue
-
-                log_data['remote_member_id'] = member_id
-                if is_test_uuid(member_id):
-                    _LOGGER.debug(
-                        'Not processing member with test UUID', extra=log_data
-                    )
-                    continue
-
-                _LOGGER.debug('Processing member_id', extra=log_data)
-
                 await reconcile_member_listeners(
                     member_db, members_seen, service, ASSET_CLASS,
-                    server.asset_cache, server.channel_cache_readwrite,
-                    task_group
+                    queue, categories, task_group, cancel_scopes
                 )
-
-                # TODO: develop logic to figure out what data to collect
-                # for each service without hardcoding
-                if service.service_id == ADDRESSBOOK_SERVICE_ID:
-                    wait_time = await update_member(
-                        service, member_id, server.member_db
-                    )
             except Exception as exc:
-                # We need to catch any exception to make sure we can try
-                # adding the member_id back to the list of member_ids in the
-                # MemberDb
                 _LOGGER.debug(
-                    'Got exception', extra=log_data | {'exception': str(exc)}
+                    'Got exception', extra=log_data | {
+                        'exception': str(exc)
+                    }
                 )
-
-            if not wait_time:
-                wait_time = 1
-            elif member_id:
-                # Add the member back to the list of members as it seems
-                # to be up and running, even if it may not have returned
-                # any data
-                _LOGGER.debug('Adding member back to the list', extra=log_data)
-                await member_db.add_member(member_id)
 
             _LOGGER.debug(
-                'Sleeping', extra=log_data | {'wait_time': wait_time}
+                'Sleeping', extra=log_data | {
+                    'wait_time': DISCOVERY_INTERVAL_SECONDS
+                }
             )
-            await sleep(wait_time)
+            await sleep(DISCOVERY_INTERVAL_SECONDS)
 
 
 async def reconcile_member_listeners(
         member_db: MemberDb, members_seen: dict[UUID, UpdateListenerService],
-        service: Service, asset_class_name: str, asset_cache: AssetCache,
-        channel_cache: ChannelCache, task_group: TaskGroup) -> None:
+        service: Service, asset_class_name: str, queue: WriteQueue,
+        categories: CategoryDictionary, task_group: TaskGroup,
+        cancel_scopes: dict[UUID, CancelScope] | None = None) -> None:
     '''
-    Sets up asset sync and listener for members not seen before.
+    Sets up asset sync and listener for members not seen before and
+    cancels listeners of members that are no longer returned.
 
     This function updates the 'members_seen' parameter
 
-    :param member_db:
+    :param member_db: read-only member database
     :param members_seen: members that we are already listening to
     :param service: the service for which to listen to updates to
-    :param asset_class: the data class to listen for updates to
-    :param asset_cache: the cache to use for the asset
-    :param task_group: the anyio task group to use for the listener
+    :param asset_class_name: the data class to listen for updates to
+    :param queue: the index-writes queue
+    :param categories: the category dictionary
+    :param task_group: the anyio task group to use for the listeners
+    :param cancel_scopes: cancel scopes for the running listeners
     :return: (none)
     '''
+
+    if cancel_scopes is None:
+        cancel_scopes = {}
 
     member_ids: list[UUID] = await member_db.get_members()
 
@@ -194,8 +165,23 @@ async def reconcile_member_listeners(
 
     _LOGGER.debug('Reconciling member listeners', extra=log_data)
 
-    metrics: dict[str, Counter | Gauge] = config.metrics
-    metrics['svc_updates_total_members'].set(len(member_ids))
+    metrics: dict[str, Counter | Gauge] = config.metrics or {}
+    if 'svc_updates_total_members' in metrics:
+        metrics['svc_updates_total_members'].set(len(member_ids))
+
+    active_members: set[UUID] = set(member_ids)
+    stale_members: list[UUID] = [
+        m_id for m_id in members_seen if m_id not in active_members
+    ]
+    for stale_id in stale_members:
+        members_seen.pop(stale_id, None)
+        scope: CancelScope | None = cancel_scopes.pop(stale_id, None)
+        if scope is not None:
+            scope.cancel()
+        _LOGGER.debug(
+            'Cancelled listener for member no longer returned',
+            extra=log_data | {'remote_member_id': stale_id}
+        )
 
     unseen_members: list[UUID] = [
         m_id for m_id in member_ids
@@ -204,7 +190,8 @@ async def reconcile_member_listeners(
     shuffle(unseen_members)
     log_data['members_not_yet_seen'] = len(unseen_members)
 
-    metrics['svc_updates_unseen_members'].set(len(unseen_members))
+    if 'svc_updates_unseen_members' in metrics:
+        metrics['svc_updates_unseen_members'].set(len(unseen_members))
 
     network: Network = service.network
     member_id: UUID
@@ -214,42 +201,22 @@ async def reconcile_member_listeners(
 
         listener: UpdateListenerService = await UpdateListenerService.setup(
             asset_class_name, service.service_id, member_id,
-            network.name, service.tls_secret, asset_cache, channel_cache,
+            network.name, service.tls_secret, queue, categories,
             max_asset_age=MAX_ASSET_AGE
         )
 
         _LOGGER.debug(
             'Initiating sync and listener for member', extra=log_data
         )
-        await listener.get_all_data()
-        await listener.setup_listen_assets(task_group)
-
+        scope = CancelScope()
         members_seen[member_id] = listener
-        metrics['svc_updates_total_members'].inc()
-
-
-def next_member_wait(last_seen: datetime) -> int:
-    '''
-    Calculate how long to wait before processing the next member
-    in the list. We calculate using the last_seen time of the
-    current member, knowing that it is always less than the wait
-    time of the next member. So we're okay with processing the
-    next member to early.
-
-    :param last_seen: The last time the member was seen
-    :return: number of seconds to sleep
-    :raises: (none)
-    '''
-
-    now: datetime = datetime.now(timezone.utc)
-
-    wait_time: datetime = (
-        last_seen + timedelta(seconds=MEMBER_PROCESS_INTERVAL) - now
-    )
-
-    wait: int = max(0, min(wait_time.seconds, MAX_WAIT))
-
-    return wait
+        cancel_scopes[member_id] = scope
+        task_group.start_soon(
+            _run_listener, listener, scope, member_id, members_seen,
+            cancel_scopes
+        )
+        if 'svc_updates_total_members' in metrics:
+            metrics['svc_updates_total_members'].inc()
 
 
 async def setup_server() -> tuple[Service, ServiceServer]:
@@ -265,10 +232,6 @@ async def setup_server() -> tuple[Service, ServiceServer]:
         debug=server_config.debug, verbose=verbose,
         logfile=server_config.logfile, loglevel=server_config.loglevel
     )
-
-    if server_config.debug:
-        global MAX_WAIT
-        MAX_WAIT = 300
 
     network = Network(
         server_config.server_config, server_config.app_config
@@ -309,106 +272,28 @@ async def setup_server() -> tuple[Service, ServiceServer]:
     schema.get_data_classes(with_pubsub=False)
     schema.generate_data_models('svcserver/codegen', datamodels_only=True)
 
-    await server.setup_asset_cache(
-        server_config.server_config['asset_cache'],
-        server_config.server_config['asset_cache_readwrite']
+    keys: dict[str, any] = server_config.server_config
+    server.write_queue = await WriteQueue.setup(
+        keys['dragonfly_store_url']
+    )
+    server.category_dictionary = await CategoryDictionary.setup(
+        keys['dragonfly_store_url']
     )
 
     return service, server
 
 
-async def update_member(service: Service, member_id: UUID, member_db: MemberDb
-                        ) -> int | None:
-    '''
-    This code runs for the addressbook test service, collecting information
-    about members and making it searchable.
-    '''
-
-    try:
-        data: dict[str, any] = await member_db.get_meta(member_id)
-    except TypeError as exc:
-        _LOGGER.exception(f'Invalid data for member: {member_id}: {exc}')
-        return None
-    except KeyError as exc:
-        _LOGGER.info(f'Member not found: {member_id}: {exc}')
-        return None
-
-    await member_db.add_meta(
-        data['member_id'], data['remote_addr'], data['schema_version'],
-        data['data_secret'], data['status']
-    )
-
-    wait_time: int = next_member_wait(data['last_seen'])
-
-    #
-    # Here is where we can do stuff
-    #
-    try:
-        await update_member_info(service, member_db, member_id)
-
-    except (HTTPError, ConnectError, ByodaRuntimeError) as exc:
-        _LOGGER.debug(
-            'Not adding member back to the list because we failed '
-            'to get data from member', extra={
-                'remote_member_id': member_id,
-                'exception': str(exc)
-            }
-        )
-        return None
-
-    return wait_time
-
-
-async def update_member_info(service: Service, member_db: MemberDb,
-                             member_id: UUID) -> None:
-    '''
-    This function is only used for the addressbook service.
-
-    Updates the info about a member of the service so that we
-    can support searches based on email address of the member.
-
-    :param service: our service
-    :param meber_db: where to store the data
-    :param member_id: the member to update
-    :returns: (none)
-    :raises: (none)
-    '''
-
-    if service.service_id != ADDRESSBOOK_SERVICE_ID:
-        return
-
-    resp: HttpResponse = await DataApiClient.call(
-        service.service_id, 'person', DataRequestType.QUERY,
-        secret=service.tls_secret, member_id=member_id
-    )
-
-    body: dict[list[dict[str, any]]] = resp.json()
-
-    edges: list[dict[str, any]] = body['edges']
-    if not edges:
-        _LOGGER.debug(f'Did not get any info from the pod: {body}')
-    else:
-        person_data: dict[str, any] = edges[0]['node']
-        _LOGGER.info(
-            f'Got data from member {member_id}: '
-            f'{orjson.dumps(person_data)}'
-        )
-        await member_db.set_data(member_id, person_data)
-
-        await member_db.kvcache.set(
-            person_data['email'], str(member_id)
-        )
-
-
 def setup_exporter_metrics() -> None:
-    config.metrics = {
-        'svc_updates_total_members': Gauge(
+    existing: dict[str, Counter | Gauge] = config.metrics or {}
+    if 'svc_updates_total_members' not in existing:
+        existing['svc_updates_total_members'] = Gauge(
             'svc_updates_total_members', 'Number of members in MemberDB'
-        ),
-        'svc_updates_unseen_members': Gauge(
+        )
+    if 'svc_updates_unseen_members' not in existing:
+        existing['svc_updates_unseen_members'] = Gauge(
             'svc_updates_unseen_members', 'Number of unseen members'
         )
-    }
+    config.metrics = existing
 
 
 if __name__ == '__main__':

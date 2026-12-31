@@ -33,6 +33,21 @@ class SettingsType(Enum):
     MEMBER = 'lite_member_settings'
 
 
+def _decode_hash(raw: dict | None) -> dict[str, str]:
+    '''
+    LiteStore's client returns bytes; settings are used as str everywhere
+    '''
+
+    decoded: dict[str, str] = {}
+    for key, value in (raw or {}).items():
+        if isinstance(key, bytes):
+            key = key.decode('utf-8')
+        if isinstance(value, bytes):
+            value = value.decode('utf-8')
+        decoded[key] = value
+    return decoded
+
+
 class SettingsStore(LiteStore):
     @staticmethod
     def _get_key(lite_id: UUID, settings_type: SettingsType) -> str:
@@ -57,7 +72,9 @@ class SettingsStore(LiteStore):
 
         key: str = SettingsStore._get_key(lite_id, SettingsType.MEMBER)
         try:
-            settings: dict[str, any] | None = await self.client.hgetall(key)
+            settings: dict[str, any] = _decode_hash(
+                await self.client.hgetall(key)
+            )
         except Exception as exc:
             _LOGGER.debug(
                 'Failed to get settings', extra={'exception': str(exc)}
@@ -94,8 +111,9 @@ class SettingsStore(LiteStore):
 
         existing_data: dict[str, any]
         try:
-            existing_data = \
-                await self.client.hgetall(redis_key) or {}
+            existing_data = _decode_hash(
+                await self.client.hgetall(redis_key)
+            )
         except FileNotFoundError:
             existing_data = {}
 
