@@ -21,6 +21,7 @@ from unittest.mock import patch
 from uuid import UUID
 
 from byoda import config
+from byoda.datatypes import IdType
 from byoda.models.data_api_models import Asset
 from byoda.models.data_api_models import Channel
 from byoda.util.updates_listener import UpdateListenerMember
@@ -96,7 +97,8 @@ def make_service():
 
 def make_edge(node: dict):
     return SimpleNamespace(
-        node=node, origin=MEMBER_ID, cursor='c0'
+        node=node, origin_id=str(MEMBER_ID), origin_id_type=IdType.MEMBER,
+        cursor='c0'
     )
 
 

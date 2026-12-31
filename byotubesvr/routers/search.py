@@ -20,6 +20,7 @@ from byoda.models.data_api_models import ListingAsset
 
 from byoda import config
 
+from byotubesvr.catalogue.identity import edge_origin
 from byotubesvr.catalogue.queries import search_videos
 from byotubesvr.catalogue.row import IndexRow
 
@@ -58,7 +59,7 @@ async def get_asset(request: Request, text: str, offset: int = 0,
         edges.append(
             Edge(
                 cursor=cursor,
-                origin=UUID(row.origin),
+                **edge_origin(UUID(row.origin)),
                 node=ListingAsset.from_row(row, names),
             )
         )

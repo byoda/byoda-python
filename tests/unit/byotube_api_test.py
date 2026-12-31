@@ -227,7 +227,7 @@ class ByotubeApiTest(unittest.TestCase):
             self.assertEqual(
                 edge['node']['asset_id'], str(video_asset_id(VIDEO_ID))
             )
-            self.assertEqual(edge['origin'], str(ORIGIN_SCRAPE_EXCHANGE))
+            self.assertEqual(edge['origin_id'], str(ORIGIN_SCRAPE_EXCHANGE))
             self.assertEqual(edge['node']['categories'], ['Music'])
             self.assertTrue(body['page_info']['has_next_page'])
             cursor = body['page_info']['end_cursor']
@@ -292,7 +292,7 @@ class ByotubeApiTest(unittest.TestCase):
             self.assertEqual(response.status_code, 200)
             body = response.json()
             self.assertEqual(body['cursor'], str(asset_id))
-            self.assertEqual(body['origin'], str(ORIGIN_SCRAPE_EXCHANGE))
+            self.assertEqual(body['origin_id'], str(ORIGIN_SCRAPE_EXCHANGE))
             self.assertEqual(body['node']['title'], 'Fetched title')
             self.assertEqual(len(body['alternative_sources']), 1)
             self.assertEqual(
@@ -320,7 +320,7 @@ class ByotubeApiTest(unittest.TestCase):
                 )
             self.assertEqual(response.status_code, 200)
             body = response.json()
-            self.assertEqual(body['origin'], str(MEMBER_ID))
+            self.assertEqual(body['origin_id'], str(MEMBER_ID))
             self.assertEqual(body['cursor'], str(POD_ASSET_ID))
             self.assertEqual(
                 body['node']['asset_id'], str(pod_asset.asset_id)
@@ -368,10 +368,10 @@ class ByotubeApiTest(unittest.TestCase):
             body = response.json()
             self.assertGreaterEqual(len(body), 2)
             for edge in body:
-                self.assertIn('origin', edge)
+                self.assertIn('origin_id', edge)
                 self.assertIn('cursor', edge)
                 self.assertEqual(
-                    edge['origin'], str(ORIGIN_SCRAPE_EXCHANGE)
+                    edge['origin_id'], str(ORIGIN_SCRAPE_EXCHANGE)
                 )
                 self.assertIsNotNone(edge['cursor'])
                 self.assertEqual(edge['node']['asset_type'], 'video')
@@ -404,7 +404,7 @@ class ByotubeApiTest(unittest.TestCase):
             self.assertEqual(scrape_response.status_code, 200)
             scrape_body = scrape_response.json()
             self.assertEqual(
-                scrape_body['origin'], str(ORIGIN_SCRAPE_EXCHANGE)
+                scrape_body['origin_id'], str(ORIGIN_SCRAPE_EXCHANGE)
             )
             self.assertEqual(
                 scrape_body['cursor'], PUBLISHER_CHANNEL_ID
@@ -424,7 +424,7 @@ class ByotubeApiTest(unittest.TestCase):
                 )
             self.assertEqual(pod_response.status_code, 200)
             pod_body = pod_response.json()
-            self.assertEqual(pod_body['origin'], str(MEMBER_ID))
+            self.assertEqual(pod_body['origin_id'], str(MEMBER_ID))
             self.assertEqual(pod_body['cursor'], str(POD_CHANNEL_ID))
             self.assertEqual(pod_body['node']['title'], 'Test Channel')
 

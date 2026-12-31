@@ -27,6 +27,7 @@ from byoda.models.data_api_models import ChannelShortcutValueResponseModel
 from byoda import config
 
 from byotubesvr.catalogue.detail import DetailUnavailable
+from byotubesvr.catalogue.identity import edge_origin
 from byotubesvr.catalogue.identity import ORIGIN_SCRAPE_EXCHANGE
 from byotubesvr.catalogue.queries import ListSelector
 from byotubesvr.catalogue.queries import ListSort
@@ -112,7 +113,7 @@ async def get_data(request: Request,
         edges.append(
             EdgeResponse(
                 cursor=cursor,
-                origin=UUID(row.origin),
+                **edge_origin(UUID(row.origin)),
                 node=await _to_listing_asset(row),
             )
         )
@@ -186,7 +187,7 @@ async def get_asset(request: Request,
 
     return AssetDetailResponse(
         cursor=str(row.asset_id),
-        origin=UUID(row.origin),
+        **edge_origin(UUID(row.origin)),
         node=asset,
         alternative_sources=alternatives,
     )
@@ -258,7 +259,7 @@ async def get_channel(request: Request,
     if channel is None:
         raise HTTPException(status_code=404, detail='Channel not found')
 
-    return EdgeResponse(cursor=cursor, origin=origin, node=channel)
+    return EdgeResponse(cursor=cursor, node=channel, **edge_origin(origin))
 
 
 @router.get('/channel/shortcut', status_code=200)

@@ -804,6 +804,9 @@ class UpdateListenerService(UpdatesListener):
     async def _process_asset_edge(self, edge: Edge,
                                   log_extra: dict[str, any],
                                   metrics: dict[str, object]) -> bool:
+        if edge.origin_id_type != IdType.MEMBER:
+            return False
+
         publisher_channel: str | None = edge.node.get('publisher_channel')
         ingest_status: str | None = edge.node.get('ingest_status')
 
@@ -861,7 +864,7 @@ class UpdateListenerService(UpdatesListener):
             'Storing imported asset in cache', extra=log_extra
         )
         result: bool = await self.store_asset_in_cache(
-            edge.node, edge.origin, edge.cursor
+            edge.node, edge.origin_id, edge.cursor
         )
         if result:
             if metrics:

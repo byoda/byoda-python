@@ -10,9 +10,23 @@ from hashlib import blake2b
 from uuid import UUID
 from uuid import uuid5
 
+from byoda.datatypes import IdType
+
 NS_BYOTUBE_VIDEO: UUID = UUID('a0124d85-72fa-4227-9d18-4f7bc906e6ea')
 NS_BYOTUBE_CHANNEL: UUID = UUID('375eb403-8cec-48c1-9b53-d9f6c02ad77b')
 ORIGIN_SCRAPE_EXCHANGE: UUID = UUID('ed2279da-4ee7-4b00-9029-753dadf8a7f9')
+
+
+def edge_origin(origin: UUID) -> dict[str, object]:
+    '''
+    Gets the values for the origin and host of an EdgeResponse. Content from
+    scrape.exchange uses ORIGIN_SCRAPE_EXCHANGE as if it was a member.
+    '''
+
+    return {
+        'origin_id': str(origin), 'origin_id_type': IdType.MEMBER,
+        'host_member_id': origin,
+    }
 
 _BASE64URL: str = (
     'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_'
