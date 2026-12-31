@@ -10,6 +10,7 @@ Imports for the pydantic data models we generate
 
 from uuid import UUID
 from datetime import datetime
+from typing import Literal
 
 from pydantic import ConfigDict, Field
 

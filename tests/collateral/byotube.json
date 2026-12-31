@@ -122,10 +122,10 @@
                         "permissions": ["read", "update", "delete", "append", "subscribe"]
                     },
                     "any_member": {
-                        "permissions": ["read", "append", "subscribe"]
+                        "permissions": ["read", "append", "update", "delete", "subscribe"]
                     },
                     "service": {
-                        "permissions": ["read", "append", "subscribe"]
+                        "permissions": ["read", "append", "update", "delete", "subscribe"]
                     }
                 },
                 "type": "array",
@@ -169,34 +169,55 @@
                     "$ref": "#/schemas/channel"
                 }
             },
-            "asset_reactions": {
+            "asset_votes": {
                 "x-byoda-accesscontrol": {
                     "member": {
                         "permissions": ["read", "update", "delete", "append", "subscribe"]
                     }
-
                 },
                 "type": "array",
                 "items": {
-                    "$ref": "#/schemas/asset_reaction"
+                    "$ref": "#/schemas/asset_vote"
                 }
             },
-            "asset_reactions_received": {
+            "asset_votes_received": {
                 "x-byoda-origin-key": true,
                 "x-byoda-accesscontrol": {
                     "member": {
                         "permissions": ["read", "update", "delete", "append", "subscribe"]
                     },
                     "any_member": {
-                        "permissions": ["read", "append", "subscribe"]
+                        "permissions": ["read", "append", "update", "delete", "subscribe"]
                     },
                     "service": {
-                        "permissions": ["read", "append", "subscribe"]
+                        "permissions": ["read", "append", "update", "delete", "subscribe"]
                     }
                 },
                 "type": "array",
                 "items": {
-                    "$ref": "#/schemas/asset_reaction"
+                    "$ref": "#/schemas/asset_vote"
+                }
+            },
+            "asset_bookmarks": {
+                "x-byoda-accesscontrol": {
+                    "member": {
+                        "permissions": ["read", "update", "delete", "append", "subscribe"]
+                    }
+                },
+                "type": "array",
+                "items": {
+                    "$ref": "#/schemas/asset_bookmark"
+                }
+            },
+            "asset_lists": {
+                "x-byoda-accesscontrol": {
+                    "member": {
+                        "permissions": ["read", "update", "delete", "append", "subscribe"]
+                    }
+                },
+                "type": "array",
+                "items": {
+                    "$ref": "#/schemas/asset_list_entry"
                 }
             },
             "messages": {
@@ -320,12 +341,13 @@
                         "type": "string"
                     },
                     "member_id": {
+                        "x-byoda-properties": ["primary_key"],
                         "description": "The UUID of the other member",
                         "type": "string",
                         "format": "uuid"
                     },
                     "relation": {
-                        "x-byoda-properties": ["counter"],
+                        "x-byoda-properties": ["primary_key", "counter"],
                         "description": "What relation you have with the other member",
                         "type": "string"
                     },
@@ -395,7 +417,7 @@
                         "format": "uuid"
                     },
                     "relation": {
-                        "x-byoda-properties": ["counter"],
+                        "x-byoda-properties": ["primary_key", "counter"],
                         "description": "The relation the other member has with you",
                         "type": "string"
                     },
@@ -409,10 +431,10 @@
                 },
                 "required": ["created_timestamp", "member_id", "relation"]
             },
-            "asset_reaction": {
-                "$id": "/schemas/asset_reaction",
+            "asset_vote": {
+                "$id": "/schemas/asset_vote",
                 "$schema": "https://json-schema.org/draft/2020-12/schema#",
-                "description": "Reactions received by the member to assets of the member",
+                "description": "A like or dislike for an asset",
                 "type": "object",
                 "properties": {
                     "created_timestamp": {
@@ -420,17 +442,27 @@
                         "format": "date-time",
                         "type": "string"
                     },
-                    "member_id": {
-                        "x-byoda-properties": ["index", "counter"],
-                        "description": "The UUID of the member that reacted to our asset",
+                    "target_type": {
+                        "x-byoda-properties": ["primary_key"],
+                        "description": "The type of identity hosting the asset",
                         "type": "string",
-                        "format":  "uuid"
+                        "enum": ["member", "service", "app", "network"]
+                    },
+                    "target_id": {
+                        "x-byoda-properties": ["primary_key"],
+                        "description": "The canonical ID of the identity hosting the asset",
+                        "type": "string"
+                    },
+                    "object_type": {
+                        "x-byoda-properties": ["primary_key"],
+                        "description": "The name of the array at the target, for example public_assets",
+                        "type": "string"
                     },
                     "asset_id": {
-                        "x-byoda-properties": ["index", "counter"],
-                        "description": "The UUID of our asset",
+                        "x-byoda-properties": ["primary_key", "index", "counter"],
+                        "description": "The UUID of the asset",
                         "type": "string",
-                        "format":  "uuid"
+                        "format": "uuid"
                     },
                     "asset_url": {
                         "description": "Playback URL of the asset",
@@ -441,16 +473,142 @@
                         "x-byoda-properties": ["index", "counter"],
                         "description": "The type of asset",
                         "type": "string",
-                        "format":  "uuid"
+                        "format": "uuid"
                     },
                     "relation": {
                         "x-byoda-properties": ["index", "counter"],
-                        "description": "What relation the other member has with our asset, for example liked",
+                        "description": "Whether the member liked or disliked the asset",
+                        "type": "string",
+                        "enum": ["like", "dislike"]
+                    },
+                    "member_id": {
+                        "x-byoda-properties": ["index", "counter"],
+                        "description": "The UUID of the member that recorded the reaction",
+                        "type": "string",
+                        "format": "uuid"
+                    },
+                    "claims": {
+                        "description": "list of claims for the reaction",
+                        "type": "array",
+                        "items": {
+                            "$ref": "/schemas/claim"
+                        }
+                    }
+                },
+                "required": ["created_timestamp", "target_type", "target_id", "object_type", "asset_id", "relation", "member_id"]
+            },
+            "asset_bookmark": {
+                "$id": "/schemas/asset_bookmark",
+                "$schema": "https://json-schema.org/draft/2020-12/schema#",
+                "description": "A resume position for an asset",
+                "type": "object",
+                "properties": {
+                    "created_timestamp": {
+                        "description": "time the reaction was created",
+                        "format": "date-time",
                         "type": "string"
+                    },
+                    "target_type": {
+                        "x-byoda-properties": ["primary_key"],
+                        "description": "The type of identity hosting the asset",
+                        "type": "string",
+                        "enum": ["member", "service", "app", "network"]
+                    },
+                    "target_id": {
+                        "x-byoda-properties": ["primary_key"],
+                        "description": "The canonical ID of the identity hosting the asset",
+                        "type": "string"
+                    },
+                    "object_type": {
+                        "x-byoda-properties": ["primary_key"],
+                        "description": "The name of the array at the target, for example public_assets",
+                        "type": "string"
+                    },
+                    "asset_id": {
+                        "x-byoda-properties": ["primary_key", "index", "counter"],
+                        "description": "The UUID of the asset",
+                        "type": "string",
+                        "format": "uuid"
+                    },
+                    "asset_url": {
+                        "description": "Playback URL of the asset",
+                        "type": "string",
+                        "format": "uri"
+                    },
+                    "asset_class": {
+                        "x-byoda-properties": ["index", "counter"],
+                        "description": "The type of asset",
+                        "type": "string",
+                        "format": "uuid"
                     },
                     "bookmark": {
                         "description": "Bookmark for the asset where to resume consumption of the asset, for example, seconds in a video or page in a book",
                         "type": "string"
+                    },
+                    "member_id": {
+                        "x-byoda-properties": ["index", "counter"],
+                        "description": "The UUID of the member that recorded the reaction",
+                        "type": "string",
+                        "format": "uuid"
+                    },
+                    "claims": {
+                        "description": "list of claims for the reaction",
+                        "type": "array",
+                        "items": {
+                            "$ref": "/schemas/claim"
+                        }
+                    }
+                },
+                "required": ["created_timestamp", "target_type", "target_id", "object_type", "asset_id", "member_id"]
+            },
+            "asset_list_entry": {
+                "$id": "/schemas/asset_list_entry",
+                "$schema": "https://json-schema.org/draft/2020-12/schema#",
+                "description": "An asset saved to a named list",
+                "type": "object",
+                "properties": {
+                    "created_timestamp": {
+                        "description": "time the reaction was created",
+                        "format": "date-time",
+                        "type": "string"
+                    },
+                    "target_type": {
+                        "x-byoda-properties": ["primary_key"],
+                        "description": "The type of identity hosting the asset",
+                        "type": "string",
+                        "enum": ["member", "service", "app", "network"]
+                    },
+                    "target_id": {
+                        "x-byoda-properties": ["primary_key"],
+                        "description": "The canonical ID of the identity hosting the asset",
+                        "type": "string"
+                    },
+                    "object_type": {
+                        "x-byoda-properties": ["primary_key"],
+                        "description": "The name of the array at the target, for example public_assets",
+                        "type": "string"
+                    },
+                    "asset_id": {
+                        "x-byoda-properties": ["primary_key", "index", "counter"],
+                        "description": "The UUID of the asset",
+                        "type": "string",
+                        "format": "uuid"
+                    },
+                    "asset_url": {
+                        "description": "Playback URL of the asset",
+                        "type": "string",
+                        "format": "uri"
+                    },
+                    "asset_class": {
+                        "x-byoda-properties": ["index", "counter"],
+                        "description": "The type of asset",
+                        "type": "string",
+                        "format": "uuid"
+                    },
+                    "list_name": {
+                        "description": "The list that the member puts the asset in, for example, the list of assets about beekeeping",
+                        "type": "string",
+                        "x-byoda-properties": ["primary_key"]
                     },
                     "keywords": {
                         "description": "comma-separated list of keywords",
@@ -473,9 +631,11 @@
                             "type": "string"
                         }
                     },
-                    "list_name": {
-                        "description": "The list that the member puts the asset in, for example, the list of assets about beekeeping",
-                        "type": "string"
+                    "member_id": {
+                        "x-byoda-properties": ["index", "counter"],
+                        "description": "The UUID of the member that recorded the reaction",
+                        "type": "string",
+                        "format": "uuid"
                     },
                     "claims": {
                         "description": "list of claims for the reaction",
@@ -485,7 +645,7 @@
                         }
                     }
                 },
-                "required": ["created_timestamp", "member_id", "asset_id", "relation"]
+                "required": ["created_timestamp", "target_type", "target_id", "object_type", "asset_id", "list_name", "member_id"]
             },
             "message": {
                 "$id": "/schemas/message",
@@ -1546,6 +1706,7 @@
                         "type": "string"
                     },
                     "channel_id": {
+                        "x-byoda-properties": ["primary_key"],
                         "description": "The uuid of the channel",
                         "type": "string",
                         "format": "uuid"
@@ -1699,7 +1860,8 @@
                             "$ref": "/schemas/claim"
                         }
                     }
-                }
+                },
+                "required": ["channel_id"]
             },
             "channel_course": {
                 "$id": "/schemas/channel_course",

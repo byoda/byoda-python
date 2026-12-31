@@ -4,6 +4,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from functools import partialmethod
 from pathlib import Path
+import sys
 from unittest.mock import patch
 from uuid import UUID
 
@@ -33,6 +34,7 @@ SERVICE_CONTRACT = 'tests/collateral/upsert-test.json'
 
 async def setup_upsert_pod(
     test_dir: str, store_type: DataStoreType, pubsub: bool,
+    local_service_contract: str = SERVICE_CONTRACT,
 ) -> tuple[Account, FastAPI]:
     if store_type == DataStoreType.SQLITE:
         # mock_environment_vars normally starts a Postgres container.
@@ -58,7 +60,7 @@ async def setup_upsert_pod(
     service = Service(service_id=SERVICE_ID, network=network)
     service_contract = service.paths.get(Paths.SERVICE_FILE)
     await server.local_storage.write(
-        service_contract, Path(SERVICE_CONTRACT).read_bytes()
+        service_contract, Path(local_service_contract).read_bytes()
     )
     await service.examine_servicecontract(service_contract)
     await service.create_secrets(
@@ -96,7 +98,7 @@ async def setup_upsert_pod(
     ):
         pod_account = await setup_account(
             network_data, test_dir=test_dir, store_type=store_type,
-            local_service_contract=SERVICE_CONTRACT, clean_pubsub=pubsub,
+            local_service_contract=local_service_contract, clean_pubsub=pubsub,
             service_id=SERVICE_ID, version=3,
         )
 
@@ -106,6 +108,13 @@ async def setup_upsert_pod(
         lifespan=None, trace_server=config.trace_server,
     )
     for membership in pod_account.memberships.values():
+        # Both fixture contracts use the same service ID and version.
+        # Load the generated models for this pod even after another fixture.
+        model_module = (
+            f'podserver.codegen.pydantic_service_{membership.service_id}_'
+            f'{membership.schema.version}'
+        )
+        sys.modules.pop(model_module, None)
         await membership.enable_data_apis(
             app, server.data_store, server.cache_store
         )

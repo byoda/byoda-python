@@ -204,6 +204,12 @@ class SchemaDataItem:
 
         self.parse_access_controls()
 
+    @property
+    def enum_literal(self) -> str:
+        """Return the Python annotation for this field's schema enum."""
+        values = ', '.join(repr(value) for value in self.schema_data['enum'])
+        return f'Literal[{values}]'
+
     def get_types(self, data_name: str, schema_data: dict) -> str:
         '''
         Returns translation of the jsonschema -> python typing string
