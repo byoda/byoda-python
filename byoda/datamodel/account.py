@@ -38,6 +38,7 @@ from byoda.secrets.membersca_secret import MembersCaSecret
 from byoda.storage.filestorage import FileStorage
 from byoda.storage import FileMode
 
+from byoda.util.password import get_password_hash
 from byoda.util.paths import Paths
 from byoda.util.reload import reload_gunicorn
 from byoda.util.api_client.restapi_client import RestApiClient
@@ -63,7 +64,7 @@ class Account:
     '''
 
     __slots__: list[str] = [
-        'account', 'password', 'account_id', 'document_store', 'network',
+        'account', '_password_hash', 'account_id', 'document_store', 'network',
         'private_key_password', 'data_secret', 'tls_secret', 'paths',
         'memberships'
     ]
@@ -77,8 +78,7 @@ class Account:
         _LOGGER.debug(f'Constructing account {account_id}')
         self.account: str = account
 
-        # This is the password to use for HTTP Basic Auth
-        self.password: str | None = None
+        self._password_hash: str | None = None
 
         if isinstance(account_id, UUID):
             self.account_id: UUID = account_id
@@ -115,6 +115,22 @@ class Account:
             f'Initialized account {self.account_id} on '
             f'network {self.network.name}'
         )
+
+    @property
+    def password(self) -> str | None:
+        '''
+        The argon2 hash of the password for getting a JWT
+        '''
+
+        return self._password_hash
+
+    @password.setter
+    def password(self, secret: str | None) -> None:
+        '''
+        :param secret: the password or its argon2 hash. We only keep the hash
+        '''
+
+        self._password_hash = get_password_hash(secret) if secret else None
 
     async def create_secrets(self, accounts_ca: NetworkAccountsCaSecret = None,
                              renew: bool = False):

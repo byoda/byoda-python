@@ -11,15 +11,18 @@ from logging import Logger
 from logging import getLogger
 
 from pydantic import BaseModel
+from pydantic import Field
 
 from byoda.datatypes import IdType
+
+from byoda.limits import MAX_PASSWORD_LENGTH
 
 _LOGGER: Logger = getLogger(__name__)
 
 
 class AuthRequestModel(BaseModel):
     username: str
-    password: str
+    password: str = Field(max_length=MAX_PASSWORD_LENGTH)
     target_type: IdType = IdType.MEMBER
     app_id: UUID | None = None
     service_id: int | None = None

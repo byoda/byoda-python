@@ -56,7 +56,7 @@ fi
   - PRIVATE_BUCKET
   - RESTRICTED_BUCKET
   - PUBLIC_BUCKET
-  - ACCOUNT_SECRET: set it to a long random string; it can be used as credential for browsing your pod
+  - ACCOUNT_SECRET: set it to a long random string; it can be used as credential for browsing your pod. Instead of the password you can store its hash here, which you create with ```tools/hash_password.py```. In that case, put single quotes around the hash in the script and log in with the password, as the pod does not accept the hash as password. After 10 failed logins from an address in 15 minutes, or 100 from all addresses together, the pod refuses logins with status code 429 until the oldest failed login is 15 minutes old. Tokens that you already have keep working
   - PRIVATE_KEY_SECRET: set it to a long random string; it will be used for the private keys that the pod will create
   - PROXY_SHARED_SECRETS: comma-separated list of secrets, each with at least 32 characters, that the angie reverse proxy may use to authenticate to the pod. Create a different one for each pod, for example with ```openssl rand -hex 32```. The pod does not start without it. To change the secret, put the new secret in front of the old one, restart the pod, reload angie, and then remove the old secret
   - if you deployed a VM on AWS, also edit the variables:
