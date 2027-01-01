@@ -8,6 +8,7 @@
 
 import os
 
+from asyncio import to_thread
 from uuid import UUID
 from logging import Logger
 from logging import getLogger
@@ -15,8 +16,6 @@ from logging import getLogger
 from fastapi import APIRouter
 from fastapi import Request
 from fastapi import HTTPException
-
-from passlib.context import CryptContext
 
 from byoda.datamodel.account import Account
 from byoda.datamodel.member import Member
@@ -33,8 +32,12 @@ from byoda.servers.pod_server import PodServer
 
 from byoda.limits import MAX_APP_TOKEN_EXPIRATION
 
+from byoda.util.password import verify_password
+
 from byoda import config
 
+from ..dependencies.login_limiter import get_login_client
+from ..dependencies.login_limiter import login_limiter
 from ..dependencies.pod_api_request_auth import AuthDep
 
 _LOGGER: Logger = getLogger(__name__)
@@ -68,39 +71,29 @@ async def post_authtoken(request: Request, auth_request: AuthRequestModel):
             'was set'
         )
 
-    username: str
     member: Member | None = None
-    if auth_request.service_id:
-        member = await account.get_membership(auth_request.service_id)
-        if not member:
+    with login_limiter.attempt(get_login_client(request)):
+        login_id: UUID | None = account.account_id
+        if auth_request.service_id:
+            member = await account.get_membership(auth_request.service_id)
+            login_id = member.member_id if member else None
+
+        username: str = os.environ.get('ACCOUNT_USERNAME', str(login_id)[:8])
+
+        # Hashing takes long enough to hold up other requests
+        password_verified: bool = await to_thread(
+            verify_password, auth_request.password, account.password
+        )
+
+        if (not login_id or auth_request.username != username
+                or not password_verified):
+            _LOGGER.warning(
+                'Login with invalid password for '
+                f'username {auth_request.username}'
+            )
             raise HTTPException(
                 status_code=401, detail='Invalid username/password'
             )
-        username = os.environ.get('ACCOUNT_USERNAME', str(
-            member.member_id)[:8]
-        )
-    else:
-        username = os.environ.get(
-            'ACCOUNT_USERNAME', str(account.account_id)[:8]
-        )
-
-    context = CryptContext(schemes=["argon2"], deprecated="auto")
-    if auth_request.password == account.password:
-        password_verified: bool = True
-    else:
-        password_verified: bool = context.verify(
-            auth_request.password, account.password
-        )
-
-    if (auth_request.username != username
-            or not password_verified):
-        _LOGGER.warning(
-            'Login with invalid password for '
-            f'username {auth_request.username}'
-        )
-        raise HTTPException(
-            status_code=401, detail='Invalid username/password'
-        )
 
     data: dict[str, str | UUID | int | IdType] = {}
     jwt: JWT

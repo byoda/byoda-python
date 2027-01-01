@@ -181,13 +181,7 @@ async def setup_account(
 
     server.account = account
 
-    if data['account_secret'].startswith('$2b$'):
-        account.password = data['account_secret']
-    else:
-        password_hash_context = CryptContext(
-            schemes=["argon2"], deprecated="auto"
-        )
-        account.password = password_hash_context.hash(data['account_secret'])
+    account.password = data['account_secret']
 
     await account.create_account_secret()
     if not account.tls_secret.cert:

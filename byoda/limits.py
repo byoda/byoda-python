@@ -32,3 +32,16 @@ MAX_REGEX_QUERY_TIME: float = 2.0
 
 # Maximum lifetime in seconds of a 3rd-party access token
 MAX_APP_TOKEN_EXPIRATION: int = 15
+
+# Maximum length of the password in a login request
+MAX_PASSWORD_LENGTH: int = 4096
+
+# Failed logins with the password of the pod account are counted for this
+# number of seconds
+LOGIN_FAILURE_WINDOW: int = 15 * 60
+
+# Maximum number of failed logins from one client in LOGIN_FAILURE_WINDOW
+MAX_LOGIN_FAILURES_PER_CLIENT: int = 10
+
+# Maximum number of failed logins from all clients in LOGIN_FAILURE_WINDOW
+MAX_LOGIN_FAILURES: int = 100
